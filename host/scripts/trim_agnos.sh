@@ -274,6 +274,7 @@ collect_protected_hops() {
       fi
       if [ "${part}" = ".." ]; then
         if [ -n "${built}" ]; then
+          PROTECT_DIRS+=("${built}")
           built="${built%/*}"
         fi
         continue

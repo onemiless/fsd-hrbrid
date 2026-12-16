@@ -1632,12 +1632,12 @@ class TestTrimAgnos(unittest.TestCase):
     adb_target = self.data / "local/tmp/adb-live"
     shutil.move(str(self.data / "params/d/AdbEnabled"), str(adb_target))
     (self.data / "params/d/AdbEnabled").symlink_to(adb_target)
-    # Case 2: multi-hop chain with `..` AFTER an intermediate symlink:
-    # params/d -> local/tmp/bundle/link/../../live-dest (where link -> nested/deep)
-    live_root = self.data / "fsd-hybrid/live-root"
-    deep_dir = live_root / "a/b"
+    # Case 2: multi-hop chain with `..` AFTER an intermediate symlink whose target
+    # itself sits inside an allowlisted dir (`local/tmp/a/b`):
+    # params/d -> ../local/tmp/bundle/link/../../live-params-dest (link -> local/tmp/a/b)
+    deep_dir = self.data / "local/tmp/a/b"
     deep_dir.mkdir(parents=True)
-    live_dir = live_root / "live-params-dest"
+    live_dir = self.data / "local/tmp/live-params-dest"
     shutil.move(str(self.data / "params/d"), str(live_dir))
     bundle = self.data / "local/tmp/bundle"
     bundle.mkdir(parents=True)
@@ -1655,8 +1655,10 @@ class TestTrimAgnos(unittest.TestCase):
     self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
     self.assertTrue(adb_target.is_file())
     self.assertTrue((bundle / "link").is_symlink())
+    self.assertTrue(deep_dir.is_dir())
     self.assertTrue((log_bundle / "hop").is_symlink())
     self.assertTrue((self.data / "params/d/AdbEnabled").is_file())
+    self.assertFalse((self.data / "local/tmp/app_zh-CH.mo").exists())
 
   def test_guard_refuses_trailing_newline_candidate_with_nested_mount(self):
     nl_dir = self.data / "bench-nl\n"
