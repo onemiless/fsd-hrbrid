@@ -1463,8 +1463,16 @@ if [ "$1" = is-active ]; then
   fi
   echo inactive; exit 3
 fi
+if [ "$1" = stop ] && [ "$2" = magic.service ] && [ "${FAKE_MAGIC_STOP_FAIL:-0}" = 1 ]; then
+  echo "Failed to stop magic.service" >&2
+  exit 1
+fi
 if [ "$1" = mask ] && [ "${FAKE_MASK_FAIL:-0}" = 1 ]; then
   echo "Failed to mask unit" >&2
+  exit 1
+fi
+if [ "$1" = reset-failed ] && [ "${FAKE_RESET_FAIL:-0}" = 1 ]; then
+  echo "Failed to reset-failed" >&2
   exit 1
 fi
 if [ "$1" = stop ] && [ "$2" = --no-block ] && [ -n "${FAKE_STOP_DELAY:-}" ]; then
@@ -1619,27 +1627,62 @@ class TestTrimAgnos(unittest.TestCase):
     self.assertTrue((live_params / "AdbEnabled").is_file())
     self.assertTrue((self.data / "params/d/GithubSshKeys").is_file())
 
+  def test_guard_protects_watched_file_symlink_and_intermediate_hops(self):
+    # Case 1: watched file symlinked into local/tmp
+    adb_target = self.data / "local/tmp/adb-live"
+    shutil.move(str(self.data / "params/d/AdbEnabled"), str(adb_target))
+    (self.data / "params/d/AdbEnabled").symlink_to(adb_target)
+    # Case 2: multi-hop chain params/d -> local/tmp/bundle/link -> data/live-dir
+    live_dir = self.data / "fsd-hybrid/live-params-dest"
+    shutil.move(str(self.data / "params/d"), str(live_dir))
+    bundle = self.data / "local/tmp/bundle"
+    bundle.mkdir(parents=True)
+    (bundle / "link").symlink_to(live_dir)
+    (self.data / "params/d").symlink_to(bundle / "link")
+    r = self.run_trim("--apply", "--data-only")
+    self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+    self.assertTrue(adb_target.is_file())
+    self.assertTrue((bundle / "link").is_symlink())
+    self.assertTrue((self.data / "params/d/AdbEnabled").is_file())
+
+  def test_guard_fails_closed_on_unresolvable_protected_symlink(self):
+    shutil.rmtree(self.data / "params/d")
+    (self.data / "params/d").symlink_to(self.data / "nonexistent-broken-target")
+    r = self.run_trim("--apply", "--data-only")
+    self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+    self.assertIn("unresolvable protected path", r.stderr)
+    self.assertTrue((self.data / "media/0/models/model.bin").is_file())
+
   def test_guard_refuses_redirected_glob_parent_and_protects_keep_realdata(self):
     shutil.rmtree(self.data / "log")
     (self.data / "log").symlink_to(self.data / "media/0/realdata")
+    (self.data / "local/tmp/rd-alias").symlink_to(self.data / "media/0/realdata")
     r = self.run_trim("--apply", "--data-only", "--keep-realdata")
     self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
     self.assertIn("symlinked parent directory", r.stdout)
+    self.assertTrue((self.data / "local/tmp/rd-alias").is_symlink())
     self.assertTrue((self.data / "media/0/realdata/seg1/rlog").is_file())
 
-  def test_guard_refuses_mounted_target_and_nested_mountpoint(self):
+  def test_guard_refuses_mounted_parent_and_escaped_octal_mountpoints(self):
+    log_mp = str((self.data / "log").resolve())
+    spaced_dir = self.data / "bench-copy 1"
+    spaced_mnt = spaced_dir / "mnt"
+    spaced_mnt.mkdir(parents=True)
+    (spaced_mnt / "keep").write_text("bind-data")
+    escaped_mp = str(spaced_mnt.resolve()).replace(" ", r"\040")  # reproduces \0401 octal boundary
     realdata_mp = str((self.data / "media/0/realdata").resolve())
-    nested_mp = str((self.data / "bench-c3hud-20261128/mnt").resolve())
-    (self.data / "bench-c3hud-20261128/mnt").mkdir(parents=True, exist_ok=True)
     self.mountinfo.write_text(
       f"50 29 8:12 /sub {realdata_mp} rw - ext4 /dev/sda12 rw\n"
-      f"51 29 8:12 /sub2 {nested_mp} rw - ext4 /dev/sda12 rw\n"
+      f"51 29 8:12 /sub2 {escaped_mp} rw - ext4 /dev/sda12 rw\n"
+      f"52 29 8:12 /sub3 {log_mp} rw - ext4 /dev/sda12 rw\n"
     )
     r = self.run_trim("--apply", "--data-only")
     self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+    self.assertIn("mounted parent directory", r.stdout)
     self.assertGreaterEqual(r.stdout.count("mountpoint"), 2, r.stdout)
+    self.assertTrue((self.data / "log/swaglog.1").is_file())
+    self.assertTrue((spaced_mnt / "keep").is_file())
     self.assertTrue((self.data / "media/0/realdata/seg1/rlog").is_file())
-    self.assertTrue((self.data / "bench-c3hud-20261128/x").is_file())
     self.assertFalse((self.data / "media/0/models").exists())
 
   def test_apply_services_only(self):
@@ -1668,6 +1711,16 @@ class TestTrimAgnos(unittest.TestCase):
     self.assertEqual(len(mask_calls), 1, mask_calls)
     self.assertNotIn("magic.service", mask_calls[0])
     self.assertIn("c3-ble-hci.service", mask_calls[0])
+
+  def test_sync_stop_and_reset_failed_errors_propagate_nonzero(self):
+    r1 = self.run_trim("--apply", "--services-only", extra_env={"FAKE_MAGIC_STOP_FAIL": "1"})
+    self.assertEqual(r1.returncode, 1, r1.stdout + r1.stderr)
+    self.assertIn("synchronous stop of magic.service failed", r1.stderr)
+    self.log.unlink(missing_ok=True)
+    (Path(self.tmp.name) / "calls.log.n").unlink(missing_ok=True)
+    r2 = self.run_trim("--apply", "--services-only", extra_env={"FAKE_RESET_FAIL": "1"})
+    self.assertEqual(r2.returncode, 1, r2.stdout + r2.stderr)
+    self.assertIn("systemctl reset-failed failed", r2.stderr)
 
   def test_service_mask_failure_propagates_nonzero(self):
     r = self.run_trim("--apply", "--services-only", extra_env={"FAKE_MASK_FAIL": "1"})
@@ -1699,15 +1752,18 @@ class TestTrimAgnos(unittest.TestCase):
     self.assert_no_destructive_calls()
 
   def test_run_services_boot_trim_behavior_and_escape_hatch(self):
+    fake_py = Path(self.tmp.name) / "bin" / "fake_py"
+    fake_py.write_text("#!/bin/sh\nexec sleep 30\n")
+    fake_py.chmod(0o755)
     for enabled in ("0", "1"):
       log_file = Path(self.tmp.name) / f"calls-{enabled}.log"
       data_dir = Path(self.tmp.name) / f"run-{enabled}"
       env = dict(self.env, TRIM_LOG=str(log_file), FSD_DATA_DIR=str(data_dir),
-                 FSD_TRIM_AGNOS_SERVICES=enabled, FSD_NO_SCREEN_UI="1", FSD_HTTP_PORT="0")
+                 FSD_PYTHON=str(fake_py), FSD_TRIM_AGNOS_SERVICES=enabled, FSD_NO_SCREEN_UI="1")
       p = subprocess.Popen(["bash", str(SCRIPTS / "run_services.sh")], env=env,
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
       try:
-        time.sleep(0.8)
+        time.sleep(0.5)
       finally:
         os.killpg(p.pid, signal.SIGTERM)
         p.wait(timeout=10)

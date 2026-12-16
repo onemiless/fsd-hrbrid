@@ -10,7 +10,7 @@ LOGS="${DATA}/logs"
 PORT="${FSD_HTTP_PORT:-8088}"
 HOST="${FSD_HTTP_HOST:-127.0.0.1}"  # loopback: use `adb forward tcp:8088 tcp:8088`; 0.0.0.0 serves the LAN
 MAX_LOG_BYTES=$((5 * 1024 * 1024))
-PY=/usr/bin/python3
+PY="${FSD_PYTHON:-/usr/bin/python3}"
 [ -x "${PY}" ] || PY="$(command -v python3)"
 
 # install_on_c3.sh creates ${DATA} owned by comma; if something left it root-owned, still run (logs to /tmp)

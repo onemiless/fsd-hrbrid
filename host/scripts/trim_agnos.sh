@@ -93,9 +93,19 @@ canon() {
   [ -n "${out}" ] || return 1
   printf '%s\n' "${out}"
 }
+canon_strict() {
+  local out
+  out="$(realpath -e -- "$1" 2>/dev/null)" || return 1
+  [ -n "${out}" ] || return 1
+  printf '%s\n' "${out}"
+}
 [ -d "${DATA_ROOT}" ] || die "${DATA_ROOT} is not a directory"
-DATA_REAL="$(canon "${DATA_ROOT}")" || die "failed to resolve ${DATA_ROOT}"
-CACHE_REAL="$(canon "${CACHE_ROOT}")" || die "failed to resolve ${CACHE_ROOT}"
+DATA_REAL="$(canon_strict "${DATA_ROOT}")" || die "failed to resolve ${DATA_ROOT}"
+if [ -e "${CACHE_ROOT}" ] || [ -L "${CACHE_ROOT}" ]; then
+  CACHE_REAL="$(canon_strict "${CACHE_ROOT}")" || die "failed to resolve ${CACHE_ROOT}"
+else
+  CACHE_REAL="$(canon "${CACHE_ROOT}")" || die "failed to resolve ${CACHE_ROOT}"
+fi
 { [ "${DATA_REAL}" != / ] && [ "${CACHE_REAL}" != / ]; } || die "refusing / as a data or cache root"
 
 # Test-only path overrides are honored ONLY when both roots are non-production and FSD_SKIP_ROOT_CHECK=1.
@@ -212,7 +222,12 @@ trim_services() {
     return
   fi
   echo "$(date -Is) trim_agnos: stopping ${SYNC_SERVICES[*]} (bounded 3s)"
-  for u in "${SYNC_SERVICES[@]}"; do timeout 3 "${SUDO[@]}" systemctl stop "$u" 2>&1 || true; done
+  for u in "${SYNC_SERVICES[@]}"; do
+    if ! timeout 3 "${SUDO[@]}" systemctl stop "$u" 2>&1; then
+      echo "$(date -Is) trim_agnos: ERROR: synchronous stop of ${u} failed or timed out" >&2
+      STATUS=1
+    fi
+  done
   if [ "${#GPU_DEVS[@]}" -gt 0 ]; then
     "${SUDO[@]}" chgrp gpu "${GPU_DEVS[@]}" 2>/dev/null || true
     "${SUDO[@]}" chmod 660 "${GPU_DEVS[@]}" 2>/dev/null || true
@@ -229,16 +244,95 @@ trim_services() {
 
 # ------------------------------------------------------------------ data
 
+# Walk every path component and symlink hop from $1 to its strict target, recording every
+# intermediate symlink path into PROTECT_TREES so deleting an ancestor of an intermediate hop
+# (e.g. params/d -> local/tmp/bundle/link -> /data/live) is always refused.
+collect_protected_hops() {
+  local cur="$1" hops=0 part rest built next_target dir_part resolved_dir
+  PROTECT_TREES+=("${cur}")
+  while [ "${hops}" -lt 40 ]; do
+    built=""
+    rest="${cur#/}"
+    local jumped=0
+    while [ -n "${rest}" ]; do
+      if [[ "${rest}" == */* ]]; then
+        part="${rest%%/*}"
+        rest="${rest#*/}"
+      else
+        part="${rest}"
+        rest=""
+      fi
+      [ -z "${part}" ] && continue
+      built="${built}/${part}"
+      if [ -L "${built}" ]; then
+        PROTECT_TREES+=("${built}")
+        next_target="$(readlink -- "${built}")" || die "failed to read symlink: ${built}"
+        [ -n "${next_target}" ] || die "empty symlink target: ${built}"
+        if [[ "${next_target}" != /* ]]; then
+          dir_part="$(dirname -- "${built}")"
+          resolved_dir="$(canon_strict "${dir_part}")" || die "failed to resolve symlink parent: ${dir_part}"
+          next_target="${resolved_dir}/${next_target}"
+        fi
+        # Normalize .. and . lexically without skipping the next hop's symlinks
+        next_target="$(realpath -m -s -- "${next_target}" 2>/dev/null)" || die "failed to normalize hop: ${next_target}"
+        if [ -n "${rest}" ]; then
+          cur="${next_target}/${rest}"
+        else
+          cur="${next_target}"
+        fi
+        PROTECT_TREES+=("${next_target}")
+        hops=$((hops + 1))
+        jumped=1
+        break
+      fi
+    done
+    [ "${jumped}" = 0 ] && break
+  done
+  [ "${hops}" -lt 40 ] || die "too many symlink hops in protected path: $1"
+}
+
 add_protected_tree() {
   local raw="$1" resolved
-  resolved="$(canon "${raw}")" || die "failed to resolve protected path: ${raw}"
-  PROTECT_TREES+=("${raw}" "${resolved}")
+  if [ -e "${raw}" ] || [ -L "${raw}" ]; then
+    resolved="$(canon_strict "${raw}")" || die "unresolvable protected path: ${raw}"
+    collect_protected_hops "${raw}"
+    PROTECT_TREES+=("${resolved}")
+  else
+    resolved="$(canon "${raw}")" || die "failed to resolve protected path: ${raw}"
+    PROTECT_TREES+=("${raw}" "${resolved}")
+  fi
 }
 
 add_protected_dir() {
   local raw="$1" resolved
-  resolved="$(canon "${raw}")" || die "failed to resolve protected dir: ${raw}"
-  PROTECT_DIRS+=("${raw}" "${resolved}")
+  if [ -e "${raw}" ] || [ -L "${raw}" ]; then
+    resolved="$(canon_strict "${raw}")" || die "unresolvable protected dir: ${raw}"
+    PROTECT_DIRS+=("${raw}" "${resolved}")
+  else
+    resolved="$(canon "${raw}")" || die "failed to resolve protected dir: ${raw}"
+    PROTECT_DIRS+=("${raw}" "${resolved}")
+  fi
+}
+
+unescape_mountinfo() {
+  local s="$1" out=""
+  if [[ "${s}" != *\\* ]]; then
+    printf '%s' "${s}"
+    return
+  fi
+  while [ -n "${s}" ]; do
+    if [ "${s:0:1}" = '\' ] && [ "${#s}" -ge 4 ]; then
+      case "${s:0:4}" in
+        '\040') out+=" "; s="${s:4}"; continue ;;
+        '\011') out+=$'\t'; s="${s:4}"; continue ;;
+        '\012') out+=$'\n'; s="${s:4}"; continue ;;
+        '\134') out+='\'; s="${s:4}"; continue ;;
+      esac
+    fi
+    out+="${s:0:1}"
+    s="${s:1}"
+  done
+  printf '%s' "${out}"
 }
 
 PROTECT_TREES=() PROTECT_DIRS=("${DATA_REAL}" "${CACHE_REAL}")
@@ -248,7 +342,7 @@ load_mountpoints() {
   [ -r "${MOUNTINFO}" ] || die "cannot read mountinfo: ${MOUNTINFO}"
   while read -r _id _pid _maj _root mp_raw _; do
     [ -n "${mp_raw:-}" ] || continue
-    printf -v mp '%b' "${mp_raw}"
+    mp="$(unescape_mountinfo "${mp_raw}")"
     MOUNTPOINTS+=("${mp}")
   done < "${MOUNTINFO}"
 }
