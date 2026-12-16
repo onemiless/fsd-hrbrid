@@ -19,6 +19,7 @@ import math
 import os
 import signal
 import socket
+import stat
 import struct
 import sys
 import time
@@ -27,6 +28,7 @@ from pathlib import Path
 from host import common, protocol, web_ui
 
 DRM_SOCK_PATH = "/tmp/drmfd.sock"
+DRM_DEVICE_PATH = "/dev/dri/card0"
 BACKLIGHT_DIR = Path("/sys/class/backlight/panel0-backlight")
 POWER_SUPPLY_DIR = Path("/sys/class/power_supply")
 FONT_CANDIDATES_SANS = (
@@ -113,6 +115,35 @@ def acquire_drm_fd(sock_path=DRM_SOCK_PATH, timeout_s=15.0):
         pass
       if time.monotonic() >= deadline:
         raise TimeoutError(f"timed out waiting for {sock_path}: {last_err}") from last_err
+      time.sleep(0.2)
+
+
+def open_drm_fd(sock_path=DRM_SOCK_PATH, drm_device=DRM_DEVICE_PATH, timeout_s=15.0):
+  """Acquire a DRM master FD: via magic.service socket when present, or directly from /dev/dri/card0.
+
+  Returns (sock_or_None, drm_fd, source_desc). Direct DRM allows running without AGNOS magic.service.
+  """
+  if sock_path:
+    try:
+      if stat.S_ISSOCK(os.stat(str(sock_path)).st_mode):
+        try:
+          sock, fd = acquire_drm_fd(sock_path, timeout_s=min(3.0, float(timeout_s)))
+          return sock, fd, str(sock_path)
+        except TimeoutError:
+          pass  # stale socket after magic.service stopped; fall back to direct DRM
+    except OSError:
+      pass
+
+  deadline = time.monotonic() + max(0.1, float(timeout_s))
+  last_err = None
+  while True:
+    try:
+      fd = os.open(str(drm_device), os.O_RDWR | os.O_CLOEXEC)
+      return None, fd, str(drm_device)
+    except OSError as e:
+      last_err = e
+      if time.monotonic() >= deadline:
+        raise TimeoutError(f"timed out opening {drm_device}: {last_err}") from last_err
       time.sleep(0.2)
 
 
@@ -758,7 +789,7 @@ def _poll_tap(rl, prev_touch_down):
   return None, False
 
 
-def run_screen_ui(data_dir, drm_sock=DRM_SOCK_PATH, fps=10, log=print):
+def run_screen_ui(data_dir, drm_sock=DRM_SOCK_PATH, drm_device=DRM_DEVICE_PATH, fps=10, log=print):
   import pyray as rl  # imported lazily so host unit tests run on systems without pyray
 
   stop = False
@@ -770,9 +801,9 @@ def run_screen_ui(data_dir, drm_sock=DRM_SOCK_PATH, fps=10, log=print):
   signal.signal(signal.SIGTERM, _on_sig)
   signal.signal(signal.SIGINT, _on_sig)
 
-  sock, drm_fd = acquire_drm_fd(drm_sock, timeout_s=20.0)
+  sock, drm_fd, drm_src = open_drm_fd(drm_sock, drm_device=drm_device, timeout_s=20.0)
   os.environ["DRM_FD"] = str(drm_fd)
-  log(f"screen_ui: acquired DRM_FD={drm_fd} from {drm_sock}")
+  log(f"screen_ui: acquired DRM_FD={drm_fd} from {drm_src}")
 
   power = ScreenPowerController()
   dash = None
@@ -847,10 +878,11 @@ def run_screen_ui(data_dir, drm_sock=DRM_SOCK_PATH, fps=10, log=print):
       os.close(drm_fd)
     except OSError:
       pass
-    try:
-      sock.close()
-    except OSError:
-      pass
+    if sock is not None:
+      try:
+        sock.close()
+      except OSError:
+        pass
     log("screen_ui: exited cleanly")
   return 0
 
@@ -859,9 +891,10 @@ def main(argv=None):
   ap = argparse.ArgumentParser(description="Comma 3 / 3X native OLED dashboard for fsd-hybrid")
   ap.add_argument("--data-dir", default="/data/fsd-hybrid")
   ap.add_argument("--drm-sock", default=DRM_SOCK_PATH)
+  ap.add_argument("--drm-device", default=DRM_DEVICE_PATH)
   ap.add_argument("--fps", type=int, default=10)
   args = ap.parse_args(argv)
-  return run_screen_ui(args.data_dir, drm_sock=args.drm_sock, fps=args.fps)
+  return run_screen_ui(args.data_dir, drm_sock=args.drm_sock, drm_device=args.drm_device, fps=args.fps)
 
 
 if __name__ == "__main__":

@@ -1313,6 +1313,17 @@ class TestScreenUi(unittest.TestCase):
       with self.assertRaises(TimeoutError):
         su.acquire_drm_fd(Path(td) / "missing.sock", timeout_s=0.15)
 
+      # Direct DRM fallback when magic.service socket is absent
+      fake_drm = Path(td) / "card0"
+      fake_drm.write_bytes(b"DRM")
+      sock2, fd2, src2 = su.open_drm_fd(Path(td) / "missing.sock", drm_device=fake_drm, timeout_s=0.5)
+      try:
+        self.assertIsNone(sock2)
+        self.assertEqual(src2, str(fake_drm))
+        self.assertEqual(os.read(fd2, 3), b"DRM")
+      finally:
+        os.close(fd2)
+
   def test_power_controller_dim_sleep_wake(self):
     with tempfile.TemporaryDirectory() as td:
       bl = Path(td)
