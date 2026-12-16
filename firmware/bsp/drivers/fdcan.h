@@ -97,7 +97,8 @@ void process_can(uint8_t can_number) {
     const bool was_tfe = (FDCANx->IR & FDCAN_IR_TFE) != 0U;
     FDCANx->IR = FDCAN_IR_TFE; // Clear Tx FIFO Empty flag only (W1C)
     if (was_tfe && (FDCANx->TXBRP == 0U)) {
-      fsd_bsp_can_tx_done_hook(bus_number);
+      const bool sw_empty = (can_queues[bus_number]->w_ptr == can_queues[bus_number]->r_ptr);
+      fsd_bsp_can_tx_done_hook(bus_number, 0U, false, sw_empty);
     }
 
     if ((FDCANx->TXFQS & FDCAN_TXFQS_TFQF) == 0U) {
@@ -236,10 +237,17 @@ bool can_abort_hw_tx(uint8_t can_number) {
     return true;
   }
   can_health[can_number].total_tx_lost_cnt += (uint32_t)__builtin_popcount(pending);
-  // Bosch M_CAN §3.5.7 discourages TXBCR in Tx FIFO mode (TFQM=0): entering CCCR.INIT
-  // cleanly halts TX, clears TXBRP, and resets Tx FIFO indices. Exit INIT to keep RX
-  // active in physical bypass; on timeout keep INIT set so TX stays inhibited until re-init.
+  // Bosch M_CAN §3.5.7 discourages TXBCR in Tx FIFO mode (TFQM=0): enter CCCR.INIT
+  // (bounded), confirm TXBRP == 0 BEFORE exiting INIT, and keep INIT asserted on EVERY
+  // failure path (including CSA timeout) so TX remains hard-inhibited until re-init.
   if (!fdcan_request_init_timeout(FDCANx, 2U)) {
+    FDCANx->CCCR |= FDCAN_CCCR_INIT;
+    return false;
+  }
+  for (uint32_t i = 0U; (FDCANx->TXBRP != 0U) && (i < 200U); i++) {
+    delay(100);
+  }
+  if (FDCANx->TXBRP != 0U) {
     return false;
   }
   FDCANx->IR = FDCAN_IR_TFE | FDCAN_IR_TC | FDCAN_IR_TCF;

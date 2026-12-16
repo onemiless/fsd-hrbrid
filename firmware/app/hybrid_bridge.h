@@ -172,7 +172,7 @@ typedef struct {
   uint32_t can_tx_done_cnt[FSD_FW_BUS_CNT]; /* Hardware TX wire completions (bxCAN TXOK / FDCAN TFE) */
   uint32_t rx_rtr_cnt;            /* Remote frames: forwarded opaque, never decoded */
   uint32_t rx_bad_dlc_cnt;        /* Classic frames with DLC > 8: dropped */
-  bool x488_tx_inflight;          /* Queued 0x488 awaiting hardware TX completion */
+  uint32_t x488_tx_inflight_cnt;  /* Count of queued Bus 2->0 0x488 frames awaiting HW TX completion */
   FsdCanPacket x488_last_queued;
   int32_t x488_last_orig_01deg;
   uint8_t x488_last_ctrl_type;
@@ -221,22 +221,32 @@ static inline void fsd_fw_drop_relay(FsdFw *fw) {
   fw->hal.set_relay(false);
   fw->hal.can_abort_tx();
   fw->tx_aborted_cnt++;
-  if (fw->x488_tx_inflight) {
-    /* A queued 0x488 may have been canceled before reaching the wire: clear TX ref + record abort */
-    fw->x488_tx_inflight = false;
+  if (fw->x488_tx_inflight_cnt > 0U) {
+    /* Queued 0x488 frame(s) may have been canceled before reaching the wire: clear TX ref + record abort */
+    fw->x488_tx_inflight_cnt = 0U;
     fw->ctx.last_tx_angle_valid = false;
     fsd_hybrid_emit_steer_event(&fw->ctx, &fw->x488_last_queued, fw->x488_last_orig_01deg, FSD_BUS_DROP,
                                 false, fw->x488_last_ctrl_type, FSD_GUARD_FWD_TX_ABORTED);
   }
 }
 
-/* Hardware TX completion hook: distinguishes confirmed wire TX from software enqueue */
-static inline void fsd_fw_on_can_tx_done(FsdFw *fw, uint8_t bus) {
+/*
+ * Hardware TX completion hook: distinguishes confirmed wire TX from software enqueue.
+ * - bxCAN passes the exact completed mailbox (addr, extended) with bus_drained=false:
+ *   unrelated PARTY frames never clear an in-flight 0x488.
+ * - FDCAN passes bus_drained=true only when BOTH hardware TXBRP == 0 and the software
+ *   TX queue for `bus` are completely empty (zero queued or pending frames remain).
+ */
+static inline void fsd_fw_on_can_tx_done(FsdFw *fw, uint8_t bus, uint32_t addr, bool extended, bool bus_drained) {
   if (bus < FSD_FW_BUS_CNT) {
     fw->can_tx_done_cnt[bus]++;
   }
   if (bus == FSD_BUS_PARTY) {
-    fw->x488_tx_inflight = false;
+    if (bus_drained) {
+      fw->x488_tx_inflight_cnt = 0U;
+    } else if (!extended && (addr == FSD_CAN_ID_DAS_STEERING_CTRL) && (fw->x488_tx_inflight_cnt > 0U)) {
+      fw->x488_tx_inflight_cnt--;
+    }
   }
 }
 
@@ -338,7 +348,7 @@ static inline void fsd_fw_on_can_rx(FsdFw *fw, const CANPacket_t *rx, uint32_t n
         fw->can_fwd_cnt[bus]++;
       }
       if (is_x488 && ((uint8_t)dest == FSD_BUS_PARTY)) {
-        fw->x488_tx_inflight = true;
+        fw->x488_tx_inflight_cnt++;
         fw->x488_last_queued = x488_pkt;
         fw->x488_last_orig_01deg = x488_orig_01deg;
         fw->x488_last_ctrl_type = fw->ctx.last_steer_ctrl.logical_ctrl_type;

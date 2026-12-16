@@ -151,8 +151,8 @@ void fsd_bsp_can_rx_hook(const CANPacket_t *pkt) {
   fsd_fw_on_can_rx(&g_fw, pkt, microsecond_timer_get());
 }
 
-void fsd_bsp_can_tx_done_hook(uint8_t bus_number) {
-  fsd_fw_on_can_tx_done(&g_fw, bus_number);
+void fsd_bsp_can_tx_done_hook(uint8_t bus_number, uint32_t addr, bool extended, bool bus_drained) {
+  fsd_fw_on_can_tx_done(&g_fw, bus_number, addr, extended, bus_drained);
 }
 
 int comms_control_handler(ControlPacket_t *req, uint8_t *resp, uint8_t transport) {

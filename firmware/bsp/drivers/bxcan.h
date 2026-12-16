@@ -89,7 +89,10 @@ void process_can(uint8_t can_number) {
       // (the bridge mirrors a receipt only for frames it modified).
       if ((CANx->TSR & CAN_TSR_RQCP0) == CAN_TSR_RQCP0) {
         if ((CANx->TSR & CAN_TSR_TXOK0) == CAN_TSR_TXOK0) {
-          fsd_bsp_can_tx_done_hook(bus_number);
+          const uint32_t tir = CANx->sTxMailBox[0].TIR;
+          const bool done_ext = ((tir >> 2) & 0x1U) != 0U;
+          const uint32_t done_addr = done_ext ? (tir >> 3) : (tir >> 21);
+          fsd_bsp_can_tx_done_hook(bus_number, done_addr, done_ext, false);
         }
         // clear interrupt (direct W1C write for mailbox 0 only)
         CANx->TSR = CAN_TSR_RQCP0;

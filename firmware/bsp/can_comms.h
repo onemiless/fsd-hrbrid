@@ -58,13 +58,14 @@ int comms_can_read(uint8_t *data, uint32_t max_len, uint8_t transport) {
   }
   asm_buffer *const rb = &can_read_buffers[transport];
 
-  // Send tail of previous message if it is in buffer
+  // Send tail of previous message if it is in buffer (counted toward COMMS_CAN_READ_MAX_PKTS)
   if (rb->ptr > 0U) {
     uint32_t overflow_len = MIN(max_len - pos, rb->ptr);
     (void)memcpy(&data[pos], rb->data, overflow_len);
     pos += overflow_len;
     (void)memcpy(rb->data, &rb->data[overflow_len], rb->ptr - overflow_len);
     rb->ptr -= overflow_len;
+    pkts++;
   }
 
   if (rb->ptr == 0U) {

@@ -793,21 +793,31 @@ static void test_forward_enqueue_failure_latches_bypass(void) {
   memset(&sim, 0, sizeof(sim));
   fw_arm(&fw, &sim, 20.0f);
   (void)fw_cycle(&fw, &sim, &CYC_IDLE_DRIVE);
-  ASSERT_TRUE(fw.x488_tx_inflight);
-  fsd_fw_on_can_tx_done(&fw, FSD_BUS_PARTY);
-  ASSERT_TRUE(!fw.x488_tx_inflight);
-  ASSERT_EQ(fw.can_tx_done_cnt[FSD_BUS_PARTY], 1U);
+  const uint32_t inflight_before = fw.x488_tx_inflight_cnt;
+  ASSERT_TRUE(inflight_before > 0U);
+  /* An unrelated PARTY TX (0x2B9) completing ahead of queued 0x488 must NOT clear 0x488 inflight */
+  fsd_fw_on_can_tx_done(&fw, FSD_BUS_PARTY, FSD_CAN_ID_DAS_CONTROL, false, false);
+  ASSERT_EQ(fw.x488_tx_inflight_cnt, inflight_before);
+  /* Exact 0x488 completion decrements by one; full HW+SW bus drain clears all remaining */
+  fsd_fw_on_can_tx_done(&fw, FSD_BUS_PARTY, FSD_CAN_ID_DAS_STEERING_CTRL, false, false);
+  ASSERT_EQ(fw.x488_tx_inflight_cnt, inflight_before - 1U);
+  fsd_fw_on_can_tx_done(&fw, FSD_BUS_PARTY, 0U, false, true);
+  ASSERT_EQ(fw.x488_tx_inflight_cnt, 0U);
+  ASSERT_EQ(fw.can_tx_done_cnt[FSD_BUS_PARTY], 3U);
 
   /* Queue another 0x488 without completing TX, then trigger an ISR fault -> FWD_TX_ABORTED */
   (void)fw_cycle(&fw, &sim, &CYC_IDLE_DRIVE);
-  ASSERT_TRUE(fw.x488_tx_inflight);
+  ASSERT_EQ(fw.x488_tx_inflight_cnt, 1U);
+  /* Unrelated frame completing before fault still leaves 0x488 in-flight */
+  fsd_fw_on_can_tx_done(&fw, FSD_BUS_PARTY, FSD_CAN_ID_DAS_CONTROL, false, false);
+  ASSERT_EQ(fw.x488_tx_inflight_cnt, 1U);
   while (fsd_steer_ring_pop(&fw.ctx.steer_ring, &last_evt)) {
   }
   sim.now_us += 20000U;
   const FsdCanPacket epas_fault = make_0x370(0.0f, 0.0f, 0U, FSD_EAC_FAULT, 0U, false, true,
                                              sim.cnt_370++ & 0x0FU, sim.now_us);
   fw_rx(&fw, &epas_fault);
-  ASSERT_TRUE(!fw.x488_tx_inflight);
+  ASSERT_EQ(fw.x488_tx_inflight_cnt, 0U);
   ASSERT_TRUE(!fw.ctx.last_tx_angle_valid);
   ASSERT_TRUE(fsd_steer_ring_pop(&fw.ctx.steer_ring, &last_evt));
   ASSERT_EQ(last_evt.dest_bus, FSD_BUS_DROP);
