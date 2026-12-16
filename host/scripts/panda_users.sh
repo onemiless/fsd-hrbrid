@@ -10,38 +10,40 @@ PANDA_USER_PATTERNS=(
 )
 
 stop_panda_users() {
-  if command -v systemctl >/dev/null 2>&1; then
-    local load_state active_state
-    load_state="$(systemctl show -p LoadState --value comma.service 2>&1)" || {
-      echo "Failed to query comma.service LoadState: ${load_state}" >&2
-      return 1
-    }
-    case "${load_state}" in
-      not-found)
-        ;;
-      loaded|masked|bad-setting|error|stub)
-        if ! systemctl stop comma.service; then
-          echo "Failed to stop comma.service" >&2
-          return 1
-        fi
-        active_state="$(systemctl show -p ActiveState --value comma.service 2>&1)" || {
-          echo "Failed to verify comma.service ActiveState: ${active_state}" >&2
-          return 1
-        }
-        case "${active_state}" in
-          inactive|failed) ;;
-          *)
-            echo "comma.service is still '${active_state}' after stop" >&2
-            return 1
-            ;;
-        esac
-        ;;
-      *)
-        echo "Unknown comma.service LoadState '${load_state}'; failing closed" >&2
-        return 1
-        ;;
-    esac
+  if ! command -v systemctl >/dev/null 2>&1; then
+    echo "systemctl not found; cannot verify comma.service is stopped (failing closed)" >&2
+    return 1
   fi
+  local load_state active_state
+  load_state="$(systemctl show -p LoadState --value comma.service 2>&1)" || {
+    echo "Failed to query comma.service LoadState: ${load_state}" >&2
+    return 1
+  }
+  case "${load_state}" in
+    not-found)
+      ;;
+    loaded|masked|bad-setting|error|stub)
+      if ! systemctl stop comma.service; then
+        echo "Failed to stop comma.service" >&2
+        return 1
+      fi
+      active_state="$(systemctl show -p ActiveState --value comma.service 2>&1)" || {
+        echo "Failed to verify comma.service ActiveState: ${active_state}" >&2
+        return 1
+      }
+      case "${active_state}" in
+        inactive|failed) ;;
+        *)
+          echo "comma.service is still '${active_state}' after stop" >&2
+          return 1
+          ;;
+      esac
+      ;;
+    *)
+      echo "Unknown comma.service LoadState '${load_state}'; failing closed" >&2
+      return 1
+      ;;
+  esac
   if id comma >/dev/null 2>&1; then
     su -s /bin/bash comma -c "tmux kill-session -t comma 2>/dev/null || true"
   fi
