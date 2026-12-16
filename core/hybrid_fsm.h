@@ -781,6 +781,7 @@ static inline void fsd_hybrid_tick_10hz(FsdHybridContext *ctx, uint32_t now_us,
   }
 
   const bool rx_fresh_ok = fsd_safety_check_timeouts(&ctx->safety, now_us);
+  const bool had_rx_break = fsd_safety_take_continuity_break(&ctx->safety);
   if (ctx->safety.slots[FSD_RX_SLOT_DAS_STEERING].lagging) {
     ctx->last_tx_angle_valid = false;
   }
@@ -804,6 +805,12 @@ static inline void fsd_hybrid_tick_10hz(FsdHybridContext *ctx, uint32_t now_us,
       if (!all_healthy || !fsd_safety_coop_fresh(&ctx->safety, now_us) ||
           !fsd_safety_arming_samples_ok(&ctx->safety)) {
         ctx->healthy_window_active = false;
+        break;
+      }
+      if (had_rx_break) {
+        /* Any freshness gap, invalid sample, or counter glitch between ticks restarts the arming window */
+        ctx->healthy_window_active = true;
+        ctx->healthy_since_us = now_us;
         break;
       }
       if (!ctx->healthy_window_active) {

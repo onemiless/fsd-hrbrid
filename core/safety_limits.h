@@ -66,6 +66,7 @@ typedef struct {
   bool v_di_seen;
   bool v_esp_seen;
   bool speed_mismatch;
+  bool continuity_broken;  /* Latched on any gap/invalid/counter-glitch/mismatch until consumed by supervisor */
   uint32_t rx_invalid_cnt;
 } FsdSafetyMonitor;
 
@@ -155,6 +156,7 @@ static inline bool fsd_safety_rx_check(FsdSafetyMonitor *mon, const FsdCanPacket
   slot->last_ts_us = pkt->ts_us;
   slot->lagging = false;
 
+  bool cnt_ok = true;
   if (!slot->seen) {
     slot->seen = true;
     slot->last_counter = cnt;
@@ -166,6 +168,7 @@ static inline bool fsd_safety_rx_check(FsdSafetyMonitor *mon, const FsdCanPacket
         slot->wrong_counters--;
       }
     } else {
+      cnt_ok = false;
       if (slot->wrong_counters < FSD_MAX_WRONG_COUNTERS) {
         slot->wrong_counters++;
       }
@@ -174,11 +177,15 @@ static inline bool fsd_safety_rx_check(FsdSafetyMonitor *mon, const FsdCanPacket
   }
 
   const bool valid = fsd_safety_slot_valid(slot);
-  if (!valid) {
-    mon->rx_invalid_cnt++;
+  if (!valid || !cnt_ok) {
+    if (!valid) {
+      mon->rx_invalid_cnt++;
+    }
     slot->valid_samples = 0U;
+    mon->continuity_broken = true;
   } else if (gap) {
     slot->valid_samples = 1U;
+    mon->continuity_broken = true;
   } else if (slot->valid_samples < 255U) {
     slot->valid_samples++;
   }
@@ -196,8 +203,17 @@ static inline bool fsd_safety_update_speeds(FsdSafetyMonitor *mon, bool is_esp, 
   }
   if (mon->v_di_seen && mon->v_esp_seen) {
     mon->speed_mismatch = fabsf(mon->v_esp_mps - mon->v_di_mps) > FSD_SPEED_MISMATCH_MAX_MPS;
+    if (mon->speed_mismatch) {
+      mon->continuity_broken = true;
+    }
   }
   return !mon->speed_mismatch;
+}
+
+static inline bool fsd_safety_take_continuity_break(FsdSafetyMonitor *mon) {
+  const bool broken = mon->continuity_broken;
+  mon->continuity_broken = false;
+  return broken;
 }
 
 static inline bool fsd_safety_check_timeouts(FsdSafetyMonitor *mon, uint32_t now_us) {
@@ -211,6 +227,7 @@ static inline bool fsd_safety_check_timeouts(FsdSafetyMonitor *mon, uint32_t now
     if (fsd_elapsed_us(now_us, slot->last_ts_us) > slot->timeout_us) {
       slot->lagging = true;
       slot->valid_samples = 0U;
+      mon->continuity_broken = true;
     }
     if (!fsd_safety_slot_valid(slot)) {
       all_ok = false;

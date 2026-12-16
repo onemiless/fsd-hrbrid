@@ -250,6 +250,91 @@ static void test_arming_blocks_after_min_samples_followed_by_500ms_silence(void)
   ASSERT_EQ(ctx.safety.slots[FSD_RX_SLOT_EPAS_STATUS].valid_samples, 1U);
 }
 
+static void test_arming_gap_and_recovery_between_ticks_resets_window(void) {
+  const FsdHybridConfig cfg = fsd_config_default_m3();
+  FsdHybridContext ctx;
+  TestBusSim sim = {0};
+  fsd_hybrid_init(&ctx, &cfg);
+
+  /* Enter ARMING_WAIT and run 400 ms of clean streaming (just short of 500 ms arming window) */
+  for (int i = 0; i < 6; i++) {
+    sim_feed_healthy_cycle(&ctx, &sim, 20.0f, 0.0f, 0.0f, 0U, FSD_EAC_AVAILABLE,
+                           FSD_AP_AVAILABLE, 1U, 0U, 0U, FSD_GEAR_D, 1U, 0.0f, 0U, true, NULL, NULL);
+  }
+  fsd_hybrid_tick_10hz(&ctx, sim.now_us, true, 13800U); /* BOOT_BYPASS -> ARMING_WAIT */
+  ASSERT_EQ(ctx.state, HYBRID_STATE_ARMING_WAIT);
+
+  for (int tick = 0; tick < 5; tick++) { /* tick 0 starts window; tick 4 is +400 ms into window */
+    for (int i = 0; i < 5; i++) {
+      sim_feed_healthy_cycle(&ctx, &sim, 20.0f, 0.0f, 0.0f, 0U, FSD_EAC_AVAILABLE,
+                             FSD_AP_AVAILABLE, 1U, 0U, 0U, FSD_GEAR_D, 1U, 0.0f, 0U, true, NULL, NULL);
+    }
+    fsd_hybrid_tick_10hz(&ctx, sim.now_us, true, 13800U);
+    ASSERT_EQ(ctx.state, HYBRID_STATE_ARMING_WAIT);
+  }
+  ASSERT_TRUE(ctx.healthy_window_active);
+  const uint32_t orig_since = ctx.healthy_since_us;
+
+  /*
+   * Between the +400 ms and +500 ms 10 Hz ticks:
+   * - 0x370 goes silent for 60 ms (> 50 ms coop_fresh_us),
+   * - then 5 consecutive valid 100 Hz 0x370 recovery frames arrive at +60, +70, +80, +90, +100 ms
+   *   so valid_samples is back to 5 and coop_fresh is true right at the +500 ms tick!
+   */
+  const uint32_t t_base = sim.now_us;
+  for (int step = 1; step <= 5; step++) {
+    const uint32_t ts = t_base + (uint32_t)(step * 20000);
+    sim.now_us = ts;
+    FsdCanPacket p221 = make_0x221(3U, sim.cnt_221++ & 0x0FU, ts);
+    FsdCanPacket p118 = make_0x118(FSD_GEAR_D, sim.cnt_118++ & 0x0FU, ts);
+    FsdCanPacket p257 = make_0x257(20.0f, false, sim.cnt_257++ & 0x0FU, ts);
+    FsdCanPacket p155 = make_0x155(20.0f, true, false, sim.cnt_155++ & 0x0FU, ts);
+    FsdCanPacket p145 = make_0x145(1U, sim.cnt_145++ & 0x0FU, ts);
+    FsdCanPacket p286 = make_0x286(1U, 0U, sim.cnt_286++ & 0x0FU, ts);
+    FsdCanPacket p2b9 = make_0x2b9(90.0f, 0U, 0U, -0.5f, 0.5f, sim.cnt_2b9++ & 0x07U, ts);
+    FsdCanPacket p39b = make_0x39b(FSD_AP_AVAILABLE, 0U, 0U, 0U, 0U, 80U, sim.cnt_39b++ & 0x0FU, ts);
+    FsdCanPacket p488 = make_0x488(0.0f, 0U, true, 0U, sim.cnt_488++ & 0x0FU, ts);
+    (void)fsd_hybrid_process_rx_and_fwd(&ctx, &p221);
+    (void)fsd_hybrid_process_rx_and_fwd(&ctx, &p118);
+    (void)fsd_hybrid_process_rx_and_fwd(&ctx, &p257);
+    (void)fsd_hybrid_process_rx_and_fwd(&ctx, &p155);
+    (void)fsd_hybrid_process_rx_and_fwd(&ctx, &p145);
+    (void)fsd_hybrid_process_rx_and_fwd(&ctx, &p286);
+    (void)fsd_hybrid_process_rx_and_fwd(&ctx, &p2b9);
+    (void)fsd_hybrid_process_rx_and_fwd(&ctx, &p39b);
+    (void)fsd_hybrid_process_rx_and_fwd(&ctx, &p488);
+    if (step >= 3) { /* 60 ms gap, then 5 recovery frames at +60, +70, +80, +90, +100 ms */
+      if (step > 3) {
+        FsdCanPacket p370_mid = make_0x370(0.0f, 0.0f, 0U, FSD_EAC_AVAILABLE, 0U, false, true,
+                                           sim.cnt_370++ & 0x0FU, ts - 10000U);
+        (void)fsd_hybrid_process_rx_and_fwd(&ctx, &p370_mid);
+      }
+      FsdCanPacket p370 = make_0x370(0.0f, 0.0f, 0U, FSD_EAC_AVAILABLE, 0U, false, true,
+                                     sim.cnt_370++ & 0x0FU, ts);
+      (void)fsd_hybrid_process_rx_and_fwd(&ctx, &p370);
+    }
+  }
+  ASSERT_TRUE(fsd_safety_coop_fresh(&ctx.safety, sim.now_us));
+  ASSERT_TRUE(fsd_safety_arming_samples_ok(&ctx.safety));
+
+  /* The +500 ms tick must NOT arm using the pre-gap window; it must restart healthy_since_us */
+  fsd_hybrid_tick_10hz(&ctx, sim.now_us, true, 13800U);
+  ASSERT_EQ(ctx.state, HYBRID_STATE_ARMING_WAIT);
+  ASSERT_TRUE(ctx.healthy_window_active);
+  ASSERT_EQ(ctx.healthy_since_us, sim.now_us);
+  ASSERT_TRUE(ctx.healthy_since_us != orig_since);
+
+  /* Another uninterrupted 500 ms after recovery then arms cleanly */
+  for (int tick = 0; tick < 5; tick++) {
+    for (int i = 0; i < 5; i++) {
+      sim_feed_healthy_cycle(&ctx, &sim, 20.0f, 0.0f, 0.0f, 0U, FSD_EAC_AVAILABLE,
+                             FSD_AP_AVAILABLE, 1U, 0U, 0U, FSD_GEAR_D, 1U, 0.0f, 0U, true, NULL, NULL);
+    }
+    fsd_hybrid_tick_10hz(&ctx, sim.now_us, true, 13800U);
+  }
+  ASSERT_EQ(ctx.state, HYBRID_STATE_PASSTHROUGH);
+}
+
 int main(void) {
   test_can_timeout_drops_to_physical_bypass();
   test_speed_mismatch_triggers_fault_bypass();
@@ -261,6 +346,7 @@ int main(void) {
   test_epas_50ms_stale_blocks_modification();
   test_arming_requires_continuous_samples();
   test_arming_blocks_after_min_samples_followed_by_500ms_silence();
+  test_arming_gap_and_recovery_between_ticks_resets_window();
   printf("test_fault_injection: PASS\n");
   return 0;
 }
