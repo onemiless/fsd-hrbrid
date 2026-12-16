@@ -1632,18 +1632,43 @@ class TestTrimAgnos(unittest.TestCase):
     adb_target = self.data / "local/tmp/adb-live"
     shutil.move(str(self.data / "params/d/AdbEnabled"), str(adb_target))
     (self.data / "params/d/AdbEnabled").symlink_to(adb_target)
-    # Case 2: multi-hop chain params/d -> local/tmp/bundle/link -> data/live-dir
-    live_dir = self.data / "fsd-hybrid/live-params-dest"
+    # Case 2: multi-hop chain with `..` AFTER an intermediate symlink:
+    # params/d -> local/tmp/bundle/link/../../live-dest (where link -> nested/deep)
+    live_root = self.data / "fsd-hybrid/live-root"
+    deep_dir = live_root / "a/b"
+    deep_dir.mkdir(parents=True)
+    live_dir = live_root / "live-params-dest"
     shutil.move(str(self.data / "params/d"), str(live_dir))
     bundle = self.data / "local/tmp/bundle"
     bundle.mkdir(parents=True)
-    (bundle / "link").symlink_to(live_dir)
-    (self.data / "params/d").symlink_to(bundle / "link")
+    (bundle / "link").symlink_to(deep_dir)
+    (self.data / "params/d").symlink_to(Path("../local/tmp/bundle/link/../../live-params-dest"))
+    # Case 3: protected dir (`log`) symlinked through another intermediate hop in local/tmp
+    log_bundle = self.data / "local/tmp/log-bundle"
+    log_bundle.mkdir(parents=True)
+    log_real = self.data / "fsd-hybrid/real-log"
+    log_real.mkdir(parents=True)
+    (log_bundle / "hop").symlink_to(log_real)
+    shutil.rmtree(self.data / "log")
+    (self.data / "log").symlink_to(log_bundle / "hop")
     r = self.run_trim("--apply", "--data-only")
     self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
     self.assertTrue(adb_target.is_file())
     self.assertTrue((bundle / "link").is_symlink())
+    self.assertTrue((log_bundle / "hop").is_symlink())
     self.assertTrue((self.data / "params/d/AdbEnabled").is_file())
+
+  def test_guard_refuses_trailing_newline_candidate_with_nested_mount(self):
+    nl_dir = self.data / "bench-nl\n"
+    nl_mnt = nl_dir / "mnt"
+    nl_mnt.mkdir(parents=True)
+    (nl_mnt / "keep").write_text("bind-data")
+    escaped_mp = str(nl_mnt.resolve()).replace("\n", r"\012")
+    self.mountinfo.write_text(f"55 29 8:12 /sub {escaped_mp} rw - ext4 /dev/sda12 rw\n")
+    r = self.run_trim("--apply", "--data-only")
+    self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+    self.assertIn("newline in path", r.stdout)
+    self.assertTrue((nl_mnt / "keep").is_file())
 
   def test_guard_fails_closed_on_unresolvable_protected_symlink(self):
     shutil.rmtree(self.data / "params/d")

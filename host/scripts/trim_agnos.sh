@@ -88,16 +88,22 @@ HAVE_SYSTEMCTL=0; command -v systemctl >/dev/null 2>&1 && HAVE_SYSTEMCTL=1
 STATUS=0
 
 canon() {
-  local out
-  out="$(realpath -m -- "$1" 2>/dev/null)" || return 1
+  local out rc
+  out="$(realpath -m -- "$1" 2>/dev/null; rc=$?; printf 'x'; exit "${rc}")" || return 1
+  out="${out%x}"
+  out="${out%$'\n'}"
   [ -n "${out}" ] || return 1
-  printf '%s\n' "${out}"
+  case "${out}" in *$'\n'*) return 1 ;; esac
+  printf '%s' "${out}"
 }
 canon_strict() {
-  local out
-  out="$(realpath -e -- "$1" 2>/dev/null)" || return 1
+  local out rc
+  out="$(realpath -e -- "$1" 2>/dev/null; rc=$?; printf 'x'; exit "${rc}")" || return 1
+  out="${out%x}"
+  out="${out%$'\n'}"
   [ -n "${out}" ] || return 1
-  printf '%s\n' "${out}"
+  case "${out}" in *$'\n'*) return 1 ;; esac
+  printf '%s' "${out}"
 }
 [ -d "${DATA_ROOT}" ] || die "${DATA_ROOT} is not a directory"
 DATA_REAL="$(canon_strict "${DATA_ROOT}")" || die "failed to resolve ${DATA_ROOT}"
@@ -244,16 +250,17 @@ trim_services() {
 
 # ------------------------------------------------------------------ data
 
-# Walk every path component and symlink hop from $1 to its strict target, recording every
-# intermediate symlink path into PROTECT_TREES so deleting an ancestor of an intermediate hop
-# (e.g. params/d -> local/tmp/bundle/link -> /data/live) is always refused.
+# Walk every path component and symlink hop from $1 to its strict target (POSIX left-to-right,
+# never lexically collapsing `..` before resolving symlinks), recording every intermediate
+# symlink path into the named array ($2: PROTECT_TREES or PROTECT_DIRS).
 collect_protected_hops() {
-  local cur="$1" hops=0 part rest built next_target dir_part resolved_dir
-  PROTECT_TREES+=("${cur}")
+  local cur="$1" arr_name="$2" hops=0 part rest built next_target jumped rc
+  local -n _dest="${arr_name}"
+  _dest+=("${cur}")
   while [ "${hops}" -lt 40 ]; do
     built=""
     rest="${cur#/}"
-    local jumped=0
+    jumped=0
     while [ -n "${rest}" ]; do
       if [[ "${rest}" == */* ]]; then
         part="${rest%%/*}"
@@ -262,31 +269,39 @@ collect_protected_hops() {
         part="${rest}"
         rest=""
       fi
-      [ -z "${part}" ] && continue
+      if [ -z "${part}" ] || [ "${part}" = "." ]; then
+        continue
+      fi
+      if [ "${part}" = ".." ]; then
+        if [ -n "${built}" ]; then
+          built="${built%/*}"
+        fi
+        continue
+      fi
       built="${built}/${part}"
       if [ -L "${built}" ]; then
-        PROTECT_TREES+=("${built}")
-        next_target="$(readlink -- "${built}")" || die "failed to read symlink: ${built}"
+        _dest+=("${built}")
+        next_target="$(readlink -- "${built}"; rc=$?; printf 'x'; exit "${rc}")" || die "failed to read symlink: ${built}"
+        next_target="${next_target%x}"
+        next_target="${next_target%$'\n'}"
         [ -n "${next_target}" ] || die "empty symlink target: ${built}"
         if [[ "${next_target}" != /* ]]; then
-          dir_part="$(dirname -- "${built}")"
-          resolved_dir="$(canon_strict "${dir_part}")" || die "failed to resolve symlink parent: ${dir_part}"
-          next_target="${resolved_dir}/${next_target}"
+          next_target="${built%/*}/${next_target}"
         fi
-        # Normalize .. and . lexically without skipping the next hop's symlinks
-        next_target="$(realpath -m -s -- "${next_target}" 2>/dev/null)" || die "failed to normalize hop: ${next_target}"
         if [ -n "${rest}" ]; then
           cur="${next_target}/${rest}"
         else
           cur="${next_target}"
         fi
-        PROTECT_TREES+=("${next_target}")
         hops=$((hops + 1))
         jumped=1
         break
       fi
     done
-    [ "${jumped}" = 0 ] && break
+    if [ "${jumped}" = 0 ]; then
+      _dest+=("${built:-/}")
+      break
+    fi
   done
   [ "${hops}" -lt 40 ] || die "too many symlink hops in protected path: $1"
 }
@@ -295,7 +310,7 @@ add_protected_tree() {
   local raw="$1" resolved
   if [ -e "${raw}" ] || [ -L "${raw}" ]; then
     resolved="$(canon_strict "${raw}")" || die "unresolvable protected path: ${raw}"
-    collect_protected_hops "${raw}"
+    collect_protected_hops "${raw}" PROTECT_TREES
     PROTECT_TREES+=("${resolved}")
   else
     resolved="$(canon "${raw}")" || die "failed to resolve protected path: ${raw}"
@@ -307,7 +322,8 @@ add_protected_dir() {
   local raw="$1" resolved
   if [ -e "${raw}" ] || [ -L "${raw}" ]; then
     resolved="$(canon_strict "${raw}")" || die "unresolvable protected dir: ${raw}"
-    PROTECT_DIRS+=("${raw}" "${resolved}")
+    collect_protected_hops "${raw}" PROTECT_DIRS
+    PROTECT_DIRS+=("${resolved}")
   else
     resolved="$(canon "${raw}")" || die "failed to resolve protected dir: ${raw}"
     PROTECT_DIRS+=("${raw}" "${resolved}")
@@ -409,6 +425,7 @@ parent_dir_safe() {  # verify every ancestor in chain under DATA_ROOT is a real 
 
 protected_reason() {  # prints why $1 must not be removed; checks the link itself, canonical target and mounts
   local dir_real link_path target_real c P mp
+  case "$1" in *$'\n'*) echo "newline in path"; return 0 ;; esac
   if ! dir_real="$(canon "$(dirname -- "$1")")"; then
     echo "failed to resolve parent of $1"; return 0
   fi
