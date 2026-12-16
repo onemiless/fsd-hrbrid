@@ -344,17 +344,27 @@ def build_view_model(live, sys_info, brightness_pct=65, max_chart_pts=240):
   if not pwr_parts and st and st.get("voltage_mv"):
     pwr_parts.append(f"MCU {st['voltage_mv'] / 1000.0:.2f}V")
   power_text = " / ".join(pwr_parts) if pwr_parts else "PWR --"
+  if usb_v is not None:
+    power_short = f"USB {usb_v:.1f}V"
+  elif batt_v is not None:
+    power_short = f"BATT {batt_v:.1f}V"
+  else:
+    power_short = "PWR --"
 
   disk_gb = sys_info.get("disk_free_gb")
   disk_text = f"{disk_gb:.1f} GB" if isinstance(disk_gb, (int, float)) else "--"
+  can_rx_total = sum(int(x or 0) for x in can_rx)
+  can_fwd_total = sum(int(x or 0) for x in can_fwd)
 
   return {
     "connected": connected,
     "stale": stale,
     "state_name": state_name,
+    "state_label": state_name.replace("_", " "),
     "state_fg": state_fg,
     "state_bg": state_bg,
     "mode_badge": "M3 COOP ARMED" if coop_enabled else "M2 PASS-THROUGH",
+    "mode_short": "M3 COOP" if coop_enabled else "M2 PASS",
     "mode_color": C_GREEN if coop_enabled else C_BLUE,
     "fw_ver": fw_ver,
     "hw_name": hw_name,
@@ -365,6 +375,8 @@ def build_view_model(live, sys_info, brightness_pct=65, max_chart_pts=240):
     "faults_text": ", ".join(faults) if faults else "NONE",
     "faults_color": C_RED if faults else C_GREEN,
     "uptime_text": _fmt_uptime((st or {}).get("uptime_s", 0)) if st else "--:--:--",
+    "can_rx_total": can_rx_total,
+    "can_fwd_total": can_fwd_total,
     "can_rx_text": f"B0:{can_rx[0]}  B1:{can_rx[1]}  B2:{can_rx[2]}",
     "can_fwd_text": f"B0:{can_fwd[0]}  B1:{can_fwd[1]}  B2:{can_fwd[2]}",
     "overflow_text": (
@@ -399,6 +411,7 @@ def build_view_model(live, sys_info, brightness_pct=65, max_chart_pts=240):
     "ip": str(sys_info.get("ip") or "offline"),
     "disk_text": disk_text,
     "power_text": power_text,
+    "power_short": power_short,
     "clock": str(sys_info.get("clock") or "--:--:--"),
     "video_text": video_text,
     "video_color": video_color,
@@ -407,15 +420,19 @@ def build_view_model(live, sys_info, brightness_pct=65, max_chart_pts=240):
 
 
 def compute_layout(width, height):
-  """Button rectangles in screen pixel coordinates (2160x1080 default)."""
-  pad = 24
-  btn_h = 66
-  btn_y = 22
-  sleep_w = 180
-  dim_w = 190
+  """Large touch button rectangles for 6-inch 400 PPI Comma 3 OLED (2160x1080)."""
+  pad = 36
+  btn_y = 26
+  btn_h = 112
+  gap = 20
+  sleep_w = 220
+  dim_w = 280
+  page_w = 280
   sleep_x = width - pad - sleep_w
-  dim_x = sleep_x - 16 - dim_w
+  dim_x = sleep_x - gap - dim_w
+  page_x = dim_x - gap - page_w
   return {
+    "page_btn": (page_x, btn_y, page_w, btn_h),
     "dim_btn": (dim_x, btn_y, dim_w, btn_h),
     "sleep_btn": (sleep_x, btn_y, sleep_w, btn_h),
   }
@@ -442,16 +459,17 @@ def pixel_shift_offset(now_mono_s, period_s=60.0, radius_px=6):
 
 
 class RaylibDashboard:
-  """Hardware-accelerated 2160x1080 landscape OLED renderer using AGNOS pyray."""
+  """Hardware-accelerated 2160x1080 automotive HUD for 6-inch 400 PPI Comma 3 OLED."""
 
   def __init__(self, rl, width, height):
     self.rl = rl
     self.w = width
     self.h = height
     self.layout = compute_layout(width, height)
-    self.font_sans = self._load_font(FONT_CANDIDATES_SANS, 48)
-    self.font_bold = self._load_font(FONT_CANDIDATES_BOLD, 64)
-    self.font_mono = self._load_font(FONT_CANDIDATES_MONO, 44)
+    # High-DPI glyph atlases so large HUD numbers stay razor-sharp at 400 PPI
+    self.font_sans = self._load_font(FONT_CANDIDATES_SANS, 72)
+    self.font_bold = self._load_font(FONT_CANDIDATES_BOLD, 128)
+    self.font_mono = self._load_font(FONT_CANDIDATES_MONO, 72)
     self._owned_fonts = [f for f in (self.font_sans, self.font_bold, self.font_mono) if f is not None]
 
   def _load_font(self, candidates, size):
@@ -506,23 +524,32 @@ class RaylibDashboard:
       ty = y + (h - size) * 0.5
     self._text(text, tx, ty, size, fg, self.font_bold)
 
-  def _draw_series_chart(self, x, y, w, h, title, traces, min_span, unit):
+  def _measure(self, text, size, font):
+    if font is not None:
+      return self.rl.measure_text_ex(font, text, float(size), 1.0).x
+    return len(text) * size * 0.6
+
+  def _text_centered(self, text, cx, y, size, color, font=None):
+    tw = self._measure(text, size, font)
+    self._text(text, cx - tw * 0.5, y, size, color, font)
+
+  def _draw_series_chart(self, x, y, w, h, title, traces, min_span):
     rl = self.rl
-    self._card(x, y, w, h)
-    self._text(title, x + 24, y + 18, 28, C_TEXT, self.font_bold)
+    self._card(x, y, w, h, radius=0.04)
+    self._text(title, x + 36, y + 28, 42, C_TEXT, self.font_bold)
 
-    # Legend (top-right inside card)
-    lx = x + w - 24
-    for name, vals, color in reversed(traces):
+    # Legend (large, readable row under title)
+    lx = x + 36
+    ly = y + 88
+    for name, vals, color in traces:
       cur = vals[-1] if vals else 0.0
-      lbl = f"{name} {cur:+.1f}" if unit == "deg" or unit == "Nm" else f"{name} {cur:.1f}"
-      tw = rl.measure_text_ex(self.font_mono, lbl, 22.0, 1.0).x if self.font_mono else len(lbl) * 13
-      lx -= tw + 26
-      rl.draw_circle(int(lx + 7), int(y + 32), 6.0, self._col(color))
-      self._text(lbl, lx + 20, y + 20, 22, color, self.font_mono)
+      lbl = f"{name} {cur:+.1f}"
+      rl.draw_circle(int(lx + 11), int(ly + 18), 10.0, self._col(color))
+      self._text(lbl, lx + 30, ly, 34, color, self.font_mono)
+      lx += self._measure(lbl, 34, self.font_mono) + 64
 
-    px, py = x + 76, y + 66
-    pw, ph = w - 102, h - 94
+    px, py = x + 130, y + 150
+    pw, ph = w - 168, h - 190
 
     all_vals = [v for _, vals, _ in traces for v in vals]
     if all_vals:
@@ -537,31 +564,35 @@ class RaylibDashboard:
     hi += pad_v
     span = max(1e-6, hi - lo)
 
-    # Horizontal grid + y labels
+    # Horizontal grid + large Y-axis labels
     for i in range(5):
       gy = py + ph * (i / 4.0)
       val = hi - span * (i / 4.0)
-      rl.draw_line_ex(rl.Vector2(float(px), gy), rl.Vector2(float(px + pw), gy), 1.0, self._col(C_GRID))
-      self._text(f"{val:5.1f}", x + 10, gy - 11, 20, C_DIM, self.font_mono)
+      rl.draw_line_ex(rl.Vector2(float(px), gy), rl.Vector2(float(px + pw), gy), 1.5, self._col(C_GRID))
+      self._text(f"{val:5.1f}", x + 18, gy - 17, 32, C_MUTED, self.font_mono)
 
-    # Zero line if within range
     if lo < 0.0 < hi:
       zy = py + ph * (hi / span)
-      rl.draw_line_ex(rl.Vector2(float(px), zy), rl.Vector2(float(px + pw), zy), 1.5, self._col(C_BORDER))
+      rl.draw_line_ex(rl.Vector2(float(px), zy), rl.Vector2(float(px + pw), zy), 2.5, self._col(C_BORDER))
 
-    # Polylines
+    # Thick polylines (stride to <= 120 points for crispness & low CPU)
     for _, vals, color in traces:
       n = len(vals)
       if n < 2:
         continue
+      stride = max(1, n // 120)
+      pts = vals[::stride]
+      if pts[-1] != vals[-1]:
+        pts = list(pts) + [vals[-1]]
+      m = len(pts)
       col = self._col(color)
-      step_x = pw / float(n - 1)
+      step_x = pw / float(m - 1)
       prev_x = float(px)
-      prev_y = float(py + ph * ((hi - vals[0]) / span))
-      for idx in range(1, n):
+      prev_y = float(py + ph * ((hi - pts[0]) / span))
+      for idx in range(1, m):
         nx = float(px + idx * step_x)
-        ny = float(py + ph * ((hi - vals[idx]) / span))
-        rl.draw_line_ex(rl.Vector2(prev_x, prev_y), rl.Vector2(nx, ny), 3.0, col)
+        ny = float(py + ph * ((hi - pts[idx]) / span))
+        rl.draw_line_ex(rl.Vector2(prev_x, prev_y), rl.Vector2(nx, ny), 5.0, col)
         prev_x, prev_y = nx, ny
 
   def render_sleeping(self):
@@ -570,95 +601,84 @@ class RaylibDashboard:
     rl.clear_background(self._col((0, 0, 0, 255)))
     rl.end_drawing()
 
-  def render(self, vm, shift_xy=(0, 0), tick=0):
+  def _render_hud_page(self, vm, ox, oy):
     rl = self.rl
-    ox, oy = shift_xy
-    w, h = self.w, self.h
+    y, h = 172 + oy, 752
+    gap = 24
 
-    rl.begin_drawing()
-    rl.clear_background(self._col(C_BG))
+    # ---- Tile 1 (Left): SPEED & VEHICLE (w=650)
+    x1, w1 = 20 + ox, 650
+    self._card(x1, y, w1, h, radius=0.05)
+    self._text("SPEED", x1 + 36, y + 28, 40, C_MUTED, self.font_bold)
+    spd_str = f"{vm['speed_kph']:.0f}" if vm["speed_kph"] >= 10.0 else f"{vm['speed_kph']:.1f}"
+    self._text_centered(spd_str, x1 + w1 * 0.5, y + 115, 190, C_TEXT, self.font_bold)
+    self._text_centered("km/h", x1 + w1 * 0.5, y + 322, 48, C_MUTED, self.font_sans)
 
-    # ---- Top Header Bar (y=10..112)
-    self._card(16 + ox, 10 + oy, w - 32, 96, fill=C_CARD_ALT, radius=0.14)
-    self._pill(vm["state_name"], 32 + ox, 24 + oy, 330, 68, vm["state_fg"], vm["state_bg"], size=32)
-    self._pill(vm["mode_badge"], 380 + ox, 24 + oy, 310, 68, vm["mode_color"], C_CARD, size=26)
+    rl.draw_line_ex(rl.Vector2(float(x1 + 32), float(y + 412)),
+                    rl.Vector2(float(x1 + w1 - 32), float(y + 412)), 2.0, self._col(C_BORDER))
 
-    meta = f"FW {vm['fw_ver']} | {vm['hw_name']} | HARNESS {vm['harness']} | PROTO {vm['steer_proto']}"
-    self._text(meta, 714 + ox, 45 + oy, 24, C_TEXT, self.font_mono)
+    self._pill(f"GEAR {vm['gear']}", x1 + 32, y + 446, 276, 112, C_BLUE, C_CARD_ALT, size=44)
+    if vm["brake_on"]:
+      self._pill("BRAKE ON", x1 + 328, y + 446, 290, 112, C_RED, C_DARK_RED, size=42)
+    else:
+      self._pill("BRAKE OK", x1 + 328, y + 446, 290, 112, C_GREEN, C_DARK_GREEN, size=42)
 
-    # Touch buttons (unshifted hit targets, visually shifted slightly with layout)
-    dx, dy, dw, dh = self.layout["dim_btn"]
-    sx, sy, sw, sh = self.layout["sleep_btn"]
-    self._pill(f"DIM {vm['brightness_pct']}%", dx + ox, dy + oy, dw, dh, C_TEXT, C_CARD, size=24)
-    self._pill("SLEEP", sx + ox, sy + oy, sw, sh, C_AMBER, C_CARD, size=24)
+    self._text(f"SET   {vm['set_speed_kph']:4.0f} km/h", x1 + 36, y + 596, 44, C_MUTED, self.font_mono)
+    self._text(f"PEDAL {vm['pedal_str']}", x1 + 36, y + 662, 44, C_MUTED, self.font_mono)
 
-    # ---- Row 1: 4 Telemetry Cards (y=122..386, h=264)
-    gap = 18
-    cw = (w - 32 - gap * 3) // 4
-    cy, ch = 122 + oy, 264
-
-    # Card 1: VEHICLE
-    c1x = 16 + ox
-    self._card(c1x, cy, cw, ch)
-    self._text("VEHICLE", c1x + 22, cy + 16, 22, C_MUTED, self.font_bold)
-    self._text(f"{vm['speed_kph']:5.1f}", c1x + 20, cy + 52, 76, C_TEXT, self.font_bold)
-    self._text("km/h", c1x + 260, cy + 96, 28, C_MUTED, self.font_sans)
-    self._text(f"GEAR: {vm['gear']}", c1x + 22, cy + 150, 28, C_BLUE, self.font_mono)
-    brk_col = C_RED if vm["brake_on"] else C_GREEN
-    self._text(f"BRAKE: {'ON' if vm['brake_on'] else 'OFF'}", c1x + 230, cy + 150, 28, brk_col, self.font_mono)
-    self._text(f"ACCEL PEDAL: {vm['pedal_str']}   SET: {vm['set_speed_kph']:.0f} kph",
-               c1x + 22, cy + 196, 24, C_MUTED, self.font_mono)
-    self._text(f"BLINK: {vm['blinkers']}   BLINDSPOT: {vm['blindspot']}",
-               c1x + 22, cy + 228, 22, C_DIM, self.font_mono)
-
-    # Card 2: LATERAL (0x488)
-    c2x = c1x + cw + gap
-    self._card(c2x, cy, cw, ch)
-    self._text("LATERAL (0x488)", c2x + 22, cy + 16, 22, C_MUTED, self.font_bold)
+    # ---- Tile 2 (Center): STEERING 0x488 (w=748)
+    x2, w2 = x1 + w1 + gap, 748
+    self._card(x2, y, w2, h, radius=0.05)
+    self._text("STEERING (0x488)", x2 + 36, y + 28, 40, C_MUTED, self.font_bold)
     if vm["modified_488"]:
-      self._pill("MOD", c2x + cw - 110, cy + 12, 90, 34, C_GREEN, C_DARK_GREEN, size=20)
-    self._text(f"FSD : {vm['fsd_deg']:+7.2f} deg", c2x + 22, cy + 58, 30, C_BLUE, self.font_mono)
-    self._text(f"OUT : {vm['out_deg']:+7.2f} deg", c2x + 22, cy + 100, 30, C_GREEN, self.font_mono)
-    self._text(f"MEAS: {vm['meas_deg']:+7.2f} deg", c2x + 22, cy + 142, 28, C_TEXT, self.font_mono)
+      self._pill("MOD", x2 + w2 - 166, y + 20, 134, 60, C_GREEN, C_DARK_GREEN, size=34)
+
+    self._text("FSD", x2 + 36, y + 144, 44, C_MUTED, self.font_bold)
+    self._text(f"{vm['fsd_deg']:+6.1f} deg", x2 + 178, y + 122, 82, C_BLUE, self.font_mono)
+
+    self._text("OUT", x2 + 36, y + 288, 44, C_MUTED, self.font_bold)
+    self._text(f"{vm['out_deg']:+6.1f} deg", x2 + 178, y + 266, 82, C_GREEN, self.font_mono)
+
     trq_col = C_AMBER if abs(vm["torque_nm"]) >= 0.4 else C_TEXT
-    self._text(f"TORQ: {vm['torque_nm']:+6.2f} Nm   d={vm['delta_deg']:+.2f}",
-               c2x + 22, cy + 188, 26, trq_col, self.font_mono)
-    self._text(f"CTRL: {vm['ctrl_type']}", c2x + 22, cy + 226, 22, C_MUTED, self.font_mono)
+    self._text("TRQ", x2 + 36, y + 432, 44, C_MUTED, self.font_bold)
+    self._text(f"{vm['torque_nm']:+5.2f} Nm", x2 + 178, y + 410, 82, trq_col, self.font_mono)
 
-    # Card 3: TESLA FSD / ADAS
-    c3x = c2x + cw + gap
-    self._card(c3x, cy, cw, ch)
-    self._text("TESLA FSD / ADAS", c3x + 22, cy + 16, 22, C_MUTED, self.font_bold)
+    rl.draw_line_ex(rl.Vector2(float(x2 + 32), float(y + 544)),
+                    rl.Vector2(float(x2 + w2 - 32), float(y + 544)), 2.0, self._col(C_BORDER))
+
+    self._text(f"MEAS  {vm['meas_deg']:+6.1f} deg", x2 + 36, y + 584, 44, C_TEXT, self.font_mono)
+    self._text(f"PROTO {vm['steer_proto']}", x2 + 36, y + 654, 44, C_MUTED, self.font_mono)
+
+    # ---- Tile 3 (Right): FSD & PANDA SYSTEM (w=674)
+    x3, w3 = x2 + w2 + gap, self.w - 20 - (x2 + w2 + gap) + ox
+    self._card(x3, y, w3, h, radius=0.05)
+    self._text("SYSTEM", x3 + 36, y + 28, 40, C_MUTED, self.font_bold)
     if vm["aeb_active"]:
-      self._pill("AEB!", c3x + cw - 110, cy + 12, 90, 34, C_RED, C_DARK_RED, size=20)
+      self._pill("AEB!", x3 + w3 - 170, y + 20, 138, 60, C_RED, C_DARK_RED, size=36)
+
+    ap_short = vm["ap_state"].replace("ACTIVE_", "")
     ap_col = C_GREEN if "ACTIVE" in vm["ap_state"] else C_TEXT
-    self._text(f"AP  : {vm['ap_state']}", c3x + 22, cy + 60, 26, ap_col, self.font_mono)
-    self._text(f"EAC : {vm['eac_status']}", c3x + 22, cy + 104, 26, C_TEXT, self.font_mono)
-    self._text(f"HANDS DAS:{vm['hands_on_das']} EPAS:{vm['hands_on_epas']} ALC:{vm['alc_state']}",
-               c3x + 22, cy + 152, 22, C_MUTED, self.font_mono)
-    self._text(f"ACCEL: {vm['accel_min']:+.2f} .. {vm['accel_max']:+.2f} m/s2",
-               c3x + 22, cy + 194, 23, C_MUTED, self.font_mono)
-    self._text(f"AEB : {'ACTIVE' if vm['aeb_active'] else 'CLEAR'}",
-               c3x + 22, cy + 228, 22, C_RED if vm["aeb_active"] else C_DIM, self.font_mono)
+    rows = [
+      ("AP", ap_short[:12], ap_col),
+      ("HARNESS", vm["harness"], C_BLUE if vm["harness"] != "NC" else C_AMBER),
+      ("RELAY", vm["relay_text"], vm["relay_color"]),
+      ("FAULT", vm["faults_text"][:13], vm["faults_color"]),
+      ("CAN RX", str(vm["can_rx_total"]), C_TEXT),
+    ]
+    ry = y + 124
+    for label, val, col in rows:
+      self._text(label, x3 + 36, ry + 8, 36, C_MUTED, self.font_bold)
+      self._text(val, x3 + 250, ry, 50, col, self.font_mono)
+      ry += 118
 
-    # Card 4: PANDA HEALTH
-    c4x = c3x + cw + gap
-    self._card(c4x, cy, cw, ch)
-    self._text("PANDA HEALTH", c4x + 22, cy + 16, 22, C_MUTED, self.font_bold)
-    self._text(f"RELAY : {vm['relay_text']}", c4x + 22, cy + 56, 28, vm["relay_color"], self.font_mono)
-    self._text(f"FAULT : {vm['faults_text'][:22]}", c4x + 22, cy + 96, 26, vm["faults_color"], self.font_mono)
-    self._text(f"RX  {vm['can_rx_text']}", c4x + 22, cy + 140, 22, C_TEXT, self.font_mono)
-    self._text(f"FWD {vm['can_fwd_text']}", c4x + 22, cy + 170, 22, C_MUTED, self.font_mono)
-    self._text(f"OVF {vm['overflow_text']}", c4x + 22, cy + 202, 22, C_DIM, self.font_mono)
-    self._text(f"UPTIME: {vm['uptime_text']}", c4x + 22, cy + 230, 22, C_MUTED, self.font_mono)
-
-    # ---- Row 2: Two Live Multi-Channel Strip Charts (y=404..968, h=564)
-    chart_y, chart_h = 404 + oy, 564
-    chart_w = (w - 32 - gap) // 2
+  def _render_curves_page(self, vm, ox, oy):
+    y, h = 172 + oy, 752
+    gap = 24
+    chart_w = 1340
     s = vm["series"]
     self._draw_series_chart(
-      16 + ox, chart_y, chart_w, chart_h,
-      "STEERING & TORQUE (LAST 24s)",
+      20 + ox, y, chart_w, h,
+      "STEERING & TORQUE (24s)",
       [
         ("FSD", s["fsd_deg"], C_BLUE),
         ("OUT", s["out_deg"], C_GREEN),
@@ -666,35 +686,66 @@ class RaylibDashboard:
         ("TRQ*10", [v * 10.0 for v in s["torque_nm"]], C_AMBER),
       ],
       min_span=10.0,
-      unit="deg",
-    )
-    self._draw_series_chart(
-      16 + chart_w + gap + ox, chart_y, chart_w, chart_h,
-      "LONGITUDINAL SPEED & ACCEL (LAST 24s)",
-      [
-        ("SPD", s["speed_kph"], C_BLUE),
-        ("SET", s["set_kph"], C_PURPLE),
-        ("A+*10", [v * 10.0 for v in s["accel_max"]], C_GREEN),
-        ("A-*10", [v * 10.0 for v in s["accel_min"]], C_RED),
-      ],
-      min_span=20.0,
-      unit="kph",
     )
 
-    # ---- Bottom Status Bar (y=986..1068, h=82)
-    by = 986 + oy
-    self._card(16 + ox, by, w - 32, 82, fill=C_CARD_ALT, radius=0.18)
+    ix = 20 + chart_w + gap + ox
+    iw = self.w - 20 - (20 + chart_w + gap)
+    self._card(ix, y, iw, h, radius=0.04)
+    self._text("DEVICE INFO", ix + 36, y + 28, 42, C_MUTED, self.font_bold)
+    info_rows = [
+      ("FW", vm["fw_ver"], C_TEXT),
+      ("BOARD", vm["hw_name"], C_BLUE),
+      ("IP", vm["ip"], C_TEXT),
+      ("WEB", "127.0.0.1:8088", C_MUTED),
+      ("UPTIME", vm["uptime_text"], C_TEXT),
+      ("DISK", f"{vm['disk_text']} free", C_TEXT),
+      ("VIDEO", vm["video_text"][:18], vm["video_color"]),
+    ]
+    ry = y + 114
+    for label, val, col in info_rows:
+      self._text(label, ix + 36, ry + 4, 34, C_MUTED, self.font_bold)
+      self._text(val, ix + 210, ry, 40, col, self.font_mono)
+      ry += 86
+
+  def render(self, vm, shift_xy=(0, 0), tick=0, page=0):
+    rl = self.rl
+    ox, oy = shift_xy
+    w = self.w
+
+    rl.begin_drawing()
+    rl.clear_background(self._col(C_BG))
+
+    # ---- Top Header Bar (y=16..148, h=132)
+    self._card(20 + ox, 16 + oy, w - 40, 132, fill=C_CARD_ALT, radius=0.14)
+    self._pill(vm["state_label"], 36 + ox, 26 + oy, 520, 112, vm["state_fg"], vm["state_bg"], size=50)
+    self._pill(vm["mode_short"], 576 + ox, 26 + oy, 340, 112, vm["mode_color"], C_CARD, size=44)
+    self._text(f"{vm['hw_name']}  {vm['harness']}", 948 + ox, 58 + oy, 44, C_MUTED, self.font_bold)
+
+    px, py, pw, ph = self.layout["page_btn"]
+    dx, dy, dw, dh = self.layout["dim_btn"]
+    sx, sy, sw, sh = self.layout["sleep_btn"]
+    self._pill("HUD" if page == 1 else "CURVES", px + ox, py + oy, pw, ph, C_BLUE, C_CARD, size=40)
+    self._pill(f"DIM {vm['brightness_pct']}%", dx + ox, dy + oy, dw, dh, C_TEXT, C_CARD, size=40)
+    self._pill("SLEEP", sx + ox, sy + oy, sw, sh, C_AMBER, C_CARD, size=40)
+
+    if page == 1:
+      self._render_curves_page(vm, ox, oy)
+    else:
+      self._render_hud_page(vm, ox, oy)
+
+    # ---- Bottom Status Bar (y=948..1064, h=116)
+    by = 948 + oy
+    self._card(20 + ox, by, w - 40, 116, fill=C_CARD_ALT, radius=0.16)
     hb_col = C_GREEN if (vm["connected"] and not vm["stale"] and (tick % 2 == 0)) else (
       C_DARK_GREEN if (vm["connected"] and not vm["stale"]) else C_RED
     )
-    rl.draw_circle(int(46 + ox), int(by + 41), 10.0, self._col(hb_col))
-    footer_left = f"IP {vm['ip']}  |  Web :8088  |  Sess {vm['session']}  |  Disk {vm['disk_text']} free"
-    self._text(footer_left, 72 + ox, by + 28, 22, C_TEXT, self.font_mono)
+    rl.draw_circle(int(64 + ox), int(by + 58), 16.0, self._col(hb_col))
+    left_txt = f"IP {vm['ip']}   |   {vm['power_short']}   |   DISK {vm['disk_text']}"
+    self._text(left_txt, 104 + ox, by + 38, 40, C_TEXT, self.font_mono)
 
-    self._text(f"VIDEO: {vm['video_text']}", 1120 + ox, by + 28, 22, vm["video_color"], self.font_mono)
-    right_txt = f"{vm['power_text']}   {vm['clock']}"
-    rw = rl.measure_text_ex(self.font_mono, right_txt, 22.0, 1.0).x if self.font_mono else len(right_txt) * 13.5
-    self._text(right_txt, (w - 36 - rw) + ox, by + 28, 22, C_MUTED, self.font_mono)
+    right_txt = f"UP {vm['uptime_text']}   |   {vm['clock']}"
+    rw = self._measure(right_txt, 40, self.font_mono)
+    self._text(right_txt, (w - 48 - rw) + ox, by + 38, 40, C_MUTED, self.font_mono)
 
     rl.end_drawing()
 
@@ -755,6 +806,7 @@ def run_screen_ui(data_dir, drm_sock=DRM_SOCK_PATH, fps=10, log=print):
     live = {}
     sys_info = {}
     tick = 0
+    page = 0
 
     while not stop and not rl.window_should_close():
       now = time.monotonic()
@@ -766,6 +818,9 @@ def run_screen_ui(data_dir, drm_sock=DRM_SOCK_PATH, fps=10, log=print):
           pct = power.wake()
           rl.set_target_fps(max(2, int(fps)))
           log(f"screen_ui: woke OLED ({pct}%)")
+        elif hit_rect(tx, ty, dash.layout["page_btn"]):
+          page = 1 - page
+          log(f"screen_ui: switched to {'CURVES' if page == 1 else 'HUD'} page")
         elif hit_rect(tx, ty, dash.layout["dim_btn"]):
           pct = power.cycle_dim()
           log(f"screen_ui: brightness -> {pct}%")
@@ -786,7 +841,7 @@ def run_screen_ui(data_dir, drm_sock=DRM_SOCK_PATH, fps=10, log=print):
         sys_info = read_sys_info(data_dir)
 
       vm = build_view_model(live, sys_info, brightness_pct=power.brightness_pct)
-      dash.render(vm, shift_xy=pixel_shift_offset(now), tick=tick // max(1, int(fps // 2)))
+      dash.render(vm, shift_xy=pixel_shift_offset(now), tick=tick // max(1, int(fps // 2)), page=page)
       tick += 1
   finally:
     if dash is not None:

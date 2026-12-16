@@ -1375,8 +1375,11 @@ class TestScreenUi(unittest.TestCase):
 
   def test_layout_hit_test_and_pixel_shift(self):
     layout = su.compute_layout(2160, 1080)
+    px, py, pw, ph = layout["page_btn"]
     dx, dy, dw, dh = layout["dim_btn"]
     sx, sy, sw, sh = layout["sleep_btn"]
+    self.assertTrue(su.hit_rect(px + 5, py + 5, layout["page_btn"]))
+    self.assertFalse(su.hit_rect(px + 5, py + 5, layout["dim_btn"]))
     self.assertTrue(su.hit_rect(dx + 5, dy + 5, layout["dim_btn"]))
     self.assertFalse(su.hit_rect(dx + 5, dy + 5, layout["sleep_btn"]))
     self.assertTrue(su.hit_rect(sx + sw - 5, sy + sh - 5, layout["sleep_btn"]))
