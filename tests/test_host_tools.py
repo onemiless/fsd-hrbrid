@@ -31,6 +31,7 @@ from host import common, protocol  # noqa: E402
 from host import flash_panda as fp  # noqa: E402
 from host import monitor_daemon as md  # noqa: E402
 from host import panda_client as pc  # noqa: E402
+from host import screen_ui as su  # noqa: E402
 from host import video_recorder as vr  # noqa: E402
 from host import web_ui  # noqa: E402
 from host.protocol import ProtocolError, crc32  # noqa: E402
@@ -1151,8 +1152,11 @@ class TestZeroDependency(unittest.TestCase):
           self.assertNotIn("pythonpath=/data/openpilot", text.replace(" ", ""), p)
 
   def test_stdlib_only_imports(self):
-    allowed = set(sys.stdlib_module_names) | {"host"}
+    base_allowed = set(sys.stdlib_module_names) | {"host"}
+    # screen_ui.py lazily imports AGNOS's built-in pyray only inside run_screen_ui(); module import stays stdlib-only.
+    per_file_extra = {"screen_ui.py": {"pyray"}}
     for p in sorted((ROOT / "host").glob("*.py")):
+      allowed = base_allowed | per_file_extra.get(p.name, set())
       tree = ast.parse(p.read_text())
       for node in ast.walk(tree):
         mods = [a.name for a in node.names] if isinstance(node, ast.Import) else \
@@ -1265,6 +1269,120 @@ class TestCodexRegressions(unittest.TestCase):
       self.assertEqual(list(sdir.glob("*.avi")), [])
       self.assertEqual(list(sdir.glob("*.ts")), [])
       self.assertEqual(rec.segments, 0)
+
+
+class TestScreenUi(unittest.TestCase):
+  def test_acquire_drm_fd_over_unix_socket(self):
+    import array as _arr
+    with tempfile.TemporaryDirectory() as td:
+      sock_path = Path(td) / "drmfd.sock"
+      srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+      srv.bind(str(sock_path))
+      srv.listen(1)
+      r_fd, w_fd = os.pipe()
+      os.write(w_fd, b"OK")
+      os.close(w_fd)
+      err = []
+
+      def serve():
+        try:
+          conn, _ = srv.accept()
+          try:
+            conn.sendmsg([b"x"], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, _arr.array("i", [r_fd]).tobytes())])
+            conn.recv(1)
+          finally:
+            conn.close()
+        except Exception as e:
+          err.append(e)
+
+      t = threading.Thread(target=serve, daemon=True)
+      t.start()
+      try:
+        cli, got_fd = su.acquire_drm_fd(sock_path, timeout_s=2.0)
+        try:
+          self.assertEqual(os.read(got_fd, 2), b"OK")
+        finally:
+          os.close(got_fd)
+          cli.close()
+      finally:
+        os.close(r_fd)
+        t.join(timeout=2.0)
+        srv.close()
+      self.assertEqual(err, [])
+
+      with self.assertRaises(TimeoutError):
+        su.acquire_drm_fd(Path(td) / "missing.sock", timeout_s=0.15)
+
+  def test_power_controller_dim_sleep_wake(self):
+    with tempfile.TemporaryDirectory() as td:
+      bl = Path(td)
+      (bl / "max_brightness").write_text("1000\n")
+      (bl / "brightness").write_text("650\n")
+      (bl / "bl_power").write_text("0\n")
+      pwr = su.ScreenPowerController(backlight_dir=bl)
+      self.assertEqual(pwr.apply_awake(), 65)
+      self.assertEqual((bl / "brightness").read_text().strip(), "650")
+      self.assertEqual((bl / "bl_power").read_text().strip(), "0")
+      self.assertEqual(pwr.cycle_dim(), 25)
+      self.assertEqual((bl / "brightness").read_text().strip(), "250")
+      self.assertEqual(pwr.cycle_dim(), 8)
+      self.assertEqual((bl / "brightness").read_text().strip(), "80")
+      self.assertEqual(pwr.sleep(), 0)
+      self.assertTrue(pwr.sleeping)
+      self.assertEqual((bl / "brightness").read_text().strip(), "0")
+      self.assertEqual((bl / "bl_power").read_text().strip(), "4")
+      self.assertEqual(pwr.wake(), 8)
+      self.assertFalse(pwr.sleeping)
+      self.assertEqual((bl / "brightness").read_text().strip(), "80")
+      self.assertEqual((bl / "bl_power").read_text().strip(), "0")
+
+  def test_view_model_states_and_staleness(self):
+    live = {
+      "connected": True, "stale": False, "session": "20261216_120000",
+      "info": {"fw_version": "fsd-hybrid-m2a", "hw_name": "DOS"},
+      "status": {
+        "state": 2, "state_name": "PASSTHROUGH", "hw_name": "DOS", "harness_name": "NORMAL",
+        "steer_proto_name": "THREE_BIT", "relay_driven": 1, "fault_mask": 0, "faults": [],
+        "flags": 1 | 32, "uptime_s": 3661, "can_rx_cnt": [10, 20, 30], "can_fwd_cnt": [10, 20, 0],
+        "rx_overflow_cnt": 0, "tx_overflow_cnt": 0, "telem_overflow_cnt": 4, "voltage_mv": 28600,
+      },
+      "telemetry": [
+        {"fsd_angle_deg": 1.5, "out_angle_deg": 1.5, "meas_angle_deg": 1.4, "driver_torque_nm": 0.25,
+         "v_ego_mps": 20.0, "das_set_speed_kph": 100.0, "das_accel_min_mps2": -0.5, "das_accel_max_mps2": 0.8,
+         "das_autopilot_state": 6, "epas_eac_status": 2, "gear": 4, "accel_pedal_pos_pct": 12,
+         "flags": 1 << 2, "das_aeb_event": 0, "steer_ctrl_type": 4}
+      ] * 5,
+      "video": {"status": "recording", "segments": 3},
+    }
+    sys_info = {"ip": "172.16.1.210", "disk_free_gb": 5.3, "usb_v": 5.1, "batt_v": 4.3, "clock": "12:00:00"}
+    vm = su.build_view_model(live, sys_info, brightness_pct=65, max_chart_pts=3)
+    self.assertEqual(vm["state_name"], "PASSTHROUGH")
+    self.assertEqual(vm["mode_badge"], "M2 PASS-THROUGH")
+    self.assertEqual(vm["relay_text"], "SPLIT")
+    self.assertEqual(vm["uptime_text"], "01:01:01")
+    self.assertAlmostEqual(vm["speed_kph"], 72.0, places=3)
+    self.assertEqual(vm["gear"], "D")
+    self.assertTrue(vm["brake_on"])
+    self.assertEqual(vm["pedal_str"], "12%")
+    self.assertEqual(vm["ap_state"], "ACTIVE_FSD")
+    self.assertEqual(vm["video_text"], "REC (3 segs)")
+    self.assertIn("USB 5.10V", vm["power_text"])
+    self.assertEqual(len(vm["series"]["fsd_deg"]), 3)
+
+    stale_vm = su.build_view_model({"connected": False, "stale": True, "status": None}, {})
+    self.assertEqual(stale_vm["state_name"], "STALE")
+    self.assertEqual(stale_vm["faults_text"], "NONE")
+
+  def test_layout_hit_test_and_pixel_shift(self):
+    layout = su.compute_layout(2160, 1080)
+    dx, dy, dw, dh = layout["dim_btn"]
+    sx, sy, sw, sh = layout["sleep_btn"]
+    self.assertTrue(su.hit_rect(dx + 5, dy + 5, layout["dim_btn"]))
+    self.assertFalse(su.hit_rect(dx + 5, dy + 5, layout["sleep_btn"]))
+    self.assertTrue(su.hit_rect(sx + sw - 5, sy + sh - 5, layout["sleep_btn"]))
+    ox, oy = su.pixel_shift_offset(120.0, period_s=60.0, radius_px=6)
+    self.assertLessEqual(abs(ox), 6)
+    self.assertLessEqual(abs(oy), 6)
 
 
 if __name__ == "__main__":

@@ -52,6 +52,13 @@ supervise monitor "${PY}" -m host.monitor_daemon --data-dir "${DATA}" --no-http 
 supervise web_ui "${PY}" -m host.web_ui --data-dir "${DATA}" --host "${HOST}" --port "${PORT}" &
 supervise video "${PY}" -m host.video_recorder --data-dir "${DATA}" ${FSD_VIDEO_ARGS:-} &
 
+VENV_PY=/usr/local/venv/bin/python
+if [ "${FSD_NO_SCREEN_UI:-0}" != "1" ] && [ -e /dev/dri/card0 ] && [ -x "${VENV_PY}" ]; then
+  if "${VENV_PY}" -c "import pyray" >/dev/null 2>&1; then
+    supervise screen_ui "${VENV_PY}" -m host.screen_ui --data-dir "${DATA}" ${FSD_SCREEN_ARGS:-} &
+  fi
+fi
+
 while true; do
   sleep 60 & wait $!  # wait, unlike a foreground sleep, lets the TERM trap run at once
   for f in "${LOGS}"/*.log; do rotate "${f}"; done

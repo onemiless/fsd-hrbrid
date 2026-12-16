@@ -6,7 +6,8 @@
 
 PANDA_USER_PATTERNS=(
   'panda[d]' 'board[d]' 'manager[.]py' 'launch_openpilo[t]' 'launch_chffrplu[s]'
-  'host[.]monitor_daemon' 'host[.]web_ui' 'host[.]video_recorder' 'host/scripts/run_service[s]'
+  'host[.]monitor_daemon' 'host[.]web_ui' 'host[.]video_recorder' 'host[.]screen_u[i]'
+  'host/scripts/run_service[s]'
 )
 
 stop_panda_users() {
