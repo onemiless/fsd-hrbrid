@@ -1255,6 +1255,17 @@ class TestCodexRegressions(unittest.TestCase):
       self.assertEqual(len(avis), 1)
       self.assertLessEqual(avis[0].stat().st_size, rec.max_segment_bytes)
 
+    # Oversized first frame must also be refused with zero orphan AVI/ts files left behind
+    with tempfile.TemporaryDirectory() as td:
+      rec = vr.VideoRecorder(td, segment_s=30, max_segment_mb=0.0001, min_free_mb=0,
+                             free_fn=lambda _: 10000.0, log=lambda *_: None)
+      cap = vr.SyntheticCapture(width=160, height=120, fps=30)
+      rec.record_segment(cap, "synthetic", "synthetic", threading.Event())
+      sdir = rec.target_dir()
+      self.assertEqual(list(sdir.glob("*.avi")), [])
+      self.assertEqual(list(sdir.glob("*.ts")), [])
+      self.assertEqual(rec.segments, 0)
+
 
 if __name__ == "__main__":
   unittest.main()

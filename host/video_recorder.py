@@ -455,7 +455,9 @@ class VideoRecorder:
       try:
         while not stop.is_set() and time.monotonic() < t_end:
           jpeg, mono = cap.read()
-          if w.index and w.projected_size(len(jpeg)) > self.max_segment_bytes:
+          if w.projected_size(len(jpeg)) > self.max_segment_bytes:
+            if not w.index:
+              self.log(f"video: single frame ({len(jpeg)} B) exceeds max_segment_bytes ({self.max_segment_bytes}); dropping")
             break
           first = mono if first is None else first
           last = mono
@@ -467,7 +469,14 @@ class VideoRecorder:
               break
       finally:
         size = w.close()
-      if first is not None:
+      if first is None:
+        # No frames fit within max_segment_bytes or stopped immediately: remove empty files
+        for p in (d / name, d / f"{name}.ts"):
+          try:
+            p.unlink()
+          except OSError:
+            pass
+      else:
         self.segments += 1
         self._append_index(d, {"file": name, "start_mono_ns": first, "end_mono_ns": last,
                                "start_wall_ns": start_wall, "backend": backend, "device": device,
