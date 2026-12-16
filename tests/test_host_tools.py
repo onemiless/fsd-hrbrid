@@ -13,6 +13,8 @@ import inspect
 import json
 import os
 import random
+import shutil
+import signal
 import struct
 import subprocess
 import sys
@@ -1445,11 +1447,28 @@ TRIM_STOP = ["power_monitor.service", "lte.service", "modem.service", "bluetooth
 FAKE_SYSTEMCTL = """#!/bin/sh
 echo "systemctl $*" >> "$TRIM_LOG"
 if [ "$1" = is-active ]; then
+  if [ "${FAKE_SYSTEMD_DOWN:-0}" = 1 ]; then
+    echo "System has not been booted with systemd" >&2
+    exit 1
+  fi
+  if [ "$2" = magic.service ] && [ "${FAKE_MAGIC_STUCK:-0}" = 1 ]; then
+    echo active; exit 0
+  fi
   if [ "$2" = c3-ble-hci.service ]; then
     n=$(cat "$TRIM_LOG.n" 2>/dev/null || echo 0); n=$((n + 1)); echo "$n" > "$TRIM_LOG.n"
     if [ "$n" -le 2 ]; then echo deactivating; exit 0; fi
   fi
+  if [ "$2" = lte.service ] && [ "${FAKE_LTE_FAILED:-1}" = 1 ]; then
+    echo failed; exit 3
+  fi
   echo inactive; exit 3
+fi
+if [ "$1" = mask ] && [ "${FAKE_MASK_FAIL:-0}" = 1 ]; then
+  echo "Failed to mask unit" >&2
+  exit 1
+fi
+if [ "$1" = stop ] && [ "$2" = --no-block ] && [ -n "${FAKE_STOP_DELAY:-}" ]; then
+  sleep "$FAKE_STOP_DELAY"
 fi
 exit 0
 """
@@ -1471,7 +1490,11 @@ class TestTrimAgnos(unittest.TestCase):
     self.addCleanup(self.tmp.cleanup)
     t = Path(self.tmp.name)
     self.data, self.cache, self.marker, self.log = t / "data", t / "cache", t / "AGNOS", t / "calls.log"
+    self.mountinfo = t / "mountinfo"
+    self.drmfd = t / "drmfd.sock"
     self.marker.write_text("")
+    self.mountinfo.write_text("24 29 0:22 / /sys rw - sysfs sysfs rw\n")
+    self.drmfd.write_text("sock")
     shims = t / "bin"
     shims.mkdir()
     for name, body in (("systemctl", FAKE_SYSTEMCTL), ("sudo", FAKE_SUDO), ("mount", FAKE_MOUNT)):
@@ -1479,7 +1502,8 @@ class TestTrimAgnos(unittest.TestCase):
       (shims / name).chmod(0o755)
     self.env = dict(os.environ, PATH=f"{shims}:{os.environ['PATH']}", TRIM_LOG=str(self.log),
                     FSD_DATA_ROOT=str(self.data), FSD_CACHE_ROOT=str(self.cache), FSD_AGNOS_MARKER=str(self.marker),
-                    FSD_SKIP_ROOT_CHECK="1", FSD_TRIM_WAIT_SEC="5")
+                    FSD_SKIP_ROOT_CHECK="1", FSD_TRIM_WAIT_SEC="5",
+                    FSD_GPU_DEVS="", FSD_DRMFD_SOCK=str(self.drmfd), FSD_MOUNTINFO=str(self.mountinfo))
     self.leftovers = ["media/0/realdata/seg1/rlog", "media/0/models/model.bin", "media/0/osm/.keep",
                       "local/tmp/c3-8f01870da-video/a.mp4", "local/tmp/app_zh-CH.mo", "local/tmp/.hidden",
                       "log/swaglog.1", "community/crash.log", "bench-c3hud-20261128/x", "bigmodeld-restart-af8ceb7ed/x",
@@ -1499,8 +1523,9 @@ class TestTrimAgnos(unittest.TestCase):
       (self.cache / rel).parent.mkdir(parents=True, exist_ok=True)
       (self.cache / rel).write_text("payload")
 
-  def run_trim(self, *args):
-    return subprocess.run(["bash", str(TRIM), *args], env=self.env, capture_output=True, text=True, timeout=60)
+  def run_trim(self, *args, extra_env=None):
+    env = dict(self.env, **(extra_env or {}))
+    return subprocess.run(["bash", str(TRIM), *args], env=env, capture_output=True, text=True, timeout=60)
 
   def calls(self):
     return self.log.read_text().splitlines() if self.log.exists() else []
@@ -1584,48 +1609,114 @@ class TestTrimAgnos(unittest.TestCase):
     self.assertFalse((self.data / "bench-c3hud-20261128").exists())
     self.assert_protected_intact()
 
+  def test_guard_protects_symlinked_params_d_inside_local_tmp(self):
+    live_params = self.data / "local/tmp/live-params"
+    shutil.move(str(self.data / "params/d"), str(live_params))
+    (self.data / "params/d").symlink_to(live_params)
+    r = self.run_trim("--apply", "--data-only")
+    self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+    self.assertIn("REFUSED", r.stdout)
+    self.assertTrue((live_params / "AdbEnabled").is_file())
+    self.assertTrue((self.data / "params/d/GithubSshKeys").is_file())
+
+  def test_guard_refuses_redirected_glob_parent_and_protects_keep_realdata(self):
+    shutil.rmtree(self.data / "log")
+    (self.data / "log").symlink_to(self.data / "media/0/realdata")
+    r = self.run_trim("--apply", "--data-only", "--keep-realdata")
+    self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+    self.assertIn("symlinked parent directory", r.stdout)
+    self.assertTrue((self.data / "media/0/realdata/seg1/rlog").is_file())
+
+  def test_guard_refuses_mounted_target_and_nested_mountpoint(self):
+    realdata_mp = str((self.data / "media/0/realdata").resolve())
+    nested_mp = str((self.data / "bench-c3hud-20261128/mnt").resolve())
+    (self.data / "bench-c3hud-20261128/mnt").mkdir(parents=True, exist_ok=True)
+    self.mountinfo.write_text(
+      f"50 29 8:12 /sub {realdata_mp} rw - ext4 /dev/sda12 rw\n"
+      f"51 29 8:12 /sub2 {nested_mp} rw - ext4 /dev/sda12 rw\n"
+    )
+    r = self.run_trim("--apply", "--data-only")
+    self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+    self.assertGreaterEqual(r.stdout.count("mountpoint"), 2, r.stdout)
+    self.assertTrue((self.data / "media/0/realdata/seg1/rlog").is_file())
+    self.assertTrue((self.data / "bench-c3hud-20261128/x").is_file())
+    self.assertFalse((self.data / "media/0/models").exists())
+
   def test_apply_services_only(self):
     r = self.run_trim("--apply", "--services-only")
     self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
     calls = self.calls()
     self.assertIn("systemctl stop magic.service", calls)
-    for u in TRIM_STOP:
-      self.assertIn(f"systemctl stop --no-block {u}", calls)
-    for u in TRIM_STOP + ["magic.service"]:
-      self.assertIn(f"systemctl mask --runtime {u}", calls)
-      self.assertIn(f"systemctl reset-failed {u}", calls)
+    batched_stop = f"systemctl stop --no-block {' '.join(TRIM_STOP)}"
+    self.assertIn(batched_stop, calls)
+    batched_mask = f"systemctl mask --runtime magic.service {' '.join(TRIM_STOP)}"
+    self.assertIn(batched_mask, calls)
+    self.assertIn("systemctl reset-failed lte.service", calls)
     first = lambda s: calls.index(s)
-    self.assertLess(first("systemctl stop magic.service"), first("systemctl stop --no-block lte.service"))
+    self.assertLess(first("systemctl stop magic.service"), first(batched_stop))
     ble_polls = [i for i, c in enumerate(calls) if c == "systemctl is-active c3-ble-hci.service"]
     self.assertGreaterEqual(len(ble_polls), 3)  # waited through two 'deactivating' answers
-    self.assertLess(ble_polls[-1], first("systemctl mask --runtime c3-ble-hci.service"))
-    self.assertLess(first("systemctl mask --runtime c3-ble-hci.service"), first("systemctl reset-failed lte.service"))
+    self.assertLess(ble_polls[-1], first(batched_mask))
+    self.assertLess(first(batched_mask), first("systemctl reset-failed lte.service"))
     self.assert_no_destructive_calls()
     self.assertTrue((self.data / "media/0/realdata/seg1/rlog").exists())
 
-  def test_non_blocking_returns_before_mask(self):
+  def test_service_timeout_does_not_mask_stuck_magic_and_returns_nonzero(self):
+    r = self.run_trim("--apply", "--services-only", extra_env={"FAKE_MAGIC_STUCK": "1", "FSD_TRIM_WAIT_SEC": "2"})
+    self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+    mask_calls = [c for c in self.calls() if c.startswith("systemctl mask --runtime")]
+    self.assertEqual(len(mask_calls), 1, mask_calls)
+    self.assertNotIn("magic.service", mask_calls[0])
+    self.assertIn("c3-ble-hci.service", mask_calls[0])
+
+  def test_service_mask_failure_propagates_nonzero(self):
+    r = self.run_trim("--apply", "--services-only", extra_env={"FAKE_MASK_FAIL": "1"})
+    self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+    self.assertIn("systemctl mask --runtime failed", r.stderr)
+
+  def test_inaccessible_systemd_treated_as_busy_and_not_masked(self):
+    r = self.run_trim("--apply", "--services-only", extra_env={"FAKE_SYSTEMD_DOWN": "1", "FSD_TRIM_WAIT_SEC": "1"})
+    self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+    self.assertFalse([c for c in self.calls() if c.startswith("systemctl mask --runtime")])
+
+  def test_non_blocking_returns_before_async_stop_and_mask(self):
     out = Path(self.tmp.name) / "boot_trim.log"  # like run_services.sh: a file, not a pipe the child keeps open
+    env = dict(self.env, FAKE_STOP_DELAY="0.6")
     start = time.monotonic()
     with open(out, "w") as f:
-      rc = subprocess.run(["bash", str(TRIM), "--apply", "--services-only", "--non-blocking"], env=self.env,
+      rc = subprocess.run(["bash", str(TRIM), "--apply", "--services-only", "--non-blocking"], env=env,
                           stdout=f, stderr=subprocess.STDOUT, timeout=60).returncode
+    elapsed = time.monotonic() - start
     self.assertEqual(rc, 0, out.read_text())
+    self.assertLess(elapsed, 0.5, f"should return before async stop delay: {elapsed:.2f}s")
     self.assertIn("systemctl stop magic.service", self.calls())
-    self.assertNotIn("systemctl mask --runtime c3-ble-hci.service", self.calls())
+    self.assertFalse([c for c in self.calls() if c.startswith("systemctl mask --runtime")])
     deadline = time.monotonic() + 10
-    while time.monotonic() < deadline and "systemctl reset-failed apport-forward.socket" not in self.calls():
+    while time.monotonic() < deadline and "systemctl reset-failed lte.service" not in self.calls():
       time.sleep(0.1)
-    self.assertIn("systemctl mask --runtime c3-ble-hci.service", self.calls())
-    self.assertLess(time.monotonic() - start, 10)
+    self.assertIn(f"systemctl mask --runtime magic.service {' '.join(TRIM_STOP)}", self.calls())
+    self.assertIn("systemctl reset-failed lte.service", self.calls())
     self.assert_no_destructive_calls()
 
-  def test_run_services_delegates_to_trim_agnos(self):
-    src = (SCRIPTS / "run_services.sh").read_text()
-    self.assertIn('trim_agnos.sh" --apply --services-only --non-blocking', src)
-    self.assertIn("FSD_TRIM_AGNOS_SERVICES:-1", src)
-    self.assertNotIn("systemctl stop", src)
-    self.assertIn("trap 'trap - TERM INT; kill 0; exit 0' TERM INT", src)
-    self.assertLess(src.index("trim_agnos.sh"), src.index("supervise monitor"))
+  def test_run_services_boot_trim_behavior_and_escape_hatch(self):
+    for enabled in ("0", "1"):
+      log_file = Path(self.tmp.name) / f"calls-{enabled}.log"
+      data_dir = Path(self.tmp.name) / f"run-{enabled}"
+      env = dict(self.env, TRIM_LOG=str(log_file), FSD_DATA_DIR=str(data_dir),
+                 FSD_TRIM_AGNOS_SERVICES=enabled, FSD_NO_SCREEN_UI="1", FSD_HTTP_PORT="0")
+      p = subprocess.Popen(["bash", str(SCRIPTS / "run_services.sh")], env=env,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+      try:
+        time.sleep(0.8)
+      finally:
+        os.killpg(p.pid, signal.SIGTERM)
+        p.wait(timeout=10)
+      calls = log_file.read_text().splitlines() if log_file.exists() else []
+      if enabled == "0":
+        self.assertEqual(calls, [], f"escape hatch failed: {calls}")
+      else:
+        self.assertIn("systemctl stop magic.service", calls)
+
 
 if __name__ == "__main__":
   unittest.main()

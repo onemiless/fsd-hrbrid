@@ -32,7 +32,9 @@ REPORT_SERVICES=(ssh adbd NetworkManager wifi power_drop_monitor brightnessd var
 
 # Relative to DATA_ROOT. Trees: nothing at or inside them is ever removed. Dirs: kept themselves
 # (comma.sh chowns /data/media at boot), only allowlisted children are removed.
-TREE_PROTECTED=(fsd-hybrid continue.sh continue.sh.openpilot.bak params etc persist ssh misc data tmp c3-ble)
+TREE_PROTECTED=(fsd-hybrid continue.sh continue.sh.openpilot.bak params params/d
+  params/d/AdbEnabled params/d/SshEnabled params/d/GithubSshKeys params/d/GithubUsername
+  etc persist ssh misc data tmp c3-ble)
 DIR_PROTECTED=(media media/0 local local/tmp log)
 CACHE_TREE_PROTECTED=(debug params)
 # Old openpilot / experiment leftovers at the top of DATA_ROOT (audited on the C3).
@@ -85,11 +87,33 @@ if [ "$(id -u)" = 0 ]; then SUDO=(); else SUDO=(sudo -n); fi
 HAVE_SYSTEMCTL=0; command -v systemctl >/dev/null 2>&1 && HAVE_SYSTEMCTL=1
 STATUS=0
 
-canon() { realpath -m -- "$1"; }
+canon() {
+  local out
+  out="$(realpath -m -- "$1" 2>/dev/null)" || return 1
+  [ -n "${out}" ] || return 1
+  printf '%s\n' "${out}"
+}
 [ -d "${DATA_ROOT}" ] || die "${DATA_ROOT} is not a directory"
-DATA_REAL="$(canon "${DATA_ROOT}")"
-CACHE_REAL="$(canon "${CACHE_ROOT}")"
+DATA_REAL="$(canon "${DATA_ROOT}")" || die "failed to resolve ${DATA_ROOT}"
+CACHE_REAL="$(canon "${CACHE_ROOT}")" || die "failed to resolve ${CACHE_ROOT}"
 { [ "${DATA_REAL}" != / ] && [ "${CACHE_REAL}" != / ]; } || die "refusing / as a data or cache root"
+
+# Test-only path overrides are honored ONLY when both roots are non-production and FSD_SKIP_ROOT_CHECK=1.
+TEST_SANDBOX=0
+if [ "${FSD_SKIP_ROOT_CHECK:-0}" = 1 ] && [ "${DATA_REAL}" != /data ] && [ "${CACHE_REAL}" != /cache ]; then
+  TEST_SANDBOX=1
+fi
+GPU_DEVS=(/dev/ion /dev/kgsl-3d0)
+DRMFD_SOCK="/tmp/drmfd.sock"
+MOUNTINFO="/proc/self/mountinfo"
+if [ "${TEST_SANDBOX}" = 1 ]; then
+  [ -n "${FSD_DRMFD_SOCK+x}" ] && DRMFD_SOCK="${FSD_DRMFD_SOCK}"
+  if [ -n "${FSD_GPU_DEVS+x}" ]; then
+    GPU_DEVS=()
+    [ -n "${FSD_GPU_DEVS}" ] && read -r -a GPU_DEVS <<< "${FSD_GPU_DEVS}"
+  fi
+  [ -n "${FSD_MOUNTINFO:-}" ] && MOUNTINFO="${FSD_MOUNTINFO}"
+fi
 
 human() { numfmt --to=iec --suffix=B "$1" 2>/dev/null || echo "${1}B"; }
 
@@ -115,30 +139,68 @@ report() {
 
 # ------------------------------------------------------------------ services
 
-unit_busy() {
-  case "$(systemctl is-active "$1" 2>/dev/null)" in active|activating|deactivating|reloading|refreshing) return 0 ;; esac
+ALL_TRIM_SERVICES=("${SYNC_SERVICES[@]}" "${STOP_SERVICES[@]}")
+
+unit_state() {
+  local out
+  out="$(systemctl is-active "$1" 2>/dev/null || true)"
+  out="${out%%$'\n'*}"
+  printf '%s' "${out}"
+}
+
+state_is_terminal() {
+  case "$1" in inactive|failed|masked) return 0 ;; esac
   return 1
 }
 
-finish_trim() {  # wait for the stop jobs (so c3-ble-hci's ExecStopPost runs), then mask + reset-failed
-  local deadline=$((SECONDS + WAIT_SEC)) u busy
+stop_and_finish_trim() {  # submit batched --no-block stops, wait for ALL trimmed units, then batch mask + reset-failed
+  local deadline=$((SECONDS + WAIT_SEC)) u st busy_list to_mask=() to_reset=()
+  if ! "${SUDO[@]}" systemctl stop --no-block "${STOP_SERVICES[@]}" 2>&1; then
+    echo "$(date -Is) trim_agnos: ERROR: systemctl stop --no-block failed" >&2
+    STATUS=1
+  fi
+  declare -A final_state=()
   while :; do
-    busy=""
-    for u in "${STOP_SERVICES[@]}"; do unit_busy "$u" && busy="${busy} ${u}"; done
-    [ -z "${busy}" ] && break
+    busy_list=""
+    for u in "${ALL_TRIM_SERVICES[@]}"; do
+      st="$(unit_state "$u")"
+      final_state["$u"]="${st}"
+      if ! state_is_terminal "${st}"; then
+        busy_list="${busy_list} ${u}(${st:-unreachable})"
+      fi
+    done
+    [ -z "${busy_list}" ] && break
     if [ "${SECONDS}" -ge "${deadline}" ]; then
-      echo "$(date -Is) trim_agnos: still stopping after ${WAIT_SEC}s:${busy}; not masking those"
+      echo "$(date -Is) trim_agnos: ERROR: units not stopped after ${WAIT_SEC}s:${busy_list}; not masking those" >&2
+      STATUS=1
       break
     fi
     sleep 0.5
   done
-  for u in "${SYNC_SERVICES[@]}" "${STOP_SERVICES[@]}"; do
-    case " ${busy} " in *" ${u} "*) continue ;; esac
-    "${SUDO[@]}" systemctl mask --runtime "$u" >/dev/null 2>&1 || true
+  for u in "${ALL_TRIM_SERVICES[@]}"; do
+    st="${final_state[$u]:-}"
+    if ! state_is_terminal "${st}"; then continue; fi
+    to_mask+=("$u")
+    [ "${st}" = "failed" ] && to_reset+=("$u")
   done
-  # lte.service uses KillSignal=SIGKILL and ends up failed; keep `systemctl --failed` clean
-  for u in "${SYNC_SERVICES[@]}" "${STOP_SERVICES[@]}"; do "${SUDO[@]}" systemctl reset-failed "$u" 2>/dev/null || true; done
-  echo "$(date -Is) trim_agnos: services stopped and runtime-masked"
+  if [ "${#to_mask[@]}" -gt 0 ]; then
+    if ! "${SUDO[@]}" systemctl mask --runtime "${to_mask[@]}" 2>&1; then
+      echo "$(date -Is) trim_agnos: ERROR: systemctl mask --runtime failed for: ${to_mask[*]}" >&2
+      STATUS=1
+    fi
+  fi
+  # lte.service uses KillSignal=SIGKILL and ends up failed; reset only failed units so systemctl --failed stays clean
+  if [ "${#to_reset[@]}" -gt 0 ]; then
+    if ! "${SUDO[@]}" systemctl reset-failed "${to_reset[@]}" 2>&1; then
+      echo "$(date -Is) trim_agnos: ERROR: systemctl reset-failed failed for: ${to_reset[*]}" >&2
+      STATUS=1
+    fi
+  fi
+  if [ "${STATUS}" = 0 ]; then
+    echo "$(date -Is) trim_agnos: services stopped and runtime-masked"
+  else
+    echo "$(date -Is) trim_agnos: service trim finished with errors (status=${STATUS})" >&2
+  fi
 }
 
 trim_services() {
@@ -146,31 +208,121 @@ trim_services() {
   if [ "${HAVE_SYSTEMCTL}" != 1 ]; then echo "trim_agnos: no systemctl, skipping services"; return; fi
   if [ "${APPLY}" != 1 ]; then
     echo "services to stop + runtime-mask (dry run):"
-    for u in "${SYNC_SERVICES[@]}" "${STOP_SERVICES[@]}"; do echo "  ${u} ($(systemctl is-active "$u" 2>/dev/null))"; done
+    for u in "${ALL_TRIM_SERVICES[@]}"; do echo "  ${u} ($(unit_state "$u"))"; done
     return
   fi
   echo "$(date -Is) trim_agnos: stopping ${SYNC_SERVICES[*]} (bounded 3s)"
   for u in "${SYNC_SERVICES[@]}"; do timeout 3 "${SUDO[@]}" systemctl stop "$u" 2>&1 || true; done
-  "${SUDO[@]}" chgrp gpu /dev/ion /dev/kgsl-3d0 2>/dev/null || true
-  "${SUDO[@]}" chmod 660 /dev/ion /dev/kgsl-3d0 2>/dev/null || true
-  "${SUDO[@]}" rm -f /tmp/drmfd.sock 2>/dev/null || true
-  for u in "${STOP_SERVICES[@]}"; do "${SUDO[@]}" systemctl stop --no-block "$u" 2>&1 || true; done
-  if [ "${NONBLOCK}" = 1 ]; then finish_trim & else finish_trim; fi
+  if [ "${#GPU_DEVS[@]}" -gt 0 ]; then
+    "${SUDO[@]}" chgrp gpu "${GPU_DEVS[@]}" 2>/dev/null || true
+    "${SUDO[@]}" chmod 660 "${GPU_DEVS[@]}" 2>/dev/null || true
+  fi
+  if [ -n "${DRMFD_SOCK}" ]; then
+    "${SUDO[@]}" rm -f "${DRMFD_SOCK}" 2>/dev/null || true
+  fi
+  if [ "${NONBLOCK}" = 1 ]; then
+    stop_and_finish_trim </dev/null &
+  else
+    stop_and_finish_trim
+  fi
 }
 
 # ------------------------------------------------------------------ data
 
+add_protected_tree() {
+  local raw="$1" resolved
+  resolved="$(canon "${raw}")" || die "failed to resolve protected path: ${raw}"
+  PROTECT_TREES+=("${raw}" "${resolved}")
+}
+
+add_protected_dir() {
+  local raw="$1" resolved
+  resolved="$(canon "${raw}")" || die "failed to resolve protected dir: ${raw}"
+  PROTECT_DIRS+=("${raw}" "${resolved}")
+}
+
 PROTECT_TREES=() PROTECT_DIRS=("${DATA_REAL}" "${CACHE_REAL}")
-for t in "${TREE_PROTECTED[@]}"; do PROTECT_TREES+=("${DATA_REAL}/${t}" "$(canon "${DATA_REAL}/${t}")"); done
-for t in "${CACHE_TREE_PROTECTED[@]}"; do PROTECT_TREES+=("${CACHE_REAL}/${t}" "$(canon "${CACHE_REAL}/${t}")"); done
-for t in "${DATA_REAL}"/media/0/ut3g-factory-*; do PROTECT_TREES+=("$t" "$(canon "$t")"); done
-for t in "${DIR_PROTECTED[@]}"; do PROTECT_DIRS+=("${DATA_REAL}/${t}" "$(canon "${DATA_REAL}/${t}")"); done
+MOUNTPOINTS=()
+load_mountpoints() {
+  local _id _pid _maj _root mp_raw mp
+  [ -r "${MOUNTINFO}" ] || die "cannot read mountinfo: ${MOUNTINFO}"
+  while read -r _id _pid _maj _root mp_raw _; do
+    [ -n "${mp_raw:-}" ] || continue
+    printf -v mp '%b' "${mp_raw}"
+    MOUNTPOINTS+=("${mp}")
+  done < "${MOUNTINFO}"
+}
+if [ "${DATA}" = 1 ]; then
+  for t in "${TREE_PROTECTED[@]}"; do add_protected_tree "${DATA_REAL}/${t}"; done
+  for t in "${CACHE_TREE_PROTECTED[@]}"; do add_protected_tree "${CACHE_REAL}/${t}"; done
+  for t in "${DATA_REAL}"/media/0/ut3g-factory-*; do add_protected_tree "$t"; done
+  [ "${KEEP_REALDATA}" = 1 ] && add_protected_tree "${DATA_REAL}/media/0/realdata"
+  for t in "${DIR_PROTECTED[@]}"; do add_protected_dir "${DATA_REAL}/${t}"; done
+  load_mountpoints
+fi
 
 under() { [ "$1" = "$2" ] || [ "${1#"$2"/}" != "$1" ]; }  # $1 is $2 or inside $2
 
-protected_reason() {  # prints why $1 must not be removed; checks the link itself and what it resolves to
-  local c P
-  for c in "$(canon "$(dirname -- "$1")")/$(basename -- "$1")" "$(canon "$1")"; do
+is_exact_mountpoint() {
+  local mp
+  for mp in "${MOUNTPOINTS[@]}"; do
+    [ "${mp}" = "$1" ] && return 0
+  done
+  [ "${TEST_SANDBOX}" != 1 ] && command -v mountpoint >/dev/null 2>&1 && mountpoint -q -- "$1" 2>/dev/null && return 0
+  return 1
+}
+
+mounted_at_or_under() {
+  local mp
+  for mp in "${MOUNTPOINTS[@]}"; do
+    [ "${mp}" = / ] && continue
+    if under "${mp}" "$1"; then printf '%s\n' "${mp}"; return 0; fi
+  done
+  if [ "${TEST_SANDBOX}" != 1 ] && command -v mountpoint >/dev/null 2>&1 && mountpoint -q -- "$1" 2>/dev/null; then
+    printf '%s\n' "$1"; return 0
+  fi
+  return 1
+}
+
+parent_dir_safe() {  # verify every ancestor in chain under DATA_ROOT is a real non-symlink, non-mounted dir
+  local rel cur cur_real
+  for rel in "$@"; do
+    cur="${DATA_ROOT}/${rel}"
+    if [ ! -e "${cur}" ] && [ ! -L "${cur}" ]; then return 1; fi
+    if [ -L "${cur}" ]; then
+      echo "  REFUSED ${cur}: symlinked parent directory"
+      STATUS=3; return 1
+    fi
+    if [ ! -d "${cur}" ]; then
+      echo "  REFUSED ${cur}: parent is not a directory"
+      STATUS=3; return 1
+    fi
+    if ! cur_real="$(canon "${cur}")"; then
+      echo "  REFUSED ${cur}: failed to resolve parent directory"
+      STATUS=3; return 1
+    fi
+    if [ "${cur_real}" != "${DATA_REAL}/${rel}" ]; then
+      echo "  REFUSED ${cur}: redirected parent directory (${cur_real})"
+      STATUS=3; return 1
+    fi
+    if is_exact_mountpoint "${cur_real}"; then
+      echo "  REFUSED ${cur}: mounted parent directory (${cur_real})"
+      STATUS=3; return 1
+    fi
+  done
+  return 0
+}
+
+protected_reason() {  # prints why $1 must not be removed; checks the link itself, canonical target and mounts
+  local dir_real link_path target_real c P mp
+  if ! dir_real="$(canon "$(dirname -- "$1")")"; then
+    echo "failed to resolve parent of $1"; return 0
+  fi
+  link_path="${dir_real}/$(basename -- "$1")"
+  if ! target_real="$(canon "$1")"; then
+    echo "failed to resolve $1"; return 0
+  fi
+  for c in "${link_path}" "${target_real}"; do
     if ! { [ "${c#"${DATA_REAL}"/}" != "$c" ] || [ "${c#"${CACHE_REAL}"/}" != "$c" ]; }; then
       echo "outside ${DATA_REAL} and ${CACHE_REAL} (${c})"; return 0
     fi
@@ -181,19 +333,30 @@ protected_reason() {  # prints why $1 must not be removed; checks the link itsel
     for P in "${PROTECT_DIRS[@]}"; do
       if under "$P" "$c"; then echo "protected dir ${P} (${c})"; return 0; fi
     done
+    if mp="$(mounted_at_or_under "$c")"; then
+      echo "mountpoint ${mp} (${c})"; return 0
+    fi
   done
   return 1
 }
 
 clean_data() {
   local D="${DATA_ROOT}" p g reason sz total=0 targets=()
-  [ "${KEEP_REALDATA}" = 1 ] || targets+=("${D}/media/0/realdata")
-  targets+=("${D}/media/0/models" "${D}/media/0/osm" "${D}/local/tmp"/* "${D}/log"/*)
+  echo "data targets ($([ "${APPLY}" = 1 ] && echo apply || echo dry run)):"
+  if parent_dir_safe media media/0; then
+    [ "${KEEP_REALDATA}" = 1 ] || targets+=("${D}/media/0/realdata")
+    targets+=("${D}/media/0/models" "${D}/media/0/osm")
+  fi
+  if parent_dir_safe local local/tmp; then
+    targets+=("${D}/local/tmp"/*)
+  fi
+  if parent_dir_safe log; then
+    targets+=("${D}/log"/*)
+  fi
   for p in "${TIER2_DIRS[@]}"; do targets+=("${D}/${p}"); done
   for g in "${EXPERIMENT_GLOBS[@]}"; do targets+=("${D}"/$g); done
   targets+=("${CACHE_ROOT}/starpilot")
 
-  echo "data targets ($([ "${APPLY}" = 1 ] && echo apply || echo dry run)):"
   for p in "${targets[@]}"; do
     [ -e "$p" ] || [ -L "$p" ] || continue
     if reason="$(protected_reason "$p")"; then echo "  REFUSED ${p}: ${reason}"; STATUS=3; continue; fi
@@ -212,7 +375,7 @@ if [ "${APPLY}" = 1 ]; then
   [ -e "${MARKER}" ] || die "${MARKER} missing: not AGNOS, refusing --apply"
   if [ "${DATA}" = 1 ] && [ "$(id -u)" != 0 ]; then
     # The skip only works for custom test roots, never for the real /data or /cache.
-    if [ "${FSD_SKIP_ROOT_CHECK:-0}" != 1 ] || [ "${DATA_REAL}" = /data ] || [ "${CACHE_REAL}" = /cache ]; then
+    if [ "${TEST_SANDBOX}" != 1 ]; then
       die "data cleanup needs root: sudo bash $0 --apply ..."
     fi
   fi

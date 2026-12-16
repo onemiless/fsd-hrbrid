@@ -53,7 +53,7 @@ trap 'trap - TERM INT; kill 0; exit 0' TERM INT
 # (bounded 3s, so screen_ui can open /dev/dri/card0) and returns; the --no-block stops, the wait for
 # c3-ble-hci's ExecStopPost, `mask --runtime` and reset-failed finish in the background, so nothing
 # delays monitor_daemon, web_ui, video_recorder or screen_ui. Set FSD_TRIM_AGNOS_SERVICES=0 to skip.
-if [ "${FSD_TRIM_AGNOS_SERVICES:-1}" = "1" ] && [ -f /AGNOS ]; then
+if [ "${FSD_TRIM_AGNOS_SERVICES:-1}" = "1" ] && [ -f "${FSD_AGNOS_MARKER:-/AGNOS}" ]; then
   bash "${ROOT}/host/scripts/trim_agnos.sh" --apply --services-only --non-blocking >> "${LOGS}/boot_trim.log" 2>&1 || true
 fi
 
