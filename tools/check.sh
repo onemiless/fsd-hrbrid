@@ -13,9 +13,10 @@ TESTS=(
   test_hybrid_fsm
   test_host_isolation
   test_fault_injection
+  test_firmware_bridge
 )
 
-echo "==> [1/5] Host GCC build & run (ASan + UBSan)"
+echo "==> [1/6] Host GCC build & run (ASan + UBSan)"
 for t in "${TESTS[@]}"; do
   gcc "${COMMON_FLAGS[@]}" "${SANITIZER_FLAGS[@]}" \
     "${ROOT}/tests/${t}.c" -o "${BUILD_DIR}/${t}_gcc" -lm
@@ -23,33 +24,48 @@ for t in "${TESTS[@]}"; do
 done
 
 if command -v clang >/dev/null 2>&1; then
-  echo "==> [2/5] Host Clang strict check"
+  echo "==> [2/6] Host Clang strict check"
   for t in "${TESTS[@]}"; do
     clang "${COMMON_FLAGS[@]}" "${ROOT}/tests/${t}.c" -o "${BUILD_DIR}/${t}_clang" -lm
     "${BUILD_DIR}/${t}_clang"
   done
 else
-  echo "==> [2/5] Clang not found, skipping"
+  echo "==> [2/6] Clang not found, skipping"
 fi
 
 if command -v arm-none-eabi-gcc >/dev/null 2>&1; then
-  echo "==> [3/5] ARM Cortex-M4F (C3 Dos / STM32F4) cross-compile check"
+  echo "==> [3/6] ARM Cortex-M4F (C3 Dos / STM32F4) cross-compile check"
   arm-none-eabi-gcc -std=c99 -O2 -I"${ROOT}" \
     -mcpu=cortex-m4 -mthumb -mfpu=fpv4-sp-d16 -mfloat-abi=hard \
     -ffreestanding -Wall -Wextra -Werror -Wpedantic -Wshadow -Wdouble-promotion \
     -c "${ROOT}/tests/arm_compile_check.c" -o "${BUILD_DIR}/arm_m4f.o"
 
-  echo "==> [4/5] ARM Cortex-M7 (C3X Tres / STM32H7) cross-compile check"
+  echo "==> [4/6] ARM Cortex-M7 (C3X Tres / STM32H7) cross-compile check"
   arm-none-eabi-gcc -std=c99 -O2 -I"${ROOT}" \
     -mcpu=cortex-m7 -mthumb -mfpu=fpv5-sp-d16 -mfloat-abi=hard \
     -ffreestanding -Wall -Wextra -Werror -Wpedantic -Wshadow -Wdouble-promotion \
     -c "${ROOT}/tests/arm_compile_check.c" -o "${BUILD_DIR}/arm_m7.o"
 else
-  echo "==> [3/5 & 4/5] arm-none-eabi-gcc not found, skipping ARM checks"
+  echo "==> [3/6 & 4/6] arm-none-eabi-gcc not found, skipping ARM checks"
 fi
 
-echo "==> [5/5] M1 replay FFI shared library & offline CAN replay tests"
+echo "==> [5/6] M1 replay FFI shared library & offline CAN replay tests"
 gcc "${COMMON_FLAGS[@]}" -fPIC -shared "${ROOT}/tools/hybrid_ffi.c" -o "${BUILD_DIR}/libfsd_hybrid.so" -lm
 (cd "${ROOT}" && python3 -m unittest tests/test_rlog_replay.py -v)
+
+if command -v arm-none-eabi-gcc >/dev/null 2>&1; then
+  echo "==> [6/6] Bare-metal firmware: Dos (STM32F413) + Tres (STM32H725) ELF/BIN"
+  fw_log="${BUILD_DIR}/firmware_build.log"
+  make -C "${ROOT}/firmware" clean all 2>&1 | tee "${fw_log}"
+  if grep -qi "warning" "${fw_log}"; then
+    echo "firmware build emitted warnings"; exit 1
+  fi
+  for fw in fsd_hybrid_dos_f4 fsd_hybrid_tres_h7; do
+    test -s "${ROOT}/firmware/build/${fw}.elf"
+    test -s "${ROOT}/firmware/build/${fw}.bin"
+  done
+else
+  echo "==> [6/6] arm-none-eabi-gcc not found, skipping firmware build"
+fi
 
 echo "==> All checks passed."

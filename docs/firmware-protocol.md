@@ -1,0 +1,226 @@
+# fsd-hybrid M2a firmware ↔ host protocol (v1, locked)
+
+This is the binary contract between the Panda STM32 firmware (`firmware/`) and the C3/C3X
+Snapdragon 845 host (`host/`, M2b). Source of truth: `firmware/app/hybrid_bridge.h`,
+`firmware/app/can_wire.h`, `core/telemetry.h`, `core/config.h`. Every multi-byte field is
+little-endian. Every CRC32 is IEEE 802.3 / zlib (`fsd_crc32`, poly `0xEDB88320`, init and
+final XOR `0xFFFFFFFF`) over all bytes that come before the `crc32` field.
+
+## 1. Isolation rules (what the host can never do)
+
+- The host has **no CAN TX path**. USB EP3 and SPI endpoint 3 writes are accepted at the
+  transport level and then dropped. Each write counts one rejection
+  (`host_stats.rejected_cnt`, gate result `FSD_HOST_ERR_DISABLED_IN_ROUTE1`).
+- The host cannot drive the relay, change the hybrid state, change CAN bitrate or mode,
+  enter power save, or disable any check. There is **no heartbeat**: 845 silence, crash or
+  disconnect has zero effect on CAN forwarding, the relay or faults.
+- Config update, MCU reset and DFU entry pass only the core parked/maintenance gate
+  (`fsd_host_maintenance_unlocked`: validated ignition-off + standstill, or fresh gear P
+  + standstill + OEM idle). Otherwise they return `FSD_HOST_ERR_LOCKED_DRIVING`.
+- Boot config is always `fsd_config_default_passthrough()` (`enabled = 0`), so the
+  firmware forwards CAN bit-exact. Config uploads live in RAM only and are lost on reset.
+
+`FsdHostGateResult` (1 byte): `0` OK, `1` LOCKED_DRIVING, `2` DISABLED_IN_ROUTE1,
+`3` UNKNOWN_CMD (also used for an invalid argument or a config that fails validation).
+
+## 2. Transports
+
+| Board | MCU | Host link |
+|---|---|---|
+| Comma 3 "Dos" (`hw_type` 6) | STM32F413, bxCAN | internal USB |
+| Comma 3X "Tres" (`hw_type` 9) | STM32H725, FDCAN | internal SPI and USB |
+
+### USB (VID `0x3801`, PID `0xDDCC`)
+
+| Endpoint | Direction | Use |
+|---|---|---|
+| EP0 | control | Vendor requests (§4). Setup packet: `bRequest` = request, `wValue` = param1, `wIndex` = param2, `wLength` = max reply length. Use device-to-host for every request; replies are at most 64 bytes. |
+| EP1 | bulk IN | CAN mirror stream (§3). |
+| EP2 | bulk OUT | Ignored. |
+| EP3 | bulk OUT | Host CAN TX: always rejected (§1). |
+
+### SPI (Tres)
+
+Each request is one transfer. Repeat it until the first byte you read back is `0x3C`
+(SLAVE_READY).
+
+- MOSI: `endpoint u8, id u32, tx_len u16, rx_len u16, data[tx_len], crc32 u32`
+- MISO: `status u8 (0xC3 ACK / 0x5A NACK), id u32, len u16, data[len], crc32 u32`
+
+The CRC covers all preceding bytes of the same frame. A repeated `id` returns the cached
+response.
+
+| Endpoint | Use |
+|---|---|
+| `0x00` | Control. `data` = packed `{request u8, param1 u16, param2 u16, length u16}` (7 bytes). The reply data is the §4 reply. |
+| `0x01` / `0x81` | CAN mirror read (§3), up to `rx_len - 11` bytes. |
+| `0x02` | Ignored. |
+| `0x03` | Host CAN TX: always rejected. |
+| `0xF0` | Info: `uid[12], hw_type u8, 0xCC`. |
+
+## 3. CAN mirror stream (EP1 / SPI endpoint 1)
+
+The stream is a sequence of concatenated `CANPacket_t` wire records. Each record is
+`6 + len` bytes, and a record may span transfer boundaries. Request `0xC0` resets the
+firmware's partial-record reassembly state; send it once on every new connection.
+
+```
+byte 0     : DLC[7:4] | bus[3:1] | fd[0]
+bytes 1..4 : u32 LE = (addr << 3) | (extended << 2) | (returned << 1) | rejected
+byte 5     : checksum, chosen so the XOR of bytes 0..(5+len) is 0
+bytes 6..  : payload, len = dlc_to_len[DLC] = {0..8,12,16,20,24,32,48,64}
+```
+
+- Every received frame (bus 0, 1, 2) is mirrored as received (`returned = 0`), before
+  any modification.
+- A frame that the firmware **modified** before forwarding (cooperative 0x488, M3+
+  only) is mirrored a second time as a TX receipt: `returned = 1`, `bus` = destination
+  bus, payload = the exact bytes sent. Unmodified forwards produce no receipt.
+- The mirror queue never blocks CAN. On overflow, frames are dropped and counted in
+  `FsdFwStatusV1.rx_overflow_cnt`.
+- Bus numbers are logical: `0` = vehicle party side (EPAS/DI/ESP), `1` = aux,
+  `2` = OEM Autopilot side. The firmware corrects for harness orientation.
+
+## 4. Control requests
+
+`p1` = param1 (`wValue`), `p2` = param2 (`wIndex`). "gate" = a 1-byte
+`FsdHostGateResult` reply. An unknown request returns an empty reply.
+
+| Req | Name | Params | Reply |
+|---|---|---|---|
+| `0xA0` | Telemetry read | `p1=0`: pop the next `FsdTelemetryV1` into the staging buffer. `p1=1`: read the rest of the staged record. | `p1=0`: bytes `[0..63]`, or 0 bytes if the ring is empty (this also clears the staging buffer). `p1=1`: bytes `[64..91]` (28 B), or 0 bytes if nothing is staged. Re-reading `p1=1` returns the same bytes. |
+| `0xA1` | Steering event pop | – | `FsdSteerEventV1` (36 B), or 0 bytes if the ring is empty. |
+| `0xA2` | Status | – | `FsdFwStatusV1` (64 B). |
+| `0xA3` | Active config read | `p1` = chunk index | `FsdHybridConfig` bytes `[64*p1 ..]`: chunk 0 = 64 B, chunk 1 = 28 B, chunk ≥ 2 = 0 B. |
+| `0xA4` | Config stage word | `p1` = **byte offset** (even, `p1+2 ≤ 92`), `p2` = u16 value | gate. Writes `p2` (LE) into the staging buffer. A bad offset returns `3`. Locked returns `1` and stages nothing. |
+| `0xA5` | Config commit | – | gate. Runs `fsd_hybrid_update_config_from_host(staged)`. A bad magic, version, CRC or range returns `3`. The staging buffer then resets to the active config. |
+| `0xA8` | Microsecond timer | – | u32 LE (free-running TIM2, wraps every ~71.6 min). |
+| `0xB1` | Set fan power | `p1` = percent, clamped to 0..100 | gate (always `0`). |
+| `0xB2` | Fan RPM | – | u16 LE. |
+| `0xC0` | Reset mirror reassembly | – | 0 bytes. Queued frames are kept. |
+| `0xC1` | Hardware type | – | u8: 6 = Dos, 9 = Tres. |
+| `0xC2` | CAN health | `p1` = bus (< 3) | Panda `can_health_t` (64 B, packed), or 0 bytes. |
+| `0xC3` | MCU UID | – | 12 B. |
+| `0xD1` | Enter bootloader | `p1=0`: ST ROM DFU. `p1=1`: Panda bootstub softloader. | gate (`3` if `p1 > 1`). On `0`, the MCU resets on the next 100 ms tick, after the reply is sent. |
+| `0xD6` | Firmware version | – | ASCII `fsd-hybrid-m2a`, no NUL. |
+| `0xD8` | MCU reset | – | gate. On `0`, the MCU resets on the next tick. |
+| `0xF1` | Clear queue | `p1=0xFFFF`: clear the CAN mirror RX queue. | gate `0`. Any other `p1` (TX queue clear) returns `2` and is counted. |
+| `0xF3` | 845 alive ping | – | 0 bytes. Only tells bootkick that the SOM is up. |
+| `0xC5 0xDB 0xDC 0xDE 0xDF 0xE5 0xE7 0xE9 0xEA 0xF8` | Panda debug relay, OBD mux, safety mode, bitrate, alt experience, loopback, power save, TX whitelist ×2, disable heartbeat | any | gate `2`, counted in `rejected_cnt`. |
+
+### Config upload sequence (parked only)
+
+1. Build the `FsdHybridConfig` (92 B), set `magic` / `version`, and compute `crc32` over
+   bytes `[0..87]`.
+2. For `off = 0, 2, … 90`, send `0xA4` with `p1 = off` and `p2 = cfg[off] | cfg[off+1] << 8`.
+   Each reply must be `0`.
+3. Send `0xA5`. Reply `0` means the config is active. Verify it with `0xA3` chunks 0 and 1.
+
+## 5. Record layouts
+
+### `FsdFwStatusV1` (64 B, magic `0x4657` "FW", version 1)
+
+| Off | Type | Field |
+|---|---|---|
+| 0 | u16 | magic `0x4657` |
+| 2 | u8 | version `1` |
+| 3 | u8 | hw_type (6 / 9) |
+| 4 | u8 | state (`FsdHybridState`: 0 BOOT_BYPASS, 1 ARMING_WAIT, 2 PASSTHROUGH, 3 COOP_ACTIVE, 4 COOP_RETURNING, 5 FAULT_BYPASS) |
+| 5 | u8 | steer_proto (0 unknown, 1 legacy 2-bit, 2 FSD14 2-bit, 3 three-bit) |
+| 6 | u8 | harness_status (0 NC, 1 normal, 2 flipped) |
+| 7 | u8 | relay_driven (hardware readback) |
+| 8 | u32 | fault_mask (`FsdFaultBits`: bit0 RX_INVALID, 1 RX_TIMEOUT, 2 SPEED_MISMATCH, 3 OEM_AP_FAULT, 4 EPAS_FAULT, 5 LIMITER_VIOLATION, 6 RELAY_MALFUNCTION, 7 INVALID_CONFIG) |
+| 12 | u16 | flags: bit0 relay engaged, 1 harness ready, 2 ignition drive, 3 coop enabled (`cfg.enabled`), 4 maintenance unlocked, 5 host ping this second, 6 telemetry staged, 7 relay malfunction seen since boot |
+| 14 | u16 | voltage_mv |
+| 16 | u32 | uptime_s |
+| 20 | u32 | rx_overflow_cnt (mirror drops) |
+| 24 | u32 | tx_overflow_cnt (forward TX queue drops) |
+| 28 | u16 | telem_overflow_cnt (low 16 bits, wraps) |
+| 30 | u16 | steer_evt_overflow_cnt (low 16 bits, wraps) |
+| 32 | u16 | host_rejected_cnt (low 16 bits, wraps) |
+| 34 | u16 | reserved (0) |
+| 36 | u32[3] | can_rx_cnt per bus |
+| 48 | u32[3] | can_fwd_cnt per **source** bus |
+| 60 | u32 | crc32 over `[0..59]` |
+
+### `FsdTelemetryV1` (92 B, magic `0x4654` "FT", version 2, emitted at 10 Hz, ring of 16)
+
+| Off | Type | Field |
+|---|---|---|
+| 0 | u16 | magic |
+| 2 | u8 | version |
+| 3 | u8 | state |
+| 4 | u32 | seq |
+| 8 | u32 | ts_us |
+| 12 | u32 | fault_mask |
+| 16 | u16 | flags (`FSD_TFLAG_*`, see `core/telemetry.h`) |
+| 18 | u8 | steer_proto |
+| 19 | u8 | steer_ctrl_type |
+| 20 | f32 ×5 | fsd_angle_deg, out_angle_deg, override_angle_deg, meas_angle_deg, driver_torque_nm |
+| 40 | f32 ×5 | v_ego_mps, v_esp_mps, das_set_speed_kph, das_accel_min_mps2, das_accel_max_mps2 |
+| 60 | u8 ×12 | das_autopilot_state, das_alc_state, das_hands_on_state, das_acc_state, das_aeb_event, epas_hands_on_level, epas_eac_status, epas_eac_error, gear, blinkers, blindspot, fused_speed_limit_kph |
+| 72 | u16 | voltage_mv |
+| 74 | u8 | accel_pedal_pos_pct (255 = SNA) |
+| 75 | u8 | speed_units_kph |
+| 76 | u32 | rx_invalid_cnt |
+| 80 | u32 | host_rejected_cnt |
+| 84 | u32 | host_overflow_cnt |
+| 88 | u32 | crc32 over `[0..87]` |
+
+### `FsdSteerEventV1` (36 B, magic `0x4653` "FS", version 1, one per 0x488 forwarded while split, ring of 64)
+
+| Off | Type | Field |
+|---|---|---|
+| 0 | u16 | magic |
+| 2 | u8 | version |
+| 3 | u8 | state |
+| 4 | u32 | seq |
+| 8 | u32 | ts_us |
+| 12 | u8 | counter |
+| 13 | u8 | guard_reason (`FsdGuardReason`) |
+| 14 | i8 | dest_bus (-1 = dropped) |
+| 15 | u8 | modified |
+| 16 | u8 | steer_proto |
+| 17 | u8 | ctrl_type |
+| 18 | u16 | reserved |
+| 20 | i16 ×5 | orig_angle_01deg, out_angle_01deg, override_01deg, meas_angle_01deg, driver_torque_cnm (physical, left-positive) |
+| 30 | u16 | v_ego_cms |
+| 32 | u32 | crc32 over `[0..31]` |
+
+### `FsdHybridConfig` (92 B, magic `0x46534448` "FSDH", version 1)
+
+| Off | Type | Field |
+|---|---|---|
+| 0 | u32 | magic |
+| 4 | u16 | version |
+| 6 | u8 | enabled (0 = M2 pass-through) |
+| 7 | u8 | force_steering_proto |
+| 8 | f32 ×8 | deadzone_nm, coop_max_torque_nm, disengage_torque_nm, coop_max_lat_accel_mps2, slew_gain_away_deg_s_nm, slew_gain_center_deg_s_nm, min_return_rate_deg_s, return_snap_deg |
+| 40 | f32[5] | override_cap_speeds_mps |
+| 60 | f32[5] | override_cap_deg |
+| 80 | u32 | max_intervention_ms |
+| 84 | u32 | arming_healthy_ms |
+| 88 | u32 | crc32 over `[0..87]` |
+
+Valid ranges are enforced by `fsd_config_validate()` in `core/config.h`.
+
+## 6. Firmware timing and failsafes (host-visible behaviour)
+
+- **10 Hz supervisor** (exactly 100 ms timer): runs `fsd_hybrid_tick_10hz`, syncs the
+  relay, checks relay readback and emits telemetry. A 1 Hz decimation of it runs
+  `uptime_s`, bootkick and the LEDs.
+- **Relay release in the RX ISR:** when a received frame makes the FSM leave the
+  intercept states (EPAS fault, OEM AP fault, speed mismatch, limiter violation, relay
+  malfunction), the CAN RX ISR releases the relay at once. It does not wait for the tick.
+- **Relay malfunction:** the firmware latches `FSD_FAULT_RELAY_MALFUNCTION` when
+  1. the OEM 0x488 (standard ID) is received on bus 0 at least 100 ms after the relay
+     split, or
+  2. the harness driver's `relay_driven` readback disagrees with the command.
+- **Hardware IWDG:** about 500 ms (LSI/32, reload 500), kicked only by the 10 Hz tick.
+  Any hang resets the MCU, and the relay falls back to OEM pass-through.
+- **Harness orientation:** detected only while the relay is not driven.
+- **Fan:** set with `0xB1`. If the host sends no `0xB1` for 5 s, the firmware falls back
+  to 30 % while the SOM GPIO is high, otherwise 0 %. Resend `0xB1` at least every 5 s
+  to keep control.
+- **Bootkick:** kicks the SOM on an ignition rising edge or on harness insertion. It
+  stops once an `0xF3` ping arrives within a 1 s window.

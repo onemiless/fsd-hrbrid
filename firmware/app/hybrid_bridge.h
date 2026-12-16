@@ -1,0 +1,526 @@
+#pragma once
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+
+#include "core/hybrid_fsm.h"
+#include "firmware/app/can_wire.h"
+
+/*
+ * Pure, host-testable firmware integration layer around FsdHybridContext.
+ *
+ * Runs only from ISRs that share one NVIC priority (CAN RX/TX, USB, SPI, 10 Hz tick), so
+ * calls never nest and need no locking. All hardware access goes through FsdFwHal; every
+ * callback is required (non-NULL). The 845 host can only read state, set fan power, and
+ * (parked only) update config / reset / enter DFU. It has no path to CAN TX, the relay,
+ * or the hybrid state machine, and its silence has no effect on any of them.
+ */
+
+#define FSD_FW_VERSION_STR "fsd-hybrid-m2a"
+#define FSD_FW_STATUS_MAGIC 0x4657U /* "FW" */
+#define FSD_FW_STATUS_VERSION 1U
+#define FSD_FW_CTRL_MAX_RESP 64U    /* Panda EP0 USBPACKET_MAX_SIZE */
+#define FSD_FW_BUS_CNT 3U
+#define FSD_FW_HW_TYPE_DOS 6U
+#define FSD_FW_HW_TYPE_TRES 9U
+#define FSD_FW_HARNESS_NC 0U        /* HARNESS_STATUS_NC */
+#define FSD_FW_UID_LEN 12U
+#define FSD_FW_FAN_MAX_PCT 100U
+#define FSD_FW_TICKS_PER_S 10U
+/* OEM 0x488 seen on the party bus this long after the relay split means the relay did not open */
+#define FSD_FW_RELAY_SETTLE_US 100000U
+
+/* Control requests (USB EP0 setup / SPI endpoint 0) */
+#define FSD_REQ_TELEM_READ      0xA0U
+#define FSD_REQ_STEER_EVT_READ  0xA1U
+#define FSD_REQ_STATUS_READ     0xA2U
+#define FSD_REQ_CONFIG_READ     0xA3U
+#define FSD_REQ_CONFIG_STAGE    0xA4U
+#define FSD_REQ_CONFIG_COMMIT   0xA5U
+#define FSD_REQ_GET_MICROS      0xA8U
+#define FSD_REQ_SET_FAN_POWER   0xB1U
+#define FSD_REQ_GET_FAN_RPM     0xB2U
+#define FSD_REQ_MIRROR_RESET    0xC0U
+#define FSD_REQ_GET_HW_TYPE     0xC1U
+#define FSD_REQ_CAN_HEALTH      0xC2U
+#define FSD_REQ_GET_UID         0xC3U
+#define FSD_REQ_ENTER_DFU       0xD1U
+#define FSD_REQ_GET_VERSION     0xD6U
+#define FSD_REQ_MCU_RESET       0xD8U
+#define FSD_REQ_CLEAR_QUEUE     0xF1U
+#define FSD_REQ_HOST_PING       0xF3U
+/* Panda requests that are permanently rejected */
+#define FSD_REQ_DEBUG_RELAY     0xC5U
+#define FSD_REQ_OBD_MUX         0xDBU
+#define FSD_REQ_SET_SAFETY_MODE 0xDCU
+#define FSD_REQ_SET_BITRATE     0xDEU
+#define FSD_REQ_ALT_EXPERIENCE  0xDFU
+#define FSD_REQ_LOOPBACK        0xE5U
+#define FSD_REQ_POWER_SAVE      0xE7U
+#define FSD_REQ_TX_WHITELIST_A  0xE9U
+#define FSD_REQ_TX_WHITELIST_B  0xEAU
+#define FSD_REQ_DISABLE_HB      0xF8U
+
+#define FSD_FW_CLEAR_RX_MIRROR 0xFFFFU
+#define FSD_FW_DFU_ROM_BOOTLOADER 0U /* ST system-memory DFU */
+#define FSD_FW_DFU_SOFTLOADER 1U     /* Panda bootstub softloader */
+#define FSD_FW_TELEM_CHUNK 64U
+#define FSD_FW_CONFIG_CHUNK 64U
+
+/* FsdFwStatusV1.flags */
+#define FSD_FW_FLAG_RELAY_ENGAGED     (1U << 0)
+#define FSD_FW_FLAG_HARNESS_READY     (1U << 1)
+#define FSD_FW_FLAG_IGNITION_DRIVE    (1U << 2)
+#define FSD_FW_FLAG_COOP_ENABLED      (1U << 3)
+#define FSD_FW_FLAG_MAINT_UNLOCKED    (1U << 4)
+#define FSD_FW_FLAG_HOST_PING         (1U << 5)
+#define FSD_FW_FLAG_TELEM_STAGED      (1U << 6)
+#define FSD_FW_FLAG_RELAY_MALFUNCTION (1U << 7) /* Detected at least once since boot */
+
+#define FSD_FW_STATIC_ASSERT(cond, name) typedef char fsd_fw_assert_##name[(cond) ? 1 : -1]
+
+typedef struct {
+  void (*set_relay)(bool intercept);               /* Drive harness intercept relay */
+  bool (*relay_driven)(void);                      /* Readback: harness.relay_driven */
+  bool (*can_tx)(const CANPacket_t *pkt, uint8_t bus); /* Internal forward TX; false on queue full */
+  bool (*can_mirror)(const CANPacket_t *pkt);      /* Host RX mirror; false on queue full */
+  void (*mirror_reset_asm)(void);                  /* Reset mirror read reassembly only */
+  void (*mirror_clear)(void);                      /* Drop all queued mirror frames */
+  void (*set_fan_pwm)(uint8_t pct);
+  uint16_t (*read_fan_rpm)(void);
+  uint32_t (*read_can_health)(uint8_t bus, uint8_t *out, uint32_t max_len);
+  void (*read_uid)(uint8_t *out);                  /* FSD_FW_UID_LEN bytes */
+  void (*bootkick)(bool ignition, bool recent_host_ping); /* 1 Hz SOM power sequencing */
+  void (*enter_dfu)(uint8_t mode);                 /* FSD_FW_DFU_* (Panda 0xD1 param1 semantics) */
+  void (*mcu_reset)(void);
+} FsdFwHal;
+
+/* Fixed 64-byte little-endian status record (control request 0xA2) */
+typedef struct {
+  uint16_t magic;
+  uint8_t version;
+  uint8_t hw_type;
+  uint8_t state;                  /* FsdHybridState */
+  uint8_t steer_proto;            /* FsdSteerProtocol */
+  uint8_t harness_status;         /* 0 = NC, 1 = normal, 2 = flipped */
+  uint8_t relay_driven;           /* Hardware readback */
+  uint32_t fault_mask;            /* FsdFaultBits */
+  uint16_t flags;                 /* FSD_FW_FLAG_* */
+  uint16_t voltage_mv;
+  uint32_t uptime_s;
+  uint32_t rx_overflow_cnt;       /* Host mirror queue drops */
+  uint32_t tx_overflow_cnt;       /* Internal forward TX queue drops */
+  uint16_t telem_overflow_cnt;    /* Low 16 bits (wrapping) */
+  uint16_t steer_evt_overflow_cnt;/* Low 16 bits (wrapping) */
+  uint16_t host_rejected_cnt;     /* Low 16 bits (wrapping) */
+  uint16_t reserved;
+  uint32_t can_rx_cnt[FSD_FW_BUS_CNT];
+  uint32_t can_fwd_cnt[FSD_FW_BUS_CNT]; /* Indexed by source bus */
+  uint32_t crc32;                 /* IEEE CRC32 over all preceding bytes */
+} FsdFwStatusV1;
+
+FSD_FW_STATIC_ASSERT(sizeof(FsdFwStatusV1) == 64U, status_is_64_bytes);
+FSD_FW_STATIC_ASSERT(sizeof(FsdTelemetryV1) == 92U, telemetry_is_92_bytes);
+FSD_FW_STATIC_ASSERT(sizeof(FsdSteerEventV1) == 36U, steer_event_is_36_bytes);
+FSD_FW_STATIC_ASSERT((sizeof(FsdHybridConfig) % 2U) == 0U, config_is_word_aligned);
+
+typedef struct {
+  FsdHybridContext ctx;
+  FsdFwHal hal;
+  uint8_t hw_type;
+  uint8_t harness_status;
+  uint16_t voltage_mv;
+
+  bool relay_engaged;             /* Last commanded hardware relay state */
+  uint32_t relay_engaged_ts_us;
+  uint32_t relay_isr_drop_cnt;    /* Relay released inside CAN RX (fault), not at the tick */
+  uint32_t relay_malfunction_cnt;
+
+  bool recent_host_ping;          /* 0xF3 seen this second; only feeds bootkick */
+  uint8_t tick_div;
+  uint32_t uptime_s;
+
+  uint32_t rx_overflow_cnt;
+  uint32_t tx_overflow_cnt;
+  uint32_t can_rx_cnt[FSD_FW_BUS_CNT];
+  uint32_t can_fwd_cnt[FSD_FW_BUS_CNT];
+
+  FsdTelemetryV1 telem_stage;
+  bool telem_staged;
+  FsdHybridConfig cfg_stage;
+} FsdFw;
+
+static inline void fsd_fw_put_u16(uint8_t *dst, uint16_t v) {
+  dst[0] = (uint8_t)(v & 0xFFU);
+  dst[1] = (uint8_t)(v >> 8U);
+}
+
+static inline void fsd_fw_put_u32(uint8_t *dst, uint32_t v) {
+  dst[0] = (uint8_t)(v & 0xFFU);
+  dst[1] = (uint8_t)((v >> 8U) & 0xFFU);
+  dst[2] = (uint8_t)((v >> 16U) & 0xFFU);
+  dst[3] = (uint8_t)(v >> 24U);
+}
+
+/* M2 bringup: always boot bit-exact pass-through (cfg.enabled = 0); config changes are RAM-only */
+static inline void fsd_fw_init(FsdFw *fw, const FsdFwHal *hal, uint8_t hw_type) {
+  memset(fw, 0, sizeof(*fw));
+  fw->hal = *hal;
+  fw->hw_type = hw_type;
+  const FsdHybridConfig cfg = fsd_config_default_passthrough();
+  fsd_hybrid_init(&fw->ctx, &cfg);
+  fw->cfg_stage = fw->ctx.cfg;
+}
+
+static inline void fsd_fw_relay_malfunction(FsdFw *fw) {
+  fw->relay_malfunction_cnt++;
+  fsd_hybrid_enter_fault(&fw->ctx, FSD_FAULT_RELAY_MALFUNCTION);
+}
+
+/* Release the hardware relay the moment the FSM stops wanting it (never engages here) */
+static inline void fsd_fw_release_relay_if_unwanted(FsdFw *fw) {
+  if (fw->relay_engaged && !fsd_hybrid_want_relay_intercept(&fw->ctx)) {
+    fw->relay_engaged = false;
+    fw->relay_isr_drop_cnt++;
+    fw->hal.set_relay(false);
+  }
+}
+
+static inline void fsd_fw_mirror(FsdFw *fw, const CANPacket_t *pkt) {
+  if (!fw->hal.can_mirror(pkt)) {
+    fw->rx_overflow_cnt++;
+  }
+}
+
+/*
+ * CAN RX ISR hook (Modify-on-Forward). Classic frames run through the core FSM; CAN-FD
+ * frames are never interpreted and route untouched 0 <-> 2 while the relay is split.
+ * Forwarding only happens while the hardware relay is actually engaged, so a closed relay
+ * never sees duplicated frames.
+ */
+static inline void fsd_fw_on_can_rx(FsdFw *fw, const CANPacket_t *rx, uint32_t now_us) {
+  const uint8_t bus = (uint8_t)rx->bus;
+  const uint8_t len = GET_LEN(rx);
+  if (bus < FSD_FW_BUS_CNT) {
+    fw->can_rx_cnt[bus]++;
+  }
+
+  CANPacket_t tx = *rx;
+  bool modified = false;
+  int dest = FSD_BUS_DROP;
+
+  if ((rx->fd == 0U) && (len <= 8U)) {
+    FsdCanPacket pkt = {0};
+    pkt.addr = (uint16_t)(rx->addr & 0xFFFFU); /* core ignores extended frames */
+    pkt.bus = bus;
+    pkt.len = len;
+    pkt.extended = (uint8_t)rx->extended;
+    pkt.ts_us = now_us;
+    memcpy(pkt.data, rx->data, len);
+
+    /* Split relay: the OEM 0x488 must only ever appear on the AP side (our own TX is not received) */
+    if (fw->relay_engaged && (rx->extended == 0U) && (bus == FSD_BUS_PARTY) &&
+        (rx->addr == FSD_CAN_ID_DAS_STEERING_CTRL) &&
+        (fsd_elapsed_us(now_us, fw->relay_engaged_ts_us) >= FSD_FW_RELAY_SETTLE_US)) {
+      fsd_fw_relay_malfunction(fw);
+    }
+
+    dest = fsd_hybrid_process_rx_and_fwd(&fw->ctx, &pkt);
+    memcpy(tx.data, pkt.data, len);
+    modified = memcmp(tx.data, rx->data, len) != 0;
+  } else if (fsd_hybrid_want_relay_intercept(&fw->ctx)) {
+    dest = (bus == FSD_BUS_PARTY)    ? (int)FSD_BUS_AP_PARTY
+         : (bus == FSD_BUS_AP_PARTY) ? (int)FSD_BUS_PARTY
+                                     : FSD_BUS_DROP;
+  } else {
+    dest = FSD_BUS_DROP;
+  }
+
+  /* Instant hardware drop on EPAS/OEM AP fault, speed mismatch, limiter violation, relay malfunction */
+  fsd_fw_release_relay_if_unwanted(fw);
+
+  if ((dest >= 0) && fw->relay_engaged) {
+    tx.bus = (unsigned int)dest;
+    tx.returned = 0U;
+    tx.rejected = 0U;
+    can_wire_set_checksum(&tx);
+    if (fw->hal.can_tx(&tx, (uint8_t)dest)) {
+      if (bus < FSD_FW_BUS_CNT) {
+        fw->can_fwd_cnt[bus]++;
+      }
+    } else {
+      fw->tx_overflow_cnt++;
+    }
+  } else {
+    dest = FSD_BUS_DROP;
+  }
+
+  fsd_fw_mirror(fw, rx);
+  if ((dest >= 0) && modified) {
+    CANPacket_t receipt = tx;
+    receipt.returned = 1U;
+    can_wire_set_checksum(&receipt);
+    fsd_fw_mirror(fw, &receipt);
+  }
+}
+
+/*
+ * 10 Hz supervisor tick. Zero host coupling: nothing here depends on 845 traffic except
+ * the bootkick "recent ping" input, which only sequences SOM power.
+ */
+static inline void fsd_fw_tick_10hz(FsdFw *fw, uint32_t now_us, uint8_t harness_status,
+                                    bool ignition_line, uint16_t voltage_mv) {
+  fw->harness_status = harness_status;
+  fw->voltage_mv = voltage_mv;
+  fsd_hybrid_tick_10hz(&fw->ctx, now_us, harness_status != FSD_FW_HARNESS_NC, voltage_mv);
+
+  /* Commanded split but the harness driver is not driving the relay */
+  if (fw->relay_engaged && !fw->hal.relay_driven()) {
+    fsd_fw_relay_malfunction(fw);
+  }
+
+  const bool want = fsd_hybrid_want_relay_intercept(&fw->ctx);
+  if (want && !fw->relay_engaged) {
+    fw->relay_engaged_ts_us = now_us;
+  }
+  fw->relay_engaged = want;
+  fw->hal.set_relay(want); /* Re-asserted every tick */
+
+  fw->tick_div++;
+  if (fw->tick_div >= FSD_FW_TICKS_PER_S) {
+    fw->tick_div = 0U;
+    fw->uptime_s++;
+    fw->hal.bootkick(ignition_line || fw->ctx.ignition_drive, fw->recent_host_ping);
+    fw->recent_host_ping = false;
+  }
+}
+
+/* Host CAN TX (USB EP3 / SPI EP3): permanently rejected, never touches any TX queue */
+static inline FsdHostGateResult fsd_fw_on_host_can_write(FsdFw *fw, const uint8_t *data, uint32_t len,
+                                                         uint32_t now_us) {
+  (void)data;
+  (void)len;
+  return fsd_hybrid_check_host_cmd(&fw->ctx, FSD_HOST_CMD_WRITE_CAN_TX, now_us);
+}
+
+static inline FsdFwStatusV1 fsd_fw_build_status(FsdFw *fw, uint32_t now_us) {
+  const FsdHostGateContext g = fsd_hybrid_host_gate_ctx(&fw->ctx, now_us);
+  uint16_t flags = 0U;
+  if (fw->relay_engaged)                          { flags |= FSD_FW_FLAG_RELAY_ENGAGED; }
+  if (fw->harness_status != FSD_FW_HARNESS_NC)    { flags |= FSD_FW_FLAG_HARNESS_READY; }
+  if (fw->ctx.ignition_drive)                     { flags |= FSD_FW_FLAG_IGNITION_DRIVE; }
+  if (fw->ctx.cfg.enabled != 0U)                  { flags |= FSD_FW_FLAG_COOP_ENABLED; }
+  if (fsd_host_maintenance_unlocked(&g))          { flags |= FSD_FW_FLAG_MAINT_UNLOCKED; }
+  if (fw->recent_host_ping)                       { flags |= FSD_FW_FLAG_HOST_PING; }
+  if (fw->telem_staged)                           { flags |= FSD_FW_FLAG_TELEM_STAGED; }
+  if (fw->relay_malfunction_cnt > 0U)             { flags |= FSD_FW_FLAG_RELAY_MALFUNCTION; }
+
+  FsdFwStatusV1 st;
+  memset(&st, 0, sizeof(st));
+  st.magic = FSD_FW_STATUS_MAGIC;
+  st.version = FSD_FW_STATUS_VERSION;
+  st.hw_type = fw->hw_type;
+  st.state = (uint8_t)fw->ctx.state;
+  st.steer_proto = (uint8_t)fw->ctx.steer_proto;
+  st.harness_status = fw->harness_status;
+  st.relay_driven = fw->hal.relay_driven() ? 1U : 0U;
+  st.fault_mask = fw->ctx.fault_mask;
+  st.flags = flags;
+  st.voltage_mv = fw->voltage_mv;
+  st.uptime_s = fw->uptime_s;
+  st.rx_overflow_cnt = fw->rx_overflow_cnt;
+  st.tx_overflow_cnt = fw->tx_overflow_cnt;
+  st.telem_overflow_cnt = (uint16_t)(fsd_telem_ring_overflow(&fw->ctx.telem_ring) & 0xFFFFU);
+  st.steer_evt_overflow_cnt = (uint16_t)(fsd_steer_ring_overflow(&fw->ctx.steer_ring) & 0xFFFFU);
+  st.host_rejected_cnt = (uint16_t)(fw->ctx.host_stats.rejected_cnt & 0xFFFFU);
+  for (uint32_t i = 0U; i < FSD_FW_BUS_CNT; i++) {
+    st.can_rx_cnt[i] = fw->can_rx_cnt[i];
+    st.can_fwd_cnt[i] = fw->can_fwd_cnt[i];
+  }
+  st.crc32 = fsd_crc32((const uint8_t *)&st, offsetof(FsdFwStatusV1, crc32));
+  return st;
+}
+
+static inline uint32_t fsd_fw_gate_reply(FsdHostGateResult res, uint8_t *resp) {
+  resp[0] = (uint8_t)res;
+  return 1U;
+}
+
+/* Counted permanent rejection for Panda requests that would give the 845 actuation authority */
+static inline uint32_t fsd_fw_reject(FsdFw *fw, uint8_t request, uint8_t *resp) {
+  fw->ctx.host_stats.rejected_cnt++;
+  fw->ctx.host_stats.last_rejected_cmd = request;
+  fw->ctx.host_stats.last_error = (uint8_t)FSD_HOST_ERR_DISABLED_IN_ROUTE1;
+  return fsd_fw_gate_reply(FSD_HOST_ERR_DISABLED_IN_ROUTE1, resp);
+}
+
+static inline uint32_t fsd_fw_copy_chunk(uint8_t *resp, const void *src, uint32_t src_len, uint32_t offset) {
+  if (offset >= src_len) {
+    return 0U;
+  }
+  const uint32_t n = ((src_len - offset) < FSD_FW_CTRL_MAX_RESP) ? (src_len - offset) : FSD_FW_CTRL_MAX_RESP;
+  memcpy(resp, (const uint8_t *)src + offset, n);
+  return n;
+}
+
+/*
+ * Control transfer handler (host -> device setup: request, param1 = wValue, param2 = wIndex).
+ * resp must hold FSD_FW_CTRL_MAX_RESP bytes; returns the response length (<= 64). The
+ * transport truncates to the host's wLength / rx_len.
+ */
+static inline uint32_t fsd_fw_on_host_control(FsdFw *fw, uint8_t request, uint16_t param1, uint16_t param2,
+                                              uint8_t *resp, uint32_t now_us) {
+  FsdHybridContext *ctx = &fw->ctx;
+  uint32_t n = 0U;
+
+  switch (request) {
+    case FSD_REQ_TELEM_READ:
+      if (param1 == 0U) {
+        fw->telem_staged = fsd_telem_ring_pop(&ctx->telem_ring, &fw->telem_stage);
+        n = fw->telem_staged ? fsd_fw_copy_chunk(resp, &fw->telem_stage, sizeof(FsdTelemetryV1), 0U) : 0U;
+      } else if ((param1 == 1U) && fw->telem_staged) {
+        n = fsd_fw_copy_chunk(resp, &fw->telem_stage, sizeof(FsdTelemetryV1), FSD_FW_TELEM_CHUNK);
+      } else {
+        n = 0U;
+      }
+      break;
+
+    case FSD_REQ_STEER_EVT_READ: {
+      FsdSteerEventV1 evt;
+      n = fsd_steer_ring_pop(&ctx->steer_ring, &evt) ? fsd_fw_copy_chunk(resp, &evt, sizeof(evt), 0U) : 0U;
+      break;
+    }
+
+    case FSD_REQ_STATUS_READ: {
+      const FsdFwStatusV1 st = fsd_fw_build_status(fw, now_us);
+      n = fsd_fw_copy_chunk(resp, &st, sizeof(st), 0U);
+      break;
+    }
+
+    case FSD_REQ_CONFIG_READ:
+      n = fsd_fw_copy_chunk(resp, &ctx->cfg, sizeof(FsdHybridConfig), (uint32_t)param1 * FSD_FW_CONFIG_CHUNK);
+      break;
+
+    case FSD_REQ_CONFIG_STAGE: {
+      FsdHostGateResult res = fsd_hybrid_check_host_cmd(ctx, FSD_HOST_CMD_SET_CONFIG_FLASH, now_us);
+      if (res == FSD_HOST_OK) {
+        if (((param1 & 1U) != 0U) || (((uint32_t)param1 + 2U) > sizeof(FsdHybridConfig))) {
+          res = FSD_HOST_ERR_UNKNOWN_CMD;
+        } else {
+          uint8_t *dst = (uint8_t *)&fw->cfg_stage;
+          fsd_fw_put_u16(&dst[param1], param2);
+        }
+      }
+      n = fsd_fw_gate_reply(res, resp);
+      break;
+    }
+
+    case FSD_REQ_CONFIG_COMMIT: {
+      const FsdHostGateResult res = fsd_hybrid_update_config_from_host(ctx, &fw->cfg_stage, now_us);
+      fw->cfg_stage = ctx->cfg; /* Next staging session starts from the active config */
+      n = fsd_fw_gate_reply(res, resp);
+      break;
+    }
+
+    case FSD_REQ_GET_MICROS:
+      fsd_fw_put_u32(resp, now_us);
+      n = 4U;
+      break;
+
+    case FSD_REQ_SET_FAN_POWER: {
+      const FsdHostGateResult res = fsd_hybrid_check_host_cmd(ctx, FSD_HOST_CMD_SET_FAN_PWM, now_us);
+      if (res == FSD_HOST_OK) {
+        fw->hal.set_fan_pwm((uint8_t)((param1 > FSD_FW_FAN_MAX_PCT) ? FSD_FW_FAN_MAX_PCT : param1));
+      }
+      n = fsd_fw_gate_reply(res, resp);
+      break;
+    }
+
+    case FSD_REQ_GET_FAN_RPM:
+      fsd_fw_put_u16(resp, fw->hal.read_fan_rpm());
+      n = 2U;
+      break;
+
+    case FSD_REQ_MIRROR_RESET:
+      fw->hal.mirror_reset_asm();
+      n = 0U;
+      break;
+
+    case FSD_REQ_GET_HW_TYPE:
+      resp[0] = fw->hw_type;
+      n = 1U;
+      break;
+
+    case FSD_REQ_CAN_HEALTH:
+      n = (param1 < FSD_FW_BUS_CNT) ? fw->hal.read_can_health((uint8_t)param1, resp, FSD_FW_CTRL_MAX_RESP) : 0U;
+      if (n > FSD_FW_CTRL_MAX_RESP) {
+        n = FSD_FW_CTRL_MAX_RESP;
+      }
+      break;
+
+    case FSD_REQ_GET_UID:
+      fw->hal.read_uid(resp);
+      n = FSD_FW_UID_LEN;
+      break;
+
+    case FSD_REQ_ENTER_DFU: {
+      FsdHostGateResult res = fsd_hybrid_check_host_cmd(ctx, FSD_HOST_CMD_ENTER_DFU, now_us);
+      if ((res == FSD_HOST_OK) && (param1 > FSD_FW_DFU_SOFTLOADER)) {
+        res = FSD_HOST_ERR_UNKNOWN_CMD;
+      }
+      n = fsd_fw_gate_reply(res, resp);
+      if (res == FSD_HOST_OK) {
+        fw->hal.enter_dfu((uint8_t)param1);
+      }
+      break;
+    }
+
+    case FSD_REQ_GET_VERSION:
+      n = (uint32_t)(sizeof(FSD_FW_VERSION_STR) - 1U);
+      memcpy(resp, FSD_FW_VERSION_STR, n);
+      break;
+
+    case FSD_REQ_MCU_RESET: {
+      const FsdHostGateResult res = fsd_hybrid_check_host_cmd(ctx, FSD_HOST_CMD_MCU_RESET, now_us);
+      n = fsd_fw_gate_reply(res, resp);
+      if (res == FSD_HOST_OK) {
+        fw->hal.mcu_reset();
+      }
+      break;
+    }
+
+    case FSD_REQ_CLEAR_QUEUE:
+      if (param1 == FSD_FW_CLEAR_RX_MIRROR) {
+        fw->hal.mirror_clear();
+        n = fsd_fw_gate_reply(FSD_HOST_OK, resp);
+      } else {
+        n = fsd_fw_reject(fw, request, resp); /* TX queues are firmware-owned */
+      }
+      break;
+
+    case FSD_REQ_HOST_PING:
+      fw->recent_host_ping = true; /* bootkick only: no safety, relay or power effect */
+      n = 0U;
+      break;
+
+    case FSD_REQ_DEBUG_RELAY:
+    case FSD_REQ_OBD_MUX:
+    case FSD_REQ_SET_SAFETY_MODE:
+    case FSD_REQ_SET_BITRATE:
+    case FSD_REQ_ALT_EXPERIENCE:
+    case FSD_REQ_LOOPBACK:
+    case FSD_REQ_POWER_SAVE:
+    case FSD_REQ_TX_WHITELIST_A:
+    case FSD_REQ_TX_WHITELIST_B:
+    case FSD_REQ_DISABLE_HB:
+      n = fsd_fw_reject(fw, request, resp);
+      break;
+
+    default:
+      n = 0U;
+      break;
+  }
+  return n;
+}
