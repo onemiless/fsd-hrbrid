@@ -533,26 +533,32 @@ class RaylibDashboard:
     tw = self._measure(text, size, font)
     self._text(text, cx - tw * 0.5, y, size, color, font)
 
-  def _draw_series_chart(self, x, y, w, h, title, traces, min_span):
+  def _draw_series_chart(self, x, y, w, h, title, traces, min_span, compact=False):
     rl = self.rl
     self._card(x, y, w, h, radius=0.04)
-    self._text(title, x + 32, y + 20, 38, C_TEXT, self.font_bold)
+    title_sz = 36 if compact else 38
+    leg_sz = 28 if compact else 34
+    leg_gap = 42 if compact else 62
+    dot_r = 8.0 if compact else 9.0
+    self._text(title, x + 26, y + 20, title_sz, C_TEXT, self.font_bold)
 
     # Legend right-aligned on the header row so the full chart height goes to the curves
-    lx = x + w - 32
-    ly = y + 22
-    for name, vals, color in reversed(traces):
-      cur = vals[-1] if vals else 0.0
-      lbl = f"{name} {cur:+.1f}"
-      tw = self._measure(lbl, 34, self.font_mono)
-      lx -= tw + 62
-      rl.draw_circle(int(lx + 11), int(ly + 18), 9.0, self._col(color))
-      self._text(lbl, lx + 28, ly, 34, color, self.font_mono)
+    lx = x + w - 26
+    ly = y + (24 if compact else 22)
+    for item in reversed(traces):
+      name, vals, color = item[0], item[1], item[2]
+      cur = item[3] if len(item) > 3 else (vals[-1] if vals else 0.0)
+      lbl = f"{name} {cur:+.1f}" if not compact else f"{name}{cur:+.1f}"
+      tw = self._measure(lbl, leg_sz, self.font_mono)
+      lx -= tw + leg_gap
+      rl.draw_circle(int(lx + dot_r + 2), int(ly + leg_sz * 0.52), dot_r, self._col(color))
+      self._text(lbl, lx + dot_r * 2 + 8, ly, leg_sz, color, self.font_mono)
 
-    px, py = x + 128, y + 84
-    pw, ph = w - 160, h - 114
+    y_lbl_sz = 28 if compact else 32
+    px, py = x + (112 if compact else 128), y + 78
+    pw, ph = w - (136 if compact else 160), h - 106
 
-    all_vals = [v for _, vals, _ in traces for v in vals]
+    all_vals = [v for item in traces for v in item[1]]
     if all_vals:
       lo, hi = min(all_vals), max(all_vals)
     else:
@@ -570,18 +576,21 @@ class RaylibDashboard:
       gy = py + ph * (i / 4.0)
       val = hi - span * (i / 4.0)
       rl.draw_line_ex(rl.Vector2(float(px), gy), rl.Vector2(float(px + pw), gy), 1.5, self._col(C_GRID))
-      self._text(f"{val:5.1f}", x + 16, gy - 17, 32, C_MUTED, self.font_mono)
+      self._text(f"{val:5.1f}", x + 14, gy - y_lbl_sz * 0.52, y_lbl_sz, C_MUTED, self.font_mono)
 
     if lo < 0.0 < hi:
       zy = py + ph * (hi / span)
       rl.draw_line_ex(rl.Vector2(float(px), zy), rl.Vector2(float(px + pw), zy), 2.5, self._col(C_BORDER))
 
-    # Thick polylines (stride to <= 160 points for crispness & low CPU)
-    for _, vals, color in traces:
+    # Thick polylines (stride to <= 120/160 points for crispness & low CPU)
+    max_pts = 110 if compact else 160
+    line_w = 4.5 if compact else 5.0
+    for item in traces:
+      vals, color = item[1], item[2]
       n = len(vals)
       if n < 2:
         continue
-      stride = max(1, n // 160)
+      stride = max(1, n // max_pts)
       pts = vals[::stride]
       if pts[-1] != vals[-1]:
         pts = list(pts) + [vals[-1]]
@@ -593,7 +602,7 @@ class RaylibDashboard:
       for idx in range(1, m):
         nx = float(px + idx * step_x)
         ny = float(py + ph * ((hi - pts[idx]) / span))
-        rl.draw_line_ex(rl.Vector2(prev_x, prev_y), rl.Vector2(nx, ny), 5.0, col)
+        rl.draw_line_ex(rl.Vector2(prev_x, prev_y), rl.Vector2(nx, ny), line_w, col)
         prev_x, prev_y = nx, ny
 
   def render_sleeping(self):
@@ -619,7 +628,8 @@ class RaylibDashboard:
     px, py, pw, ph = self.layout["page_btn"]
     dx, dy, dw, dh = self.layout["dim_btn"]
     sx, sy, sw, sh = self.layout["sleep_btn"]
-    self._pill("SPEED" if page == 1 else "STEER", px + ox, py + oy, pw, ph, C_BLUE, C_CARD, size=38)
+    page_lbl = ("BOTH", "STEER", "SPEED")[page % 3]
+    self._pill(page_lbl, px + ox, py + oy, pw, ph, C_BLUE, C_CARD, size=38)
     self._pill(f"DIM {vm['brightness_pct']}%", dx + ox, dy + oy, dw, dh, C_TEXT, C_CARD, size=38)
     self._pill("SLEEP", sx + ox, sy + oy, sw, sh, C_AMBER, C_CARD, size=38)
 
@@ -680,32 +690,32 @@ class RaylibDashboard:
     self._text("CAN RX", x3 + 28, ry + 210, 34, C_MUTED, self.font_bold)
     self._text(f"{vm['can_rx_total']}  ({vm['harness']})", x3 + 210, ry + 202, 42, C_TEXT, self.font_mono)
 
-    # ---- Row 2: Full-Width Live Curve Chart (y=456..966, h=510)
+    # ---- Row 2: Dual Side-by-Side (default) or Full-Width Live Curve Charts (y=456..966, h=510)
     s = vm["series"]
-    if page == 1:
-      self._draw_series_chart(
-        20 + ox, 456 + oy, w - 40, 510,
-        "LONGITUDINAL SPEED & ACCEL (24s)",
-        [
-          ("SPD", s["speed_kph"], C_BLUE),
-          ("SET", s["set_kph"], C_PURPLE),
-          ("A+*10", [v * 10.0 for v in s["accel_max"]], C_GREEN),
-          ("A-*10", [v * 10.0 for v in s["accel_min"]], C_RED),
-        ],
-        min_span=20.0,
-      )
+    steer_traces = [
+      ("FSD", s["fsd_deg"], C_BLUE, vm["fsd_deg"]),
+      ("OUT", s["out_deg"], C_GREEN, vm["out_deg"]),
+      ("MEAS", s["meas_deg"], C_MUTED, vm["meas_deg"]),
+      ("TRQ", [v * 10.0 for v in s["torque_nm"]], C_AMBER, vm["torque_nm"]),
+    ]
+    speed_traces = [
+      ("SPD", s["speed_kph"], C_BLUE, vm["speed_kph"]),
+      ("SET", s["set_kph"], C_PURPLE, vm["set_speed_kph"]),
+      ("A+", [v * 10.0 for v in s["accel_max"]], C_GREEN, vm["accel_max"]),
+      ("A-", [v * 10.0 for v in s["accel_min"]], C_RED, vm["accel_min"]),
+    ]
+    mode = page % 3
+    if mode == 0:
+      cw = (w - 40 - gap) // 2
+      self._draw_series_chart(20 + ox, 456 + oy, cw, 510, "STEER", steer_traces, min_span=10.0, compact=True)
+      self._draw_series_chart(20 + cw + gap + ox, 456 + oy, w - 40 - cw - gap, 510,
+                              "SPEED", speed_traces, min_span=20.0, compact=True)
+    elif mode == 1:
+      self._draw_series_chart(20 + ox, 456 + oy, w - 40, 510,
+                              "STEERING ANGLE & TORQUE (24s)", steer_traces, min_span=10.0, compact=False)
     else:
-      self._draw_series_chart(
-        20 + ox, 456 + oy, w - 40, 510,
-        "STEERING ANGLE & TORQUE (24s)",
-        [
-          ("FSD", s["fsd_deg"], C_BLUE),
-          ("OUT", s["out_deg"], C_GREEN),
-          ("MEAS", s["meas_deg"], C_MUTED),
-          ("TRQ*10", [v * 10.0 for v in s["torque_nm"]], C_AMBER),
-        ],
-        min_span=10.0,
-      )
+      self._draw_series_chart(20 + ox, 456 + oy, w - 40, 510,
+                              "LONGITUDINAL SPEED & ACCEL (24s)", speed_traces, min_span=20.0, compact=False)
 
     # ---- Bottom Status Bar (y=982..1066, h=84)
     by = 982 + oy
@@ -799,8 +809,9 @@ def run_screen_ui(data_dir, drm_sock=DRM_SOCK_PATH, fps=10, log=print):
           rl.set_target_fps(max(2, int(fps)))
           log(f"screen_ui: woke OLED ({pct}%) at ({tx:.0f},{ty:.0f})")
         elif hit_rect(tx, ty, dash.layout["page_btn"], pad=16):
-          page = 1 - page
-          log(f"screen_ui: chart -> {'SPEED/ACCEL' if page == 1 else 'STEER/TORQUE'} at ({tx:.0f},{ty:.0f})")
+          page = (page + 1) % 3
+          mode_name = ("BOTH", "STEER", "SPEED")[page]
+          log(f"screen_ui: chart -> {mode_name} at ({tx:.0f},{ty:.0f})")
         elif hit_rect(tx, ty, dash.layout["dim_btn"], pad=16):
           pct = power.cycle_dim()
           log(f"screen_ui: brightness -> {pct}% at ({tx:.0f},{ty:.0f})")
