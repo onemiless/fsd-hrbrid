@@ -1,0 +1,254 @@
+#pragma once
+
+#include <math.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <string.h>
+
+#include "core/can_packet.h"
+#include "core/tesla_can.h"
+#include "core/vehicle_model.h"
+
+/* ISO 11270 limits matching opendbc/safety/lateral.h */
+#define FSD_ISO_LATERAL_ACCEL_MPS2 (3.0f + (9.81f * 0.06f)) /* ~3.5886 m/s^2 */
+#define FSD_ISO_LATERAL_JERK_MPS3  (3.0f + (9.81f * 0.06f)) /* ~3.5886 m/s^3 */
+#define FSD_STEER_FREQ_HZ          50.0f
+#define FSD_STEER_DT_S             (1.0f / FSD_STEER_FREQ_HZ)
+#define FSD_MAX_STEER_ANGLE_DEG    360.0f
+#define FSD_MAX_ANGLE_RATE_DEG     5.0f   /* deg per 20 ms frame (EPAS limit) */
+#define FSD_SPEED_MISMATCH_MAX_MPS 2.0f
+#define FSD_MAX_WRONG_COUNTERS     5U
+#define FSD_SAMPLE_WINDOW_LEN      6U
+
+typedef enum {
+  FSD_RX_SLOT_DAS_STEERING = 0U, /* 0x488 Bus 2, 50 Hz */
+  FSD_RX_SLOT_DAS_CONTROL  = 1U, /* 0x2B9 Bus 2, 25 Hz */
+  FSD_RX_SLOT_DAS_STATUS   = 2U, /* 0x39B Bus 2, 10 Hz */
+  FSD_RX_SLOT_EPAS_STATUS  = 3U, /* 0x370 Bus 0, 100 Hz */
+  FSD_RX_SLOT_DI_SPEED     = 4U, /* 0x257 Bus 0, 50 Hz */
+  FSD_RX_SLOT_ESP_B        = 5U, /* 0x155 Bus 0, 50 Hz */
+  FSD_RX_SLOT_ESP_STATUS   = 6U, /* 0x145 Bus 0, 50 Hz */
+  FSD_RX_SLOT_DI_STATE     = 7U, /* 0x286 Bus 0, 10 Hz */
+  FSD_RX_SLOT_COUNT        = 8U
+} FsdRxSlotId;
+
+typedef struct {
+  uint16_t addr;
+  uint8_t bus;
+  uint8_t len;
+  uint8_t max_counter;
+  uint32_t timeout_us;
+  bool seen;
+  bool checksum_ok;
+  bool qf_ok;
+  bool lagging;
+  uint8_t last_counter;
+  uint8_t wrong_counters;
+  uint32_t last_ts_us;
+} FsdRxSlot;
+
+typedef struct {
+  float values[FSD_SAMPLE_WINDOW_LEN];
+  uint8_t count;
+  float min_val;
+  float max_val;
+} FsdSampleWindowF;
+
+typedef struct {
+  FsdRxSlot slots[FSD_RX_SLOT_COUNT];
+  FsdSampleWindowF v_ego_window;
+  float v_di_mps;
+  float v_esp_mps;
+  bool v_di_seen;
+  bool v_esp_seen;
+  bool speed_mismatch;
+  uint32_t rx_invalid_cnt;
+} FsdSafetyMonitor;
+
+static inline void fsd_window_reset(FsdSampleWindowF *w) {
+  memset(w, 0, sizeof(*w));
+}
+
+static inline void fsd_window_update(FsdSampleWindowF *w, float sample) {
+  for (uint8_t i = FSD_SAMPLE_WINDOW_LEN - 1U; i > 0U; i--) {
+    w->values[i] = w->values[i - 1U];
+  }
+  w->values[0] = sample;
+  if (w->count < FSD_SAMPLE_WINDOW_LEN) {
+    w->count++;
+  }
+  w->min_val = w->values[0];
+  w->max_val = w->values[0];
+  for (uint8_t i = 1U; i < w->count; i++) {
+    if (w->values[i] < w->min_val) {
+      w->min_val = w->values[i];
+    }
+    if (w->values[i] > w->max_val) {
+      w->max_val = w->values[i];
+    }
+  }
+}
+
+static inline void fsd_safety_init(FsdSafetyMonitor *mon) {
+  memset(mon, 0, sizeof(*mon));
+  const struct {
+    uint16_t addr;
+    uint8_t bus;
+    uint8_t len;
+    uint8_t max_cnt;
+    uint32_t timeout_us;
+  } defs[FSD_RX_SLOT_COUNT] = {
+    {FSD_CAN_ID_DAS_STEERING_CTRL, FSD_BUS_AP_PARTY, 4U, 15U, 1000000U},
+    {FSD_CAN_ID_DAS_CONTROL,       FSD_BUS_AP_PARTY, 8U,  7U, 1000000U},
+    {FSD_CAN_ID_DAS_STATUS,        FSD_BUS_AP_PARTY, 8U, 15U, 1000000U},
+    {FSD_CAN_ID_EPAS_SYS_STATUS,   FSD_BUS_PARTY,    8U, 15U, 1000000U},
+    {FSD_CAN_ID_DI_SPEED,          FSD_BUS_PARTY,    8U, 15U, 1000000U},
+    {FSD_CAN_ID_ESP_B,             FSD_BUS_PARTY,    8U, 15U, 1000000U},
+    {FSD_CAN_ID_ESP_STATUS,        FSD_BUS_PARTY,    8U, 15U, 1000000U},
+    {FSD_CAN_ID_DI_STATE,          FSD_BUS_PARTY,    8U, 15U, 1000000U},
+  };
+  for (uint8_t i = 0U; i < FSD_RX_SLOT_COUNT; i++) {
+    mon->slots[i].addr = defs[i].addr;
+    mon->slots[i].bus = defs[i].bus;
+    mon->slots[i].len = defs[i].len;
+    mon->slots[i].max_counter = defs[i].max_cnt;
+    mon->slots[i].timeout_us = defs[i].timeout_us;
+    mon->slots[i].checksum_ok = true;
+    mon->slots[i].qf_ok = true;
+  }
+}
+
+static inline int fsd_safety_find_slot(const FsdSafetyMonitor *mon, uint8_t bus, uint16_t addr, uint8_t len) {
+  for (int i = 0; i < (int)FSD_RX_SLOT_COUNT; i++) {
+    if ((mon->slots[i].bus == bus) && (mon->slots[i].addr == addr) && (mon->slots[i].len == len)) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+static inline bool fsd_safety_slot_valid(const FsdRxSlot *slot) {
+  return slot->seen && slot->checksum_ok && slot->qf_ok && !slot->lagging &&
+         (slot->wrong_counters < FSD_MAX_WRONG_COUNTERS);
+}
+
+static inline bool fsd_safety_rx_check(FsdSafetyMonitor *mon, const FsdCanPacket *pkt, bool qf_ok) {
+  const int idx = fsd_safety_find_slot(mon, pkt->bus, pkt->addr, pkt->len);
+  if (idx < 0) {
+    return true;
+  }
+  FsdRxSlot *slot = &mon->slots[idx];
+  const bool csum_ok = fsd_tesla_verify_checksum(pkt);
+  const uint8_t cnt = fsd_tesla_get_counter(pkt);
+
+  slot->checksum_ok = csum_ok;
+  slot->qf_ok = qf_ok;
+  slot->last_ts_us = pkt->ts_us;
+  slot->lagging = false;
+
+  if (!slot->seen) {
+    slot->seen = true;
+    slot->last_counter = cnt;
+    slot->wrong_counters = 0U;
+  } else {
+    const uint8_t expected = (uint8_t)((slot->last_counter + 1U) % (slot->max_counter + 1U));
+    if (cnt == expected) {
+      if (slot->wrong_counters > 0U) {
+        slot->wrong_counters--;
+      }
+    } else {
+      if (slot->wrong_counters < FSD_MAX_WRONG_COUNTERS) {
+        slot->wrong_counters++;
+      }
+    }
+    slot->last_counter = cnt;
+  }
+
+  const bool valid = fsd_safety_slot_valid(slot);
+  if (!valid) {
+    mon->rx_invalid_cnt++;
+  }
+  return valid;
+}
+
+static inline bool fsd_safety_update_speeds(FsdSafetyMonitor *mon, bool is_esp, float speed_mps) {
+  if (is_esp) {
+    mon->v_esp_mps = speed_mps;
+    mon->v_esp_seen = true;
+  } else {
+    mon->v_di_mps = speed_mps;
+    mon->v_di_seen = true;
+    fsd_window_update(&mon->v_ego_window, speed_mps);
+  }
+  if (mon->v_di_seen && mon->v_esp_seen) {
+    mon->speed_mismatch = fabsf(mon->v_esp_mps - mon->v_di_mps) > FSD_SPEED_MISMATCH_MAX_MPS;
+  }
+  return !mon->speed_mismatch;
+}
+
+static inline bool fsd_safety_check_timeouts(FsdSafetyMonitor *mon, uint32_t now_us) {
+  bool all_ok = true;
+  for (uint8_t i = 0U; i < FSD_RX_SLOT_COUNT; i++) {
+    FsdRxSlot *slot = &mon->slots[i];
+    if (!slot->seen) {
+      all_ok = false;
+      continue;
+    }
+    if (fsd_elapsed_us(now_us, slot->last_ts_us) > slot->timeout_us) {
+      slot->lagging = true;
+    }
+    if (!fsd_safety_slot_valid(slot)) {
+      all_ok = false;
+    }
+  }
+  return all_ok;
+}
+
+static inline bool fsd_safety_all_healthy(const FsdSafetyMonitor *mon) {
+  if (mon->speed_mismatch) {
+    return false;
+  }
+  for (uint8_t i = 0U; i < FSD_RX_SLOT_COUNT; i++) {
+    if (!fsd_safety_slot_valid(&mon->slots[i])) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/* ISO 11270 single-step delta & absolute angle bounds at fudged speed */
+static inline void fsd_iso_angle_bounds_deg(float v_min_mps, float *max_angle_deg_out, float *max_delta_deg_out) {
+  const float fudged_v = ((v_min_mps - 1.0f) > 1.0f) ? (v_min_mps - 1.0f) : 1.0f;
+  const float max_curv = FSD_ISO_LATERAL_ACCEL_MPS2 / (fudged_v * fudged_v);
+  const float max_angle_iso = fsd_vm_angle_from_curvature_deg(max_curv, fudged_v);
+  const float max_curv_rate = FSD_ISO_LATERAL_JERK_MPS3 / (fudged_v * fudged_v);
+  const float max_delta_iso = fsd_vm_angle_from_curvature_deg(max_curv_rate, fudged_v) * FSD_STEER_DT_S;
+
+  *max_angle_deg_out = fminf(max_angle_iso, FSD_MAX_STEER_ANGLE_DEG);
+  *max_delta_deg_out = fminf(max_delta_iso, FSD_MAX_ANGLE_RATE_DEG);
+}
+
+static inline float fsd_iso_clamp_angle_deg(float desired_deg, float last_deg, float v_min_mps) {
+  float max_angle_deg = 0.0f;
+  float max_delta_deg = 0.0f;
+  fsd_iso_angle_bounds_deg(v_min_mps, &max_angle_deg, &max_delta_deg);
+
+  const float angle_limited = fsd_clampf(desired_deg, -max_angle_deg, max_angle_deg);
+  return fsd_clampf(angle_limited, last_deg - max_delta_deg, last_deg + max_delta_deg);
+}
+
+/* Independent verifier with 0.15 deg CAN quantization tolerance (matching +1 in 0.1 deg units) */
+static inline bool fsd_iso_verify_angle_deg(float cmd_deg, float last_deg, float v_min_mps) {
+  const float tol_deg = 0.15f;
+  float max_angle_deg = 0.0f;
+  float max_delta_deg = 0.0f;
+  fsd_iso_angle_bounds_deg(v_min_mps, &max_angle_deg, &max_delta_deg);
+
+  if (fabsf(cmd_deg) > (max_angle_deg + tol_deg)) {
+    return false;
+  }
+  if (fabsf(cmd_deg - last_deg) > (max_delta_deg + tol_deg)) {
+    return false;
+  }
+  return true;
+}

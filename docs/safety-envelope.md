@@ -1,0 +1,50 @@
+# Safety Envelope & FMEA (`fsd-hrbrid` M0–M3)
+
+## 1. Vehicle Parameters (Tesla Model Y HW4)
+
+- `wheelbase`: `2.890 m`
+- `steer_ratio`: `12.0`
+- `slip_factor`: `-0.000580374383851451` (matches `opendbc/safety/modes/tesla.h`)
+- `0x488` control cadence: `50 Hz` (`dt = 0.02 s`)
+
+## 2. Operating Envelope (30–120 km/h, M3 Conservative Defaults)
+
+| Speed (km/h) | Speed (m/s) | ISO Max Lat Accel (`3.59 m/s²`, fudged `v-1`) | ISO Max Lat Jerk (`3.59 m/s³`, `/20 ms`) | Default Coop Override Cap (`max_override_deg`) | Hard Disengage Torque |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| 0 (standstill) | 0.00 | 360.00° (EPAS cap) | 5.00°/20ms | 15.0° (disabled if `vEgo <= 0.1 m/s`) | 4.5 Nm / `handsOnLevel >= 3` |
+| 30 | 8.33 | 136.73° | 2.73°/20ms | 12.0° | 4.5 Nm / `handsOnLevel >= 3` |
+| 60 | 16.67 | 33.19° | 0.66°/20ms | 8.0° | 4.5 Nm / `handsOnLevel >= 3` |
+| 90 | 25.00 | 16.52° | 0.33°/20ms | 5.0° | 4.5 Nm / `handsOnLevel >= 3` |
+| 120 | 33.33 | 10.96° | 0.22°/20ms | 4.0° | 4.5 Nm / `handsOnLevel >= 3` |
+
+*(Exact ISO 11270 checks use `fudged_speed = max(v_ego_min - 1.0, 1.0)` matching `opendbc/safety/lateral.h` so `core/safety_limits.h` enforces the exact same curvature/jerk physics as upstream Panda safety.)*
+
+## 3. Hard Safety Invariants
+
+1. **Zero modification outside active FSD**: If `DAS_autopilotState ∉ {3,4,5,6}` or `0x488 ctrl_type == 0`, `0x488` is forwarded bit-for-bit unmodified.
+2. **Unconditional pass-through set**:
+   - `DAS_aebEvent == 1` (`AEB_ACTIVE`) → immediate pass-through, clear `angle_override`.
+   - `DAS_accState ∈ {5,6,9,11}` (Autopark) or `DI_autoparkState ∈ {3,4,9}` (Summon) → immediate pass-through.
+   - `ESP_driverBrakeApply == 2` (driver brake) → immediate exit from `COOP_ACTIVE` / `COOP_RETURNING` to `PASSTHROUGH`.
+   - `DAS_autopilotState ∈ {14, 15}` (OEM `FAULT` / `SNA`) or `EPAS3S_eacStatus == 3` (`EAC_FAULT`) or `EPAS3S_steeringFault == 1` → immediate transition to `FAULT_BYPASS` (hardware relay released).
+3. **Driver always wins**:
+   - `|torsionBarTorque| >= 4.5 Nm` or `handsOnLevel >= 3` or `(eacStatus == 0 && eacErrorCode == 9)` → immediate exit to `PASSTHROUGH` (zero override).
+   - Continuous single intervention timeout (`default 10.0 s`) → force ramp back to `0` (`COOP_RETURNING`) to prevent stuck bias.
+4. **Input integrity**:
+   - All critical RX messages (`0x488`, `0x2B9`, `0x370`, `0x257`, `0x155`, `0x145`, `0x286`, `0x39B`) checked for checksum, rolling counter continuity (`max 5` wrong counters), quality flags (`ESP_wheelSpeedsQF`, `ESP_driverBrakeApply`, `EPAS3S_internalSASQF`), and timeout (`max(10 * period, 1.0 s)`).
+   - Dual speed check: `|v_di - v_esp| > 2.0 m/s` → `FAULT_BYPASS`.
+5. **Host isolation**:
+   - C3 Snapdragon 845 crash, reboot, hang, or SPI/USB flooding never triggers `FAULT_BYPASS` and never delays CAN forwarding.
+   - Driving-time host writes (CAN TX, mode changes, reset, DFU, Flash config) are unconditionally rejected by `core/host_gate.h`.
+
+## 4. Failure Modes & Mitigations (FMEA)
+
+| Failure Mode | Detection | Immediate Action |
+| :--- | :--- | :--- |
+| MCU hang / clock stall / power loss | STM32 IWDG / power rail drop | Hardware relay de-energizes -> mechanical direct wire pass-through |
+| Single corrupt `0x370` or `0x488` frame | Checksum / counter check | Reject corrupt sample; `0x488` passed unmodified; `>= 5` bad counters -> `FAULT_BYPASS` |
+| Speed sensor divergence (`DI` vs `ESP`) | `|v_di - v_esp| > 2.0 m/s` | Immediate `FAULT_BYPASS` (relay closed to OEM direct) |
+| Sudden large `θ_fsd` jump during `COOP_ACTIVE` | `steer_angle_cmd_checks_vm` + `MAX_ANGLE_RATE = 5°/20ms` | Output clamped & anti-windup applied; if base OEM frame itself exits active state -> immediate `PASSTHROUGH` |
+| FSD computer rejects `internalSAS` vs `θ_fsd` delta (M3 empirical check) | `DAS_autopilotState` transitions to `8/9` (`ABORTING`/`ABORTED`) | `hybrid_fsm` immediately exits `COOP_ACTIVE` -> `PASSTHROUGH`; 845 `fsd-monitor` logs full trace for M4 analysis |
+| 845 attempts `pandad` hijack or CAN injection while driving | `core/host_gate.h` driving lock | Command rejected with `HOST_ERR_LOCKED_DRIVING`, counter incremented in telemetry, Panda unaffected |
+| 845 stops draining SPI/USB telemetry buffer | Ring buffer full check | Oldest/new host telemetry dropped silently, `host_rx_overflow++`, CAN forwarding unaffected |
