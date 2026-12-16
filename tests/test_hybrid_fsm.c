@@ -399,6 +399,96 @@ static void test_extended_frame_never_transformed(void) {
   ASSERT_TRUE(!fsd_steer_ring_pop(&ctx.steer_ring, &evt));
 }
 
+static void test_transient_hard_pull_between_0x488_frames_latches(void) {
+  const FsdHybridConfig cfg = fsd_config_default_m3();
+  FsdHybridContext ctx;
+  TestBusSim sim = {0};
+  fsd_hybrid_init(&ctx, &cfg);
+  sim_arm_to_passthrough_at_speed(&ctx, &sim, 25.0f);
+
+  FsdCanPacket out = {0};
+  int dest = -1;
+  for (int i = 0; i < 5; i++) {
+    sim_feed_healthy_cycle(&ctx, &sim, 25.0f, 0.0f, 1.8f, 1U, FSD_EAC_ACTIVE,
+                           FSD_AP_ACTIVE_FSD, 2U, 4U, 0U, FSD_GEAR_D, 1U, 0.0f, FSD_STEER_CTRL_FSD, true, &out, &dest);
+  }
+  ASSERT_EQ(ctx.state, HYBRID_STATE_COOP_ACTIVE);
+  ASSERT_TRUE(ctx.last_0x488_modified);
+
+  /* Between two 50 Hz 0x488 frames: 100 Hz 0x370 spikes to 5.0 Nm, then drops to 1.8 Nm before 0x488 */
+  FsdCanPacket p370_hard = make_0x370(0.0f, 5.0f, 3U, FSD_EAC_ACTIVE, 0U, false, true,
+                                      sim.cnt_370++ & 0x0FU, sim.now_us + 10000U);
+  (void)fsd_hybrid_process_rx_and_fwd(&ctx, &p370_hard);
+  ASSERT_EQ(ctx.state, HYBRID_STATE_PASSTHROUGH);
+  ASSERT_TRUE(ctx.disengage_reentry_latch);
+
+  /* Next 0x488 sees 1.8 Nm (still above deadzone): latch must hold PASSTHROUGH, never re-enter */
+  sim_feed_healthy_cycle(&ctx, &sim, 25.0f, 0.0f, 1.8f, 1U, FSD_EAC_ACTIVE,
+                         FSD_AP_ACTIVE_FSD, 2U, 4U, 0U, FSD_GEAR_D, 1U, 0.0f, FSD_STEER_CTRL_FSD, true, &out, &dest);
+  ASSERT_EQ(ctx.state, HYBRID_STATE_PASSTHROUGH);
+  ASSERT_TRUE(!ctx.last_0x488_modified);
+  ASSERT_EQ(last_steer_event(&ctx).guard_reason, FSD_GUARD_REENTRY_LATCH);
+
+  /* Release into deadzone clears latch, then re-engage coop */
+  sim_feed_healthy_cycle(&ctx, &sim, 25.0f, 0.0f, 0.0f, 0U, FSD_EAC_ACTIVE,
+                         FSD_AP_ACTIVE_FSD, 2U, 4U, 0U, FSD_GEAR_D, 1U, 0.0f, FSD_STEER_CTRL_FSD, true, &out, &dest);
+  ASSERT_TRUE(!ctx.disengage_reentry_latch);
+  sim_feed_healthy_cycle(&ctx, &sim, 25.0f, 0.0f, 1.8f, 1U, FSD_EAC_ACTIVE,
+                         FSD_AP_ACTIVE_FSD, 2U, 4U, 0U, FSD_GEAR_D, 1U, 0.0f, FSD_STEER_CTRL_FSD, true, &out, &dest);
+  ASSERT_EQ(ctx.state, HYBRID_STATE_COOP_ACTIVE);
+
+  /* Transient hard pull followed by full release (0 Nm) before 0x488: must still report DRIVER_OVERRIDE */
+  FsdCanPacket p370_hard2 = make_0x370(0.0f, 5.0f, 3U, FSD_EAC_ACTIVE, 0U, false, true,
+                                       sim.cnt_370++ & 0x0FU, sim.now_us + 10000U);
+  (void)fsd_hybrid_process_rx_and_fwd(&ctx, &p370_hard2);
+  sim_feed_healthy_cycle(&ctx, &sim, 25.0f, 0.0f, 0.0f, 0U, FSD_EAC_ACTIVE,
+                         FSD_AP_ACTIVE_FSD, 2U, 4U, 0U, FSD_GEAR_D, 1U, 0.0f, FSD_STEER_CTRL_FSD, true, &out, &dest);
+  ASSERT_EQ(ctx.state, HYBRID_STATE_PASSTHROUGH);
+  ASSERT_TRUE(!ctx.last_0x488_modified);
+  ASSERT_EQ(last_steer_event(&ctx).guard_reason, FSD_GUARD_DRIVER_OVERRIDE);
+}
+
+static void test_return_completion_respects_exact_iso_integer_bound(void) {
+  const FsdHybridConfig cfg = fsd_config_default_m3();
+  FsdHybridContext ctx;
+  TestBusSim sim = {0};
+  fsd_hybrid_init(&ctx, &cfg);
+  sim_arm_to_passthrough_at_speed(&ctx, &sim, 30.0f);
+
+  FsdCanPacket out = {0};
+  int dest = -1;
+  /* Build a meaningful override in COOP_ACTIVE, then release so we stay in COOP_RETURNING */
+  for (int i = 0; i < 10; i++) {
+    sim_feed_healthy_cycle(&ctx, &sim, 30.0f, 0.0f, 1.8f, 1U, FSD_EAC_ACTIVE,
+                           FSD_AP_ACTIVE_FSD, 2U, 4U, 0U, FSD_GEAR_D, 1U, 0.0f, FSD_STEER_CTRL_FSD, true, &out, &dest);
+  }
+  ASSERT_EQ(ctx.state, HYBRID_STATE_COOP_ACTIVE);
+  sim_feed_healthy_cycle(&ctx, &sim, 30.0f, 0.0f, 0.0f, 0U, FSD_EAC_ACTIVE,
+                         FSD_AP_ACTIVE_FSD, 2U, 4U, 0U, FSD_GEAR_D, 1U, 0.0f, FSD_STEER_CTRL_FSD, true, &out, &dest);
+  ASSERT_EQ(ctx.state, HYBRID_STATE_COOP_RETURNING);
+
+  /*
+   * At 30 m/s, max_delta_01deg = int(0.252 * 10) + 1 = 3 (0.3 deg).
+   * Place last_tx at 0 (0.0 deg) with tiny remaining override, and feed an OEM frame at +0.4 deg (4 counts):
+   * the clamped out_01deg is +2 or +3 (within 1 count of orig_01deg=4), but orig_01deg=4 violates max_delta_01deg=3!
+   * Return completion must NOT substitute unmodified orig_01deg=4.
+   */
+  ctx.coop.angle_override_deg = 0.05f;
+  ctx.last_tx_angle_01deg = 0;
+  ctx.coop.out_angle_last_deg = 0.0f;
+  const int32_t prev_tx = ctx.last_tx_angle_01deg;
+  const uint32_t prev_ts = ctx.last_tx_ts_us;
+  const float v_min = fsd_hybrid_v_min(&ctx);
+
+  sim_feed_healthy_cycle(&ctx, &sim, 30.0f, 0.0f, 0.0f, 0U, FSD_EAC_ACTIVE,
+                         FSD_AP_ACTIVE_FSD, 2U, 4U, 0U, FSD_GEAR_D, 1U, 0.4f, FSD_STEER_CTRL_FSD, true, &out, &dest);
+  ASSERT_EQ(dest, FSD_BUS_PARTY);
+  const int32_t tx_01deg = fsd_steering_phys_01deg(&out);
+  ASSERT_TRUE(fsd_iso_verify_angle_01deg(tx_01deg, prev_tx, fsd_elapsed_us(out.ts_us, prev_ts), v_min));
+  ASSERT_TRUE(tx_01deg < 4);
+  ASSERT_EQ(ctx.state, HYBRID_STATE_COOP_RETURNING);
+}
+
 int main(void) {
   test_deferred_relay_intercept_while_oem_active();
   test_m2_passthrough_mode_never_modifies_0x488();
@@ -410,6 +500,8 @@ int main(void) {
   test_high_g_proactive_withdrawal();
   test_brake_disengage_reentry_latch();
   test_extended_frame_never_transformed();
+  test_transient_hard_pull_between_0x488_frames_latches();
+  test_return_completion_respects_exact_iso_integer_bound();
   printf("test_hybrid_fsm: PASS\n");
   return 0;
 }

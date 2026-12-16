@@ -215,6 +215,41 @@ static void test_arming_requires_continuous_samples(void) {
   ASSERT_TRUE(!fsd_safety_arming_samples_ok(&ctx.safety));
 }
 
+static void test_arming_blocks_after_min_samples_followed_by_500ms_silence(void) {
+  const FsdHybridConfig cfg = fsd_config_default_m3();
+  FsdHybridContext ctx;
+  TestBusSim sim = {0};
+  fsd_hybrid_init(&ctx, &cfg);
+
+  /* Feed enough healthy frames to satisfy min_samples and enter ARMING_WAIT */
+  for (int i = 0; i < 8; i++) {
+    sim_feed_healthy_cycle(&ctx, &sim, 20.0f, 0.0f, 0.0f, 0U, FSD_EAC_AVAILABLE,
+                           FSD_AP_AVAILABLE, 1U, 0U, 0U, FSD_GEAR_D, 1U, 0.0f, 0U, true, NULL, NULL);
+    if ((i % 4) == 0) {
+      fsd_hybrid_tick_10hz(&ctx, sim.now_us, true, 13800U);
+    }
+  }
+  fsd_hybrid_tick_10hz(&ctx, sim.now_us, true, 13800U);
+  ASSERT_EQ(ctx.state, HYBRID_STATE_ARMING_WAIT);
+  ASSERT_TRUE(fsd_safety_arming_samples_ok(&ctx.safety));
+  ASSERT_TRUE(ctx.healthy_window_active);
+
+  /* 600 ms of silence on all critical streams (< 1 s timeout, > 500 ms arming window): must NOT arm */
+  for (int i = 0; i < 6; i++) {
+    sim.now_us += 100000U;
+    sim_feed_0x221(&ctx, &sim, 3U);
+    fsd_hybrid_tick_10hz(&ctx, sim.now_us, true, 13800U);
+    ASSERT_EQ(ctx.state, HYBRID_STATE_ARMING_WAIT);
+    ASSERT_TRUE(!ctx.healthy_window_active);
+  }
+
+  /* A single 0x370 after the gap resets valid_samples to 1 (cannot reuse pre-gap streak) */
+  FsdCanPacket p370 = make_0x370(0.0f, 0.0f, 0U, FSD_EAC_AVAILABLE, 0U, false, true,
+                                 sim.cnt_370++ & 0x0FU, sim.now_us);
+  (void)fsd_hybrid_process_rx_and_fwd(&ctx, &p370);
+  ASSERT_EQ(ctx.safety.slots[FSD_RX_SLOT_EPAS_STATUS].valid_samples, 1U);
+}
+
 int main(void) {
   test_can_timeout_drops_to_physical_bypass();
   test_speed_mismatch_triggers_fault_bypass();
@@ -225,6 +260,7 @@ int main(void) {
   test_aeb_fault_and_sna_inhibit_coop();
   test_epas_50ms_stale_blocks_modification();
   test_arming_requires_continuous_samples();
+  test_arming_blocks_after_min_samples_followed_by_500ms_silence();
   printf("test_fault_injection: PASS\n");
   return 0;
 }

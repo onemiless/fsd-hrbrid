@@ -127,7 +127,7 @@ FSD_FFI_EXPORT int fsd_ffi_steer_event_verify(const FsdSteerEventV1 *evt) {
 }
 
 FSD_FFI_EXPORT uint32_t fsd_ffi_steer_event_overflow(void *ctx) {
-  return (ctx == NULL) ? 0U : ((FsdHybridContext *)ctx)->steer_ring.overflow_cnt;
+  return (ctx == NULL) ? 0U : fsd_steer_ring_overflow(&((FsdHybridContext *)ctx)->steer_ring);
 }
 
 FSD_FFI_EXPORT int fsd_ffi_get_state(void *ctx) {

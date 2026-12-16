@@ -81,6 +81,7 @@ typedef struct {
   bool aeb_active;
   bool force_return_latch;
   bool disengage_reentry_latch; /* Brake / hard driver override: no re-entry until released */
+  FsdGuardReason pending_exit_guard; /* Guard reason from async RX exit before next 0x488 */
   bool last_0x488_modified;
   float last_out_angle_deg;
 
@@ -111,6 +112,7 @@ static inline void fsd_hybrid_enter_fault(FsdHybridContext *ctx, uint32_t fault_
   ctx->state = HYBRID_STATE_FAULT_BYPASS;
   ctx->ignition_off_confirmed = false; /* Clear requires a fresh validated ignition-off frame */
   ctx->force_return_latch = false;
+  ctx->pending_exit_guard = FSD_GUARD_NONE;
   ctx->last_0x488_modified = false;
   fsd_coop_reset(&ctx->coop, ctx->last_epas.sas_deg);
 }
@@ -443,6 +445,18 @@ static inline void fsd_hybrid_on_rx(FsdHybridContext *ctx, const FsdCanPacket *p
         if (fsd_hybrid_want_relay_intercept(ctx)) {
           fsd_hybrid_enter_fault(ctx, FSD_FAULT_EPAS_FAULT);
         }
+      } else {
+        /* Latch transient hard pull / hands-on>=3 immediately on 100 Hz 0x370 so a brief peak cannot be missed */
+        const bool hard_override = (epas.hands_on_level >= 3U) ||
+                                   (fabsf(epas.torque_nm) >= ctx->cfg.disengage_torque_nm) ||
+                                   ((epas.eac_status == FSD_EAC_INHIBITED) && (epas.eac_error_code == 9U));
+        if (hard_override) {
+          ctx->disengage_reentry_latch = true;
+          if ((ctx->state == HYBRID_STATE_COOP_ACTIVE) || (ctx->state == HYBRID_STATE_COOP_RETURNING)) {
+            ctx->pending_exit_guard = FSD_GUARD_DRIVER_OVERRIDE;
+            fsd_hybrid_exit_coop(ctx, ctx->last_epas.sas_deg);
+          }
+        }
       }
     } else if (fsd_hybrid_want_relay_intercept(ctx) &&
                (ctx->safety.slots[FSD_RX_SLOT_EPAS_STATUS].wrong_counters >= FSD_MAX_WRONG_COUNTERS)) {
@@ -490,8 +504,8 @@ static inline void fsd_hybrid_on_rx(FsdHybridContext *ctx, const FsdCanPacket *p
         ctx->disengage_reentry_latch = true;
       }
       if (brk.brake_pressed && ((ctx->state == HYBRID_STATE_COOP_ACTIVE) || (ctx->state == HYBRID_STATE_COOP_RETURNING))) {
-        ctx->state = HYBRID_STATE_PASSTHROUGH;
-        fsd_coop_reset(&ctx->coop, ctx->last_epas.sas_deg);
+        ctx->pending_exit_guard = FSD_GUARD_BRAKE;
+        fsd_hybrid_exit_coop(ctx, ctx->last_epas.sas_deg);
       }
     } else if (fsd_hybrid_want_relay_intercept(ctx) &&
                (ctx->safety.slots[FSD_RX_SLOT_ESP_STATUS].wrong_counters >= FSD_MAX_WRONG_COUNTERS)) {
@@ -529,8 +543,8 @@ static inline void fsd_hybrid_on_rx(FsdHybridContext *ctx, const FsdCanPacket *p
       ctx->autopark_active = fsd_is_autopark_acc_state(dc.acc_state);
       if ((ctx->aeb_active || ctx->autopark_active) &&
           ((ctx->state == HYBRID_STATE_COOP_ACTIVE) || (ctx->state == HYBRID_STATE_COOP_RETURNING))) {
-        ctx->state = HYBRID_STATE_PASSTHROUGH;
-        fsd_coop_reset(&ctx->coop, ctx->last_epas.sas_deg);
+        ctx->pending_exit_guard = ctx->aeb_active ? FSD_GUARD_AEB : FSD_GUARD_AUTOPARK;
+        fsd_hybrid_exit_coop(ctx, ctx->last_epas.sas_deg);
       }
     } else if (fsd_hybrid_want_relay_intercept(ctx) &&
                (ctx->safety.slots[FSD_RX_SLOT_DAS_CONTROL].wrong_counters >= FSD_MAX_WRONG_COUNTERS)) {
@@ -579,10 +593,17 @@ static inline FsdGuardReason fsd_hybrid_decide_0x488(FsdHybridContext *ctx, FsdC
     return FSD_GUARD_BAD_CHECKSUM;
   }
 
+  const FsdGuardReason async_exit = ctx->pending_exit_guard;
+  ctx->pending_exit_guard = FSD_GUARD_NONE;
+
   const FsdGuardReason guard = fsd_hybrid_guard_check(ctx, sc, pkt->ts_us);
   if (guard != FSD_GUARD_NONE) {
     fsd_hybrid_exit_coop(ctx, sc->angle_deg);
     return guard;
+  }
+  if (async_exit != FSD_GUARD_NONE) {
+    fsd_hybrid_exit_coop(ctx, sc->angle_deg);
+    return async_exit;
   }
 
   const bool above_deadzone = fabsf(ctx->last_epas.torque_nm) > ctx->cfg.deadzone_nm;
@@ -671,8 +692,9 @@ static inline FsdGuardReason fsd_hybrid_decide_0x488(FsdHybridContext *ctx, FsdC
 
   const int32_t orig_01deg = fsd_steering_phys_01deg(pkt);
   if (returning_only && (ctx->coop.angle_override_deg == 0.0f) &&
-      (fsd_clampi(out_01deg - orig_01deg, -1, 1) == (out_01deg - orig_01deg))) {
-    /* Return complete: leave OEM frame unmodified and enter PASSTHROUGH */
+      (fsd_clampi(out_01deg - orig_01deg, -1, 1) == (out_01deg - orig_01deg)) &&
+      fsd_iso_verify_angle_01deg(orig_01deg, last_tx, dt_us, v_min)) {
+    /* Return complete: OEM frame itself satisfies exact ISO bounds, leave unmodified */
     ctx->state = HYBRID_STATE_PASSTHROUGH;
     fsd_coop_reset(&ctx->coop, sc->angle_deg);
     return reason;
@@ -743,12 +765,25 @@ static inline void fsd_hybrid_tick_10hz(FsdHybridContext *ctx, uint32_t now_us,
   ctx->harness_ready = harness_ready;
   ctx->voltage_mv = voltage_mv;
 
+  /* Actively expire stale maintenance/ignition evidence so 71.6 min uint32 wrap cannot revive it */
+  if (ctx->lv_power_valid && (fsd_elapsed_us(now_us, ctx->lv_power_last_ts_us) > FSD_HOST_LV_FRESH_US)) {
+    ctx->lv_power_valid = false;
+    ctx->ignition_off_confirmed = false;
+    ctx->lv_power_seen = false;
+  }
+  if (ctx->gear_fresh && (fsd_elapsed_us(now_us, ctx->gear_last_ts_us) > FSD_HOST_GEAR_FRESH_US)) {
+    ctx->gear_fresh = false;
+  }
+
   /* Expire Drive ignition if 0x221 goes silent for > 2 s */
   if (ctx->ignition_drive && (fsd_elapsed_us(now_us, ctx->ignition_last_ts_us) > 2000000U)) {
     ctx->ignition_drive = false;
   }
 
   const bool rx_fresh_ok = fsd_safety_check_timeouts(&ctx->safety, now_us);
+  if (ctx->safety.slots[FSD_RX_SLOT_DAS_STEERING].lagging) {
+    ctx->last_tx_angle_valid = false;
+  }
   const bool all_healthy = rx_fresh_ok && fsd_safety_all_healthy(&ctx->safety);
 
   switch (ctx->state) {
@@ -765,8 +800,9 @@ static inline void fsd_hybrid_tick_10hz(FsdHybridContext *ctx, uint32_t now_us,
         ctx->state = HYBRID_STATE_BOOT_BYPASS;
         break;
       }
-      /* Require continuous healthy samples on every critical slot, not just one fresh frame */
-      if (!all_healthy || !fsd_safety_arming_samples_ok(&ctx->safety)) {
+      /* Require continuous fresh healthy samples on every critical slot throughout arming */
+      if (!all_healthy || !fsd_safety_coop_fresh(&ctx->safety, now_us) ||
+          !fsd_safety_arming_samples_ok(&ctx->safety)) {
         ctx->healthy_window_active = false;
         break;
       }
@@ -792,6 +828,7 @@ static inline void fsd_hybrid_tick_10hz(FsdHybridContext *ctx, uint32_t now_us,
         /* Clean vehicle power-off: release relay to physical direct pass-through */
         ctx->state = HYBRID_STATE_BOOT_BYPASS;
         ctx->healthy_window_active = false;
+        ctx->pending_exit_guard = FSD_GUARD_NONE;
         fsd_coop_reset(&ctx->coop, 0.0f);
         break;
       }

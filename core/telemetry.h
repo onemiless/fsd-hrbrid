@@ -17,14 +17,17 @@
 #define FSD_STEER_EVT_RING_MASK (FSD_STEER_EVT_RING_CAP - 1U)
 
 /*
- * SPSC publication fence: producer writes the slot, fences, then publishes head;
- * consumer reads head, fences, copies the slot, fences, then releases tail.
- * volatile alone does not order the payload copy against the index store.
+ * SPSC release-acquire atomic helpers (C99-compatible on GCC, Clang, and ARM Cortex-M4/M7).
+ * Producer writes the payload slot then release-stores head; consumer acquire-loads head,
+ * copies the slot, then release-stores tail; producer acquire-loads tail before overwriting.
  */
-#if defined(__GNUC__)
-#define FSD_MEMORY_BARRIER() __atomic_thread_fence(__ATOMIC_SEQ_CST)
+#if defined(__GNUC__) || defined(__clang__)
+#define FSD_ATOMIC_LOAD_RELAXED(ptr)        __atomic_load_n((ptr), __ATOMIC_RELAXED)
+#define FSD_ATOMIC_LOAD_ACQUIRE(ptr)        __atomic_load_n((ptr), __ATOMIC_ACQUIRE)
+#define FSD_ATOMIC_STORE_RELAXED(ptr, val)  __atomic_store_n((ptr), (val), __ATOMIC_RELAXED)
+#define FSD_ATOMIC_STORE_RELEASE(ptr, val)  __atomic_store_n((ptr), (val), __ATOMIC_RELEASE)
 #else
-#error "FSD_MEMORY_BARRIER: unsupported compiler"
+#error "FSD_ATOMIC_*: unsupported compiler (requires GCC/Clang __atomic builtins)"
 #endif
 
 /* Telemetry boolean flags bitmask */
@@ -144,25 +147,29 @@ typedef struct {
 
 typedef struct {
   FsdSteerEventV1 buf[FSD_STEER_EVT_RING_CAP];
-  volatile uint32_t head;
-  volatile uint32_t tail;
+  uint32_t head;
+  uint32_t tail;
   uint32_t overflow_cnt;
   uint32_t seq_cnt;
 } FsdSteerEventRing;
 
 typedef struct {
   FsdTelemetryV1 buf[FSD_TELEM_RING_CAP];
-  volatile uint32_t head;
-  volatile uint32_t tail;
+  uint32_t head;
+  uint32_t tail;
   uint32_t overflow_cnt;
   uint32_t seq_cnt;
 } FsdTelemetryRing;
 
 static inline void fsd_telem_ring_init(FsdTelemetryRing *ring) {
-  ring->head = 0U;
-  ring->tail = 0U;
-  ring->overflow_cnt = 0U;
+  FSD_ATOMIC_STORE_RELAXED(&ring->head, 0U);
+  FSD_ATOMIC_STORE_RELAXED(&ring->tail, 0U);
+  FSD_ATOMIC_STORE_RELAXED(&ring->overflow_cnt, 0U);
   ring->seq_cnt = 0U;
+}
+
+static inline uint32_t fsd_telem_ring_overflow(const FsdTelemetryRing *ring) {
+  return FSD_ATOMIC_LOAD_RELAXED(&ring->overflow_cnt);
 }
 
 static inline uint32_t fsd_telem_compute_crc(const FsdTelemetryV1 *pkt) {
@@ -178,39 +185,44 @@ static inline bool fsd_telem_verify(const FsdTelemetryV1 *pkt) {
 
 /* Non-blocking push: if 845 stops draining, drops silently and never stalls CAN */
 static inline bool fsd_telem_ring_push(FsdTelemetryRing *ring, FsdTelemetryV1 *pkt) {
-  const uint32_t next_head = (ring->head + 1U) & FSD_TELEM_RING_MASK;
-  if (next_head == ring->tail) {
-    ring->overflow_cnt++;
+  const uint32_t head = FSD_ATOMIC_LOAD_RELAXED(&ring->head);
+  const uint32_t tail = FSD_ATOMIC_LOAD_ACQUIRE(&ring->tail);
+  const uint32_t next_head = (head + 1U) & FSD_TELEM_RING_MASK;
+  if (next_head == tail) {
+    const uint32_t ovf = FSD_ATOMIC_LOAD_RELAXED(&ring->overflow_cnt) + 1U;
+    FSD_ATOMIC_STORE_RELAXED(&ring->overflow_cnt, ovf);
     return false;
   }
   pkt->magic = FSD_TELEM_MAGIC;
   pkt->version = FSD_TELEM_VERSION;
   pkt->seq = ++ring->seq_cnt;
-  pkt->host_overflow_cnt = ring->overflow_cnt;
+  pkt->host_overflow_cnt = FSD_ATOMIC_LOAD_RELAXED(&ring->overflow_cnt);
   pkt->crc32 = fsd_telem_compute_crc(pkt);
-  ring->buf[ring->head] = *pkt;
-  FSD_MEMORY_BARRIER();
-  ring->head = next_head;
+  ring->buf[head] = *pkt;
+  FSD_ATOMIC_STORE_RELEASE(&ring->head, next_head);
   return true;
 }
 
 static inline bool fsd_telem_ring_pop(FsdTelemetryRing *ring, FsdTelemetryV1 *out) {
-  const uint32_t tail = ring->tail;
-  if (tail == ring->head) {
+  const uint32_t tail = FSD_ATOMIC_LOAD_RELAXED(&ring->tail);
+  const uint32_t head = FSD_ATOMIC_LOAD_ACQUIRE(&ring->head);
+  if (tail == head) {
     return false;
   }
-  FSD_MEMORY_BARRIER();
   *out = ring->buf[tail];
-  FSD_MEMORY_BARRIER();
-  ring->tail = (tail + 1U) & FSD_TELEM_RING_MASK;
+  FSD_ATOMIC_STORE_RELEASE(&ring->tail, (tail + 1U) & FSD_TELEM_RING_MASK);
   return true;
 }
 
 static inline void fsd_steer_ring_init(FsdSteerEventRing *ring) {
-  ring->head = 0U;
-  ring->tail = 0U;
-  ring->overflow_cnt = 0U;
+  FSD_ATOMIC_STORE_RELAXED(&ring->head, 0U);
+  FSD_ATOMIC_STORE_RELAXED(&ring->tail, 0U);
+  FSD_ATOMIC_STORE_RELAXED(&ring->overflow_cnt, 0U);
   ring->seq_cnt = 0U;
+}
+
+static inline uint32_t fsd_steer_ring_overflow(const FsdSteerEventRing *ring) {
+  return FSD_ATOMIC_LOAD_RELAXED(&ring->overflow_cnt);
 }
 
 static inline uint32_t fsd_steer_evt_compute_crc(const FsdSteerEventV1 *evt) {
@@ -226,9 +238,12 @@ static inline bool fsd_steer_evt_verify(const FsdSteerEventV1 *evt) {
 
 /* Non-blocking push: drops on full (overflow_cnt++) and never stalls CAN forwarding */
 static inline bool fsd_steer_ring_push(FsdSteerEventRing *ring, FsdSteerEventV1 *evt) {
-  const uint32_t next_head = (ring->head + 1U) & FSD_STEER_EVT_RING_MASK;
-  if (next_head == ring->tail) {
-    ring->overflow_cnt++;
+  const uint32_t head = FSD_ATOMIC_LOAD_RELAXED(&ring->head);
+  const uint32_t tail = FSD_ATOMIC_LOAD_ACQUIRE(&ring->tail);
+  const uint32_t next_head = (head + 1U) & FSD_STEER_EVT_RING_MASK;
+  if (next_head == tail) {
+    const uint32_t ovf = FSD_ATOMIC_LOAD_RELAXED(&ring->overflow_cnt) + 1U;
+    FSD_ATOMIC_STORE_RELAXED(&ring->overflow_cnt, ovf);
     return false;
   }
   evt->magic = FSD_STEER_EVT_MAGIC;
@@ -236,20 +251,18 @@ static inline bool fsd_steer_ring_push(FsdSteerEventRing *ring, FsdSteerEventV1 
   evt->reserved = 0U;
   evt->seq = ++ring->seq_cnt;
   evt->crc32 = fsd_steer_evt_compute_crc(evt);
-  ring->buf[ring->head] = *evt;
-  FSD_MEMORY_BARRIER();
-  ring->head = next_head;
+  ring->buf[head] = *evt;
+  FSD_ATOMIC_STORE_RELEASE(&ring->head, next_head);
   return true;
 }
 
 static inline bool fsd_steer_ring_pop(FsdSteerEventRing *ring, FsdSteerEventV1 *out) {
-  const uint32_t tail = ring->tail;
-  if (tail == ring->head) {
+  const uint32_t tail = FSD_ATOMIC_LOAD_RELAXED(&ring->tail);
+  const uint32_t head = FSD_ATOMIC_LOAD_ACQUIRE(&ring->head);
+  if (tail == head) {
     return false;
   }
-  FSD_MEMORY_BARRIER();
   *out = ring->buf[tail];
-  FSD_MEMORY_BARRIER();
-  ring->tail = (tail + 1U) & FSD_STEER_EVT_RING_MASK;
+  FSD_ATOMIC_STORE_RELEASE(&ring->tail, (tail + 1U) & FSD_STEER_EVT_RING_MASK);
   return true;
 }

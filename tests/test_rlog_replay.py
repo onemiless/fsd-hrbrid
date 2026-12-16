@@ -498,6 +498,36 @@ class TestRlogReplay(unittest.TestCase):
         self.assert_fails_with(rc, s, "telemetry_nonfinite")
         self.assertIn("telemetry_crc_failures", s["violations"])
 
+    def test_neg_9_unmodified_non_guard_exit_iso_violation(self):
+        # Reproduce a huge unmodified return-exit step with guard_reason == NONE:
+        # replay must NOT exempt it as a guard exit and must fail with iso_violations.
+        def scenario(t):
+            sig = highway(t)
+            if t >= 4.0:
+                sig["fsd_angle"] = 10.0
+            return sig
+
+        seen_jump = [False]
+
+        def hook(ts, bus, addr, n, buf, mod, dest):
+            # Force the first frame at t >= 4.0 to look unmodified (orig 10.0 deg) while guard is NONE
+            if is_488(bus, addr, n) and not seen_jump[0] and in_window(ts, 4.0, 4.05):
+                seen_jump[0] = True
+                raw = int(round((-10.0 + 819.2) / 0.1)) & 0x3FFF
+                buf[0] = (buf[0] & 0xC0) | ((raw >> 8) & 0x3F)
+                buf[1] = raw & 0xFF
+                buf[3] = (0x88 + 0x04 + buf[0] + buf[1] + buf[2]) & 0xFF
+            return dest
+
+        rc, s = self.run_faulty(
+            self.coop_log("n9.csv", scenario, duration=6.0),
+            ["--inject-torque-nm", "1.8", "--inject-start-s", "3.0", "--inject-end-s", "4.0"],
+            frame_hook=hook,
+        )
+        self.assertTrue(seen_jump[0])
+        self.assert_fails_with(rc, s, "iso_violations")
+        self.assertEqual(s["guard_exit_steps"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

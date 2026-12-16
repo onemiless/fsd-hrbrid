@@ -148,6 +148,7 @@ static inline bool fsd_safety_rx_check(FsdSafetyMonitor *mon, const FsdCanPacket
   FsdRxSlot *slot = &mon->slots[idx];
   const bool csum_ok = fsd_tesla_verify_checksum(pkt);
   const uint8_t cnt = fsd_tesla_get_counter(pkt);
+  const bool gap = slot->seen && (fsd_elapsed_us(pkt->ts_us, slot->last_ts_us) > slot->coop_fresh_us);
 
   slot->checksum_ok = csum_ok;
   slot->qf_ok = qf_ok;
@@ -176,6 +177,8 @@ static inline bool fsd_safety_rx_check(FsdSafetyMonitor *mon, const FsdCanPacket
   if (!valid) {
     mon->rx_invalid_cnt++;
     slot->valid_samples = 0U;
+  } else if (gap) {
+    slot->valid_samples = 1U;
   } else if (slot->valid_samples < 255U) {
     slot->valid_samples++;
   }

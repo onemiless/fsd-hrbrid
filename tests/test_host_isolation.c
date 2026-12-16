@@ -136,6 +136,39 @@ static void test_boot_and_ignition_loss_maintenance_fail_closed(void) {
   ASSERT_TRUE(!fsd_host_maintenance_unlocked(&empty));
 }
 
+static void test_maintenance_evidence_cannot_revive_after_uint32_wrap(void) {
+  const FsdHybridConfig cfg = fsd_config_default_m3();
+  FsdHybridContext ctx;
+  TestBusSim sim = {0};
+  fsd_hybrid_init(&ctx, &cfg);
+  sim.now_us = 1000000U;
+
+  /* Establish fresh parked + ignition-off evidence */
+  sim_feed_0x221(&ctx, &sim, 0U);
+  sim_feed_0x221(&ctx, &sim, 0U);
+  FsdCanPacket p118 = make_0x118(FSD_GEAR_P, sim.cnt_118++ & 0x0FU, sim.now_us);
+  (void)fsd_hybrid_process_rx_and_fwd(&ctx, &p118);
+  FsdCanPacket p155 = make_0x155(0.0f, true, true, sim.cnt_155++ & 0x0FU, sim.now_us);
+  (void)fsd_hybrid_process_rx_and_fwd(&ctx, &p155);
+  FsdCanPacket p257 = make_0x257(0.0f, false, sim.cnt_257++ & 0x0FU, sim.now_us);
+  (void)fsd_hybrid_process_rx_and_fwd(&ctx, &p257);
+  ASSERT_EQ(fsd_hybrid_check_host_cmd(&ctx, FSD_HOST_CMD_ENTER_DFU, sim.now_us), FSD_HOST_OK);
+
+  /* Silence > 2 s: 10 Hz tick actively clears stale validity flags */
+  const uint32_t parked_ts = sim.now_us;
+  sim.now_us += 2500000U;
+  fsd_hybrid_tick_10hz(&ctx, sim.now_us, true, 12500U);
+  ASSERT_TRUE(!ctx.lv_power_valid);
+  ASSERT_TRUE(!ctx.gear_fresh);
+  ASSERT_TRUE(ctx.safety.slots[FSD_RX_SLOT_ESP_B].lagging);
+  ASSERT_EQ(fsd_hybrid_check_host_cmd(&ctx, FSD_HOST_CMD_ENTER_DFU, sim.now_us), FSD_HOST_ERR_LOCKED_DRIVING);
+
+  /* After 71.6 min uint32_t wrap back near parked_ts, stale evidence must NOT revive */
+  const uint32_t wrapped_now = parked_ts + 10000U;
+  ASSERT_EQ(fsd_hybrid_check_host_cmd(&ctx, FSD_HOST_CMD_SET_CONFIG_FLASH, wrapped_now), FSD_HOST_ERR_LOCKED_DRIVING);
+  ASSERT_EQ(fsd_hybrid_check_host_cmd(&ctx, FSD_HOST_CMD_ENTER_DFU, wrapped_now), FSD_HOST_ERR_LOCKED_DRIVING);
+}
+
 static void test_steer_event_ring_per_0x488(void) {
   const FsdHybridConfig cfg = fsd_config_default_m3();
   FsdHybridContext ctx;
@@ -196,6 +229,7 @@ int main(void) {
   test_parked_maintenance_unlock_and_config_update();
   test_zero_backpressure_telemetry_and_no_heartbeat_dependence();
   test_boot_and_ignition_loss_maintenance_fail_closed();
+  test_maintenance_evidence_cannot_revive_after_uint32_wrap();
   test_steer_event_ring_per_0x488();
   printf("test_host_isolation: PASS\n");
   return 0;

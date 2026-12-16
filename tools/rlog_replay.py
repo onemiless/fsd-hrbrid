@@ -91,6 +91,8 @@ GUARD_NAMES = {
 AUTOPARK_ACC_STATES = {5, 6, 9, 11}
 AP_FAULT_STATES = {14, 15}
 ELK_CTRL_TYPE = 3
+# Guard reasons representing bounded smooth returns (must still satisfy ISO bounds on exit)
+SMOOTH_RETURN_REASONS = {0, 17, 20}  # NONE, HIGH_G_WITHDRAW, FORCE_RETURN
 
 
 class Telemetry(ctypes.Structure):
@@ -542,20 +544,44 @@ def replay(frames, lib, enabled_m3=True, inject=None, out_csv=None, voltage_mv=1
                     v_min = min(v_window) if v_window else 0.0
                     lib.fsd_ffi_iso_bounds(v_min, ctypes.byref(max_a), ctypes.byref(max_d))
                     bad = not (math.isfinite(max_a.value) and math.isfinite(max_d.value))
-                    bad = bad or abs(out_01) > max_a.value * 10 + ISO_TOL_01DEG
-                    if prev_tx is not None:
-                        dt = ts - prev_tx[1]
-                        scale = min(dt / STEER_DT_US, 1.0)
-                        bad = bad or dt <= 0 or abs(out_01 - prev_tx[0]) > max_d.value * 10 * scale + ISO_TOL_01DEG
+                    if not bad:
+                        max_a_01 = int(max_a.value * 10.0) + 1
+                        bad = abs(out_01) > max_a_01
+                        if prev_tx is not None:
+                            dt = ts - prev_tx[1]
+                            scale = min(dt / STEER_DT_US, 1.0)
+                            max_d_01 = int(max_d.value * 10.0 * scale) + 1
+                            bad = bad or dt <= 0 or abs(out_01 - prev_tx[0]) > max_d_01
                     if bad:
                         s["iso_violations"] += 1
                         if len(s["iso_violation_samples"]) < 10:
                             s["iso_violation_samples"].append({"t_s": round(t_rel, 3), "out_01deg": out_01,
                                                                "prev_tx_01deg": prev_tx and prev_tx[0]})
                 if not is_mod and prev_modified and prev_tx is not None and dest >= 0:
-                    # Guard exit / return completion: OEM priority step, reported separately
-                    s["guard_exit_steps"] += 1
-                    finite_max("max_guard_exit_step_deg", abs(out_01 - prev_tx[0]) * 0.1)
+                    evt_reason = events[0].guard_reason if len(events) == 1 else 0
+                    if guards or (evt_reason not in SMOOTH_RETURN_REASONS):
+                        # Emergency / disengage guard exit: OEM priority step, reported separately
+                        s["guard_exit_steps"] += 1
+                        finite_max("max_guard_exit_step_deg", abs(out_01 - prev_tx[0]) * 0.1)
+                    else:
+                        # Normal smooth return completion (NONE / HIGH_G_WITHDRAW / FORCE_RETURN)
+                        # must still satisfy the exact integer ISO rate & angle bounds.
+                        v_min = min(v_window) if v_window else 0.0
+                        lib.fsd_ffi_iso_bounds(v_min, ctypes.byref(max_a), ctypes.byref(max_d))
+                        bad = not (math.isfinite(max_a.value) and math.isfinite(max_d.value))
+                        if not bad:
+                            dt = ts - prev_tx[1]
+                            scale = min(dt / STEER_DT_US, 1.0)
+                            max_a_01 = int(max_a.value * 10.0) + 1
+                            max_d_01 = int(max_d.value * 10.0 * scale) + 1
+                            bad = (abs(out_01) > max_a_01 or dt <= 0
+                                   or abs(out_01 - prev_tx[0]) > max_d_01)
+                        if bad:
+                            s["iso_violations"] += 1
+                            if len(s["iso_violation_samples"]) < 10:
+                                s["iso_violation_samples"].append({"t_s": round(t_rel, 3), "out_01deg": out_01,
+                                                                   "prev_tx_01deg": prev_tx[0],
+                                                                   "transition": "return_exit"})
 
                 # What EPAS actually received: forwarded output, or the OEM frame via the closed relay
                 rx_frame = out if dest >= 0 else (data if not relay else None)

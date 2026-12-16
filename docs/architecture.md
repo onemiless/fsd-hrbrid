@@ -16,7 +16,7 @@ Target platform:
 
 2. **Monitoring & Video Domain (`host/` on Snapdragon 845)**
    - Treated as a general-purpose Linux computer that **must never affect Panda real-time operation**.
-   - Receives non-blocking read-only telemetry packets (`HybridTelemetryV1`) and mirrored CAN frames (ring buffer drops on overflow without backpressuring CAN).
+   - Receives non-blocking read-only telemetry packets (`FsdTelemetryV1` v2 at 10 Hz + per-forwarded-`0x488` `FsdSteerEventV1` at 50 Hz) and mirrored CAN frames (SPSC atomic ring buffers drop on overflow without backpressuring CAN).
    - Provides two focused functions:
      - **Panda CAN & Telemetry Monitor / Plotter**: real-time & replay visualization of lateral signals (`θ_fsd`, `θ_out`, `angle_override`, `internalSAS`, `torsionBarTorque`, `handsOnLevel`, `eacStatus`), longitudinal signals (`vEgo`, `DAS_setSpeed`, `DAS_accelMin/Max`, `DAS_accState`, `DAS_aebEvent`, brake/gas), and other detected vehicle/ADAS signals (`DAS_autopilotState`, `DAS_autoLaneChangeState`, blindspot, fused speed limit, gear, blinkers, voltage, fault flags).
      - **Standalone Video Recorder**: independent segmented dashcam recording stamped with the same `CLOCK_MONOTONIC` reference for frame-accurate correlation against CAN curves.
@@ -34,10 +34,10 @@ Target platform:
 | `0x155` | `ESP_B` | 0 → 2 | 50 Hz | 8 | Byte 7 / Byte 6[7:4] | Observe redundant speed (`wheelSpeedsQF`) & standstill + pass-through |
 | `0x145` | `ESP_status` | 0 → 2 | 50 Hz | 8 | Byte 0 / Byte 1[3:0] | Observe driver brake (`ESP_driverBrakeApply == 2`) + pass-through |
 | `0x286` | `DI_state` | 0 → 2 | 10 Hz | 8 | Byte 0 / Byte 1[3:0] | Observe `DI_cruiseState` & Summon `DI_autoparkState` + pass-through |
-| `0x118` | `DI_systemStatus` | 0 → 2 | 100 Hz | 8 | Byte 0 / Byte 1[3:0] | Observe `DI_gear` (Park unlock gate for 845 maintenance) + pass-through |
+| `0x118` | `DI_systemStatus` | 0 → 2 | 100 Hz | 8 | Byte 0 / Byte 1[3:0] | Observe `DI_gear` (Park unlock gate) & `DI_accelPedalPos` + pass-through |
 | `0x311` | `UI_warning` | 0 → 2 | 10 Hz | 7 | Byte 0 / Byte 1[3:0] | Observe blinkers, buckle, door status + pass-through |
 | `0x221` | `VCFRONT_LVPowerState` | 0 | 10 Hz | 8 | Byte 7 / Byte 6[7:4] | Observe `VCFRONT_vehiclePowerState == 3` (Drive ignition) |
-| `0x489` / `0x054` | 3-bit protocol markers | 2 / 0 | — | 8 | Presence fingerprint | Auto-select 3-bit `DAS_steeringControlType` (`data[2] >> 5`) |
+| `0x489` / `0x054` | 3-bit protocol markers | 2 / 0 | — | 8 | Presence fingerprint | Auto-select 3-bit `DAS_steeringControlType` (`data[2] >> 5`); in `AUTO` mode `steer_proto` stays `FSD_STEER_PROTO_UNKNOWN` (modifications blocked) until positively fingerprinted |
 
 ### Sign Convention Lock
 On Tesla Party CAN, `DAS_steeringAngleRequest`, `EPAS3S_internalSAS`, and `EPAS3S_torsionBarTorque` all use **clockwise/right-positive** polarity.
@@ -54,7 +54,8 @@ Inside `core/`, all physical quantities (`steering_angle_deg`, `steering_torque_
 
 ## 4. Host Isolation Rules (`core/host_gate.h`)
 
-- **Always allowed**: reading health, `HybridTelemetryV1`, fault ring snapshot, mirrored CAN RX buffer, fan speed request (bounded).
-- **Locked (rejected) whenever `ignition_drive` OR `!standstill` OR `gear != PARK` OR `fsd_active`**:
+- **Always allowed**: reading health, `FsdTelemetryV1` / `FsdSteerEventV1`, fault ring snapshot, mirrored CAN RX buffer, fan speed request (bounded).
+- **Locked (fail-closed at boot, on stale signals, and whenever driving / not parked)**:
+  - Maintenance unlock requires positively validated fresh `0x155` standstill AND either fresh `0x221` ignition-off OR fresh `0x118` `GEAR_P` with idle OEM ADAS.
   - Any Host CAN TX packet (hard-disabled in Route 1).
   - Safety mode changes (`0xdc`, `0xdf`), MCU reset (`0xd1`), DFU/bootstub entry (`0xd8`), Flash config writes.
