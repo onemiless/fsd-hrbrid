@@ -49,20 +49,18 @@ supervise() {
 trap 'trap - TERM INT; kill 0; exit 0' TERM INT
 
 # On Comma 3/3X (AGNOS read-only rootfs), stop unneeded vendor services at runtime without mutating /:
-# - power_monitor.service: otherwise forces `sudo poweroff` after 1h without a driving watchdog
-# - magic.service: comma splash broker; screen_ui opens /dev/dri/card0 directly instead
-# - lte/modem/bluetooth/c3-ble-hci: unused cellular & BLE stacks
+# - magic.service: stopped synchronously (bounded 3s) so screen_ui can open /dev/dri/card0 directly
+# - power_monitor/lte/modem/bluetooth/c3-ble-hci: stopped with --no-block so slow services (e.g. lte)
+#   can never delay startup of monitor_daemon, web_ui, video_recorder or screen_ui.
 # Kept intact: ssh, adbd, NetworkManager/wifi, avahi, power_drop_monitor (12V loss), brightnessd, varwatch.
 if [ "${FSD_TRIM_AGNOS_SERVICES:-1}" = "1" ] && [ -f /AGNOS ] && command -v systemctl >/dev/null 2>&1; then
   {
     echo "$(date -Is) [run_services] trimming unneeded AGNOS user-space services"
-    for svc in power_monitor.service magic.service lte.service modem.service c3-ble-hci.service bluetooth.service; do
-      sudo -n systemctl stop "${svc}" 2>&1 || true
-    done
-    # Ensure GPU/DRM nodes stay accessible to group gpu after magic.service stops
+    timeout 3 sudo -n systemctl stop magic.service 2>&1 || true
     sudo -n chgrp gpu /dev/ion /dev/kgsl-3d0 2>/dev/null || true
     sudo -n chmod 660 /dev/ion /dev/kgsl-3d0 2>/dev/null || true
     sudo -n rm -f /tmp/drmfd.sock 2>/dev/null || true
+    sudo -n systemctl stop --no-block power_monitor.service lte.service modem.service c3-ble-hci.service bluetooth.service 2>&1 || true
   } >> "${LOGS}/boot_trim.log" 2>&1
 fi
 
