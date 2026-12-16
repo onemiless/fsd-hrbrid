@@ -92,11 +92,13 @@ def wait_for(open_fn, timeout_s, what):
       time.sleep(0.25)
 
 
-def _bootstub_cmd(t, req, value=0, timeout_ms=None):
+def _bootstub_cmd(t, req, value=0, timeout_ms=None, ok_values=(0xFF,)):
   """flasher.h reply: ff <ok> req ~req de ad d0 0d <prog_ptr u32 LE>."""
   r = t.control_in(req, value, 0, 12, timeout_ms=timeout_ms)
   if len(r) != 12 or r[0] != 0xFF or r[2] != req or r[3] != (~req & 0xFF) or r[4:8] != FLASHER_MAGIC:
     raise FlashError(f"bootstub request {req:#04x}: malformed flasher reply {r.hex()}")
+  if r[1] not in ok_values:
+    raise FlashError(f"bootstub request {req:#04x}: unexpected status {r[1]:#04x} (expected {[hex(v) for v in ok_values]})")
   return r
 
 
@@ -181,15 +183,15 @@ def flash(img, open_fn, pub_path=DEFAULT_PUB, dry_run=False, skip_enter=False, l
       raise FlashError("bootstub hw_type differs from the image: refusing")
 
     _bootstub_cmd(t, 0xB0)
-    unlock = _bootstub_cmd(t, 0xB1, timeout_ms=UNLOCK_TIMEOUT_MS)
+    # flasher.h: 0xB1 sets resp[1]=0xFF when newly unlocked, leaves 0x00 if already unlocked
+    unlock = _bootstub_cmd(t, 0xB1, timeout_ms=UNLOCK_TIMEOUT_MS, ok_values=(0xFF, 0x00))
     prog_ptr = struct.unpack_from("<I", _bootstub_cmd(t, 0xB0), 8)[0]  # 0xB1 reports the old prog_ptr
     if prog_ptr != board["base"]:
       raise FlashError(f"after unlock prog_ptr is {prog_ptr:#010x}, expected {board['base']:#010x}")
-    if unlock[1] != 0xFF:
+    if unlock[1] == 0x00:
       log("flash was already unlocked (earlier attempt); prog_ptr reset to the app base")
     for sec in range(1, last + 1):
-      if _bootstub_cmd(t, 0xB2, sec, timeout_ms=ERASE_TIMEOUT_MS)[1] != 0xFF:
-        raise FlashError(f"erase of sector {sec} failed")
+      _bootstub_cmd(t, 0xB2, sec, timeout_ms=ERASE_TIMEOUT_MS)
     log(f"erased sectors 1..{last}, writing {len(img)} B")
     for off in range(0, len(img), CHUNK):
       t.bulk_out_ep2(img[off:off + CHUNK], timeout_ms=WRITE_TIMEOUT_MS)

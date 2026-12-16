@@ -152,6 +152,7 @@ class LibUsbTransport:
     if n < 0:
       raise TransportError(f"libusb_get_device_list failed ({n})")
     cands = []  # (serial, (handle, pid, location))
+    inaccessible = []
     try:
       for i in range(n):
         dev = ctypes.c_void_p(lst[i])
@@ -162,17 +163,26 @@ class LibUsbTransport:
         vid, pid, iserial = f[7], f[8], f[12]
         if vid != VID or pid not in pids:
           continue
+        loc = (f"bus {lib.libusb_get_bus_number(dev)} addr {lib.libusb_get_device_address(dev)} "
+               f"port {lib.libusb_get_port_number(dev)} PID {pid:#06x}")
         h = ctypes.c_void_p()
-        if lib.libusb_open(dev, ctypes.byref(h)) != 0 or not h.value:
+        rc = lib.libusb_open(dev, ctypes.byref(h))
+        if rc != 0 or not h.value:
+          inaccessible.append(f"{loc} (libusb_open={rc})")
           continue
         buf = ctypes.create_string_buffer(128)
         r = lib.libusb_get_string_descriptor_ascii(h, iserial, buf, len(buf)) if iserial else -1
         serial = buf.raw[:r].decode("ascii", "replace").strip().lower() if r > 0 else ""
-        loc = (f"bus {lib.libusb_get_bus_number(dev)} addr {lib.libusb_get_device_address(dev)} "
-               f"port {lib.libusb_get_port_number(dev)} PID {pid:#06x}")
         cands.append((serial, (h.value, pid, loc)))
     finally:
       lib.libusb_free_device_list(lst, 1)
+    if inaccessible:
+      for _, (h, _, _) in cands:
+        lib.libusb_close(h)
+      raise TransportError(
+        f"USB Panda(s) detected but inaccessible (busy/permission): {', '.join(inaccessible)}; "
+        f"refusing to pick another device or fall back to SPI"
+      )
     picked = None
     try:
       picked = choose(cands, uid, f"USB Panda (VID {VID:#06x}, PID {'/'.join(f'{p:#06x}' for p in pids)})")

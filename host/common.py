@@ -64,18 +64,26 @@ def free_mb(path):
 
 
 class ActiveMarker:
-  """<session_dir>/.active_<writer>, flock(LOCK_SH)-held while a writer uses the directory. prune_oldest
-  never deletes a directory whose marker is still locked; a marker left by a crashed writer is not
-  locked any more, so it does not pin the directory forever."""
+  """<session_dir>/.active_<writer>, flock(LOCK_SH)-held while a writer uses the directory.
+  Acquisition is serialized with <data_dir>/.prune.lock (LOCK_SH vs prune_oldest's LOCK_EX),
+  closing the race where a writer could register after prune_oldest's is_active() check."""
 
-  def __init__(self, d, writer):
-    self.path = Path(d) / f"{ACTIVE_PREFIX}{writer}"
-    self.f = open(self.path, "a")
-    try:
-      fcntl.flock(self.f, fcntl.LOCK_SH)
-    except BaseException:
-      self.f.close()
-      raise
+  def __init__(self, d, writer, data_dir=None):
+    d = Path(d)
+    lock_root = Path(data_dir) if data_dir is not None else d.parent.parent
+    self.path = d / f"{ACTIVE_PREFIX}{writer}"
+    self.f = None
+    with open(lock_root / PRUNE_LOCK_FILE, "a") as prune_lock:
+      fcntl.flock(prune_lock, fcntl.LOCK_SH)
+      if not d.is_dir() or d.is_symlink():
+        raise FileNotFoundError(f"session directory gone or symlink: {d}")
+      self.f = open(self.path, "a")
+      try:
+        fcntl.flock(self.f, fcntl.LOCK_SH)
+      except BaseException:
+        self.f.close()
+        self.f = None
+        raise
 
   def release(self):
     if self.f is not None:

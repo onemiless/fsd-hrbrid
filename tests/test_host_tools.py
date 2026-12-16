@@ -1168,5 +1168,93 @@ class TestZeroDependency(unittest.TestCase):
     self.assertEqual(r.returncode, 0, r.stderr)
 
 
+class TestCodexRegressions(unittest.TestCase):
+  def test_inaccessible_usb_panda_fails_closed_no_spi_fallback(self):
+    """#1/#5: failed libusb_open on a matching Panda must raise TransportError (not NoPanda)."""
+    class FakeLib:
+      def __init__(self, fail_idx):
+        self.fail_idx = fail_idx
+        self.closed = []
+      def libusb_init(self, ctx_ref):
+        ctx_ref._obj.value = 1
+        return 0
+      def libusb_get_device_list(self, ctx, lst_ref):
+        self._arr = (ctypes.c_void_p * 2)(101, 102)
+        ptr = ctypes.c_void_p(ctypes.addressof(self._arr))
+        ctypes.memmove(lst_ref, ctypes.byref(ptr), ctypes.sizeof(ctypes.c_void_p))
+        return 2
+      def libusb_get_device_descriptor(self, dev, buf):
+        raw = pc.USB_DEVICE_DESC.pack(18, 1, 0x0200, 0, 0, 0, 64, pc.VID, pc.APP_PID, 0, 0, 0, 1, 1)
+        ctypes.memmove(buf, raw, len(raw))
+        return 0
+      def libusb_get_bus_number(self, dev): return 1
+      def libusb_get_device_address(self, dev): return dev.value
+      def libusb_get_port_number(self, dev): return 1
+      def libusb_open(self, dev, h_ref):
+        if dev.value == self.fail_idx:
+          return -3  # LIBUSB_ERROR_ACCESS
+        h_ref._obj.value = dev.value + 1000
+        return 0
+      def libusb_get_string_descriptor_ascii(self, h, idx, buf, n):
+        s = b"00112233445566778899aabb"
+        ctypes.memmove(buf, s, len(s))
+        return len(s)
+      def libusb_free_device_list(self, lst, unref): pass
+      def libusb_close(self, h): self.closed.append(h)
+      def libusb_exit(self, ctx): pass
+
+    fake = FakeLib(fail_idx=102)
+    with mock.patch.object(pc, "_load_libusb", return_value=fake):
+      with self.assertRaises(pc.TransportError) as cm:
+        pc.LibUsbTransport()
+      self.assertNotIsInstance(cm.exception, pc.NoPanda)
+      self.assertIn("inaccessible", str(cm.exception))
+      self.assertEqual(fake.closed, [1101])
+
+  def test_bootstub_status_bytes_strictly_validated(self):
+    """#8: 0xB0 requires 0xFF; 0xB1 accepts only 0xFF or 0x00."""
+    class BadBootstubTransport:
+      def __init__(self, req_status):
+        self.req_status = req_status
+      def control_in(self, req, value=0, index=0, length=64, timeout_ms=None):
+        resp = bytearray(12)
+        resp[0], resp[1], resp[2], resp[3] = 0xFF, self.req_status, req, (~req) & 0xFF
+        resp[4:8] = fp.FLASHER_MAGIC
+        return bytes(resp)
+
+    with self.assertRaises(fp.FlashError):
+      fp._bootstub_cmd(BadBootstubTransport(0x00), 0xB0)
+    with self.assertRaises(fp.FlashError):
+      fp._bootstub_cmd(BadBootstubTransport(0x01), 0xB1, ok_values=(0xFF, 0x00))
+    self.assertEqual(fp._bootstub_cmd(BadBootstubTransport(0xFF), 0xB1, ok_values=(0xFF, 0x00))[1], 0xFF)
+    self.assertEqual(fp._bootstub_cmd(BadBootstubTransport(0x00), 0xB1, ok_values=(0xFF, 0x00))[1], 0x00)
+
+  def test_active_marker_serialized_with_prune_lock(self):
+    """#6: ActiveMarker waits for .prune.lock and fails cleanly if session was pruned."""
+    with tempfile.TemporaryDirectory() as td:
+      d = Path(td)
+      sdir = d / common.SESSIONS_DIR / "20260101_000000"
+      sdir.mkdir(parents=True)
+      m = common.ActiveMarker(sdir, "video", data_dir=d)
+      self.assertTrue(common.is_active(sdir))
+      m.release()
+      self.assertFalse(common.is_active(sdir))
+      sdir.rmdir()
+      with self.assertRaises(FileNotFoundError):
+        common.ActiveMarker(sdir, "video", data_dir=d)
+
+  def test_avi_segment_strictly_within_max_segment_bytes(self):
+    """#12: final closed AVI file (including final JPEG + idx1) does not exceed max_segment_bytes."""
+    with tempfile.TemporaryDirectory() as td:
+      rec = vr.VideoRecorder(td, segment_s=30, max_segment_mb=0.01, min_free_mb=0,
+                             free_fn=lambda _: 10000.0, log=lambda *_: None)
+      cap = vr.SyntheticCapture(width=160, height=120, fps=30)
+      rec.record_segment(cap, "synthetic", "synthetic", threading.Event())
+      sdir = rec.target_dir()
+      avis = list(sdir.glob("*.avi"))
+      self.assertEqual(len(avis), 1)
+      self.assertLessEqual(avis[0].stat().st_size, rec.max_segment_bytes)
+
+
 if __name__ == "__main__":
   unittest.main()

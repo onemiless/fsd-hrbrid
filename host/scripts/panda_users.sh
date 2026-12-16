@@ -10,7 +10,23 @@ PANDA_USER_PATTERNS=(
 )
 
 stop_panda_users() {
-  systemctl stop comma.service 2>/dev/null || systemctl stop comma 2>/dev/null || true
+  if command -v systemctl >/dev/null 2>&1; then
+    if systemctl list-unit-files comma.service 2>/dev/null | grep -q 'comma\.service'; then
+      if ! systemctl stop comma.service; then
+        echo "Failed to stop comma.service" >&2
+        return 1
+      fi
+      if systemctl is-active --quiet comma.service; then
+        echo "comma.service is still active after stop" >&2
+        return 1
+      fi
+    elif systemctl is-active --quiet comma 2>/dev/null; then
+      if ! systemctl stop comma || systemctl is-active --quiet comma; then
+        echo "Failed to stop comma unit" >&2
+        return 1
+      fi
+    fi
+  fi
   if id comma >/dev/null 2>&1; then
     su -s /bin/bash comma -c "tmux kill-session -t comma 2>/dev/null || true"
   fi
@@ -46,9 +62,18 @@ panda_holders() {
   done | sort -u
 }
 
-wait_no_panda_holders() {  # <timeout_s>: 0 when no process holds the Panda
-  local deadline=$((SECONDS + ${1:-10})) holders
+wait_no_panda_holders() {  # <timeout_s>: 0 when at least one Panda node exists and no process holds it
+  local deadline=$((SECONDS + ${1:-10})) nodes holders
   while :; do
+    nodes="$(panda_nodes)"
+    if [ -z "${nodes}" ]; then
+      if [ "${SECONDS}" -ge "${deadline}" ]; then
+        echo "No Panda device node found (neither USB VID 3801 nor /dev/spidev0.0); cannot verify exclusive access" >&2
+        return 1
+      fi
+      sleep 1
+      continue
+    fi
     holders="$(panda_holders)"
     [ -z "${holders}" ] && return 0
     if [ "${SECONDS}" -ge "${deadline}" ]; then

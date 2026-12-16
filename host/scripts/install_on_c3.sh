@@ -59,13 +59,20 @@ if [ "$(cd "${SRC}" && pwd -P)" != "$(cd "${INSTALL_DIR}" && pwd -P)" ]; then
     rm -rf "${INSTALL_DIR}/${d}"
     mv "${INSTALL_DIR}/${d}.new" "${INSTALL_DIR}/${d}"
   done
-  # optional: stage signed images so flash_panda.py can run on the device
+  # Clear any older staged signed images so a stale artifact can never survive a reinstall
+  rm -f "${INSTALL_DIR}"/firmware/build/*.bin.signed
+  staged_imgs=0
   for img in "${SRC}"/firmware/build/*.bin.signed; do
     [ -f "${img}" ] || continue
-    cp -f "${img}" "${INSTALL_DIR}/firmware/build/$(basename "${img}").tmp"
-    mv -f "${INSTALL_DIR}/firmware/build/$(basename "${img}").tmp" "${INSTALL_DIR}/firmware/build/$(basename "${img}")"
-    echo "install_on_c3: staged ${INSTALL_DIR}/firmware/build/$(basename "${img}")"
+    dst="${INSTALL_DIR}/firmware/build/$(basename "${img}")"
+    cp -f "${img}" "${dst}.tmp"
+    mv -f "${dst}.tmp" "${dst}"
+    staged_imgs=$((staged_imgs + 1))
+    echo "install_on_c3: staged ${dst} ($(sha256sum "${dst}" | awk '{print $1}'))"
   done
+  if [ "${staged_imgs}" -eq 0 ]; then
+    echo "install_on_c3: notice: no *.bin.signed in ${SRC}/firmware/build (cleared old staged images)"
+  fi
 fi
 chmod +x "${INSTALL_DIR}"/host/scripts/*.sh
 
@@ -103,7 +110,12 @@ done
 if ! [ -s "${PARAMS}/GithubSshKeys" ] && [ -s "${PARAM_BACKUP}/GithubSshKeys" ]; then
   cp -p "${PARAM_BACKUP}/GithubSshKeys" "${PARAMS}/GithubSshKeys"
 fi
-[ "${HAVE_USER}" -eq 1 ] && chown "${RUN_USER}:${RUN_USER}" "${PARAMS}/AdbEnabled" "${PARAMS}/SshEnabled"
+if [ "${HAVE_USER}" -eq 1 ]; then
+  chown -R "${RUN_USER}:${RUN_USER}" "${PARAM_BACKUP}"
+  [ -f "${PARAM_BACKUP}/GithubSshKeys" ] && chmod 600 "${PARAM_BACKUP}/GithubSshKeys"
+  chown "${RUN_USER}:${RUN_USER}" "${PARAMS}/AdbEnabled" "${PARAMS}/SshEnabled"
+  [ -f "${PARAMS}/GithubSshKeys" ] && chown "${RUN_USER}:${RUN_USER}" "${PARAMS}/GithubSshKeys"
+fi
 
 # ---- 3. openpilot continue.sh backup
 if [ -f "${CONTINUE}" ] && ! grep -qF "${MARKER}" "${CONTINUE}" && [ ! -f "${BACKUP}" ]; then
@@ -117,6 +129,11 @@ param_ok AdbEnabled "${PARAMS}/AdbEnabled" || die "${PARAMS}/AdbEnabled is not 1
 param_ok SshEnabled "${PARAMS}/SshEnabled" || die "${PARAMS}/SshEnabled is not 1"
 [ -r "${PARAMS}/GithubSshKeys" ] && [ -s "${PARAMS}/GithubSshKeys" ] \
   || die "${PARAMS}/GithubSshKeys is missing or empty (SSH would be unusable); set GitHub SSH keys first"
+if [ "${HAVE_USER}" -eq 1 ]; then
+  su -s /bin/bash "${RUN_USER}" -c "test -r '${PARAMS}/GithubSshKeys' && test -s '${PARAMS}/GithubSshKeys' && \
+test -r '${PARAM_BACKUP}/GithubSshKeys' && test -s '${PARAM_BACKUP}/GithubSshKeys'" \
+    || die "GithubSshKeys or its backup is not readable by ${RUN_USER}; /data/continue.sh left untouched"
+fi
 [ -s "${BACKUP}" ] || die "${BACKUP} does not exist: no openpilot continue.sh to roll back to"
 
 # ---- 5. new continue.sh (runs as comma at every boot)

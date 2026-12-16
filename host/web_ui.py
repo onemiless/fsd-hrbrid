@@ -650,22 +650,23 @@ function updateScrub(){const b=S.bounds;if(S.mode!=="replay"||!b||S.cursor==null
 // ---------- live / replay
 // One live poll timer, one AbortController and a generation token: a mode or session switch aborts the
 // in-flight fetches and any late reply of an older generation is dropped.
-let pollTimer=null,ctrl=null,GEN=0;
+let pollTimer=null,ctrl=null,GEN=0,lastLiveOkMs=0;
 function newGen(){clearTimeout(pollTimer);pollTimer=null;if(ctrl)ctrl.abort();ctrl=new AbortController();return ++GEN}
-async function getJSON(u){const r=await fetch(u,{signal:ctrl&&ctrl.signal,cache:"no-store"});if(!r.ok)throw new Error(`${u}: ${r.status}`);return r.json()}
+async function getJSON(u,timeoutMs){const ac=new AbortController();const p=ctrl;const onA=()=>ac.abort();if(p){if(p.signal.aborted)ac.abort();else p.signal.addEventListener("abort",onA,{once:true})}const tm=timeoutMs?setTimeout(()=>ac.abort(),timeoutMs):null;try{const r=await fetch(u,{signal:ac.signal,cache:"no-store"});if(!r.ok)throw new Error(`${u}: ${r.status}`);return await r.json()}finally{if(tm)clearTimeout(tm);if(p)p.signal.removeEventListener("abort",onA)}}
 function aborted(e){return e&&e.name==="AbortError"}
-function showStale(L){S.liveT=[];S.liveS=[];S.tc=S.sc=null;S.prevSt=S.barPrev=null;document.body.classList.add("stale");
+function showStale(L){lastLiveOkMs=0;S.liveT=[];S.liveS=[];S.tc=S.sc=null;S.prevSt=S.barPrev=null;document.body.classList.add("stale");
  $("sig").innerHTML='<tr><td class="muted">DISCONNECTED / STALE: no live Panda data</td></tr>';$("can").innerHTML="";
  renderBar(null,videoBadge(L&&L.video));drawAll()}
 function merge(buf,rows,keep){const last=buf.length?buf[buf.length-1].mono_ns:-1;for(const r of rows||[])if(r.mono_ns>last)buf.push(r);
  const cut=(buf.length?buf[buf.length-1].mono_ns:0)-keep*1e9;while(buf.length&&buf[0].mono_ns<cut)buf.shift()}
-async function pollLive(g){if(S.mode!=="live"||g!==GEN)return;try{const L=await getJSON("/api/live");if(S.mode!=="live"||g!==GEN)return;
+setInterval(()=>{if(S.mode==="live"&&lastLiveOkMs>0&&Date.now()-lastLiveOkMs>3500){showStale(null);renderBar(null,badge("Web API","live feed stalled","crit"))}},1000);
+async function pollLive(g){if(S.mode!=="live"||g!==GEN)return;try{const L=await getJSON("/api/live",2500);if(S.mode!=="live"||g!==GEN)return;
   if(!L.connected||L.stale||!L.status){showStale(L);liveVideo(L.video);return}
-  document.body.classList.remove("stale");
+  lastLiveOkMs=Date.now();document.body.classList.remove("stale");
   merge(S.liveT,L.telemetry,60);merge(S.liveS,L.steer_events,60);S.tc=rowsToCols(S.liveT);derive(S.tc);S.sc=rowsToCols(S.liveS);derive(S.sc);
   S.liveNow=L.mono_ns/1e9;S.t0=S.liveNow;S.cursor=null;if(S.follow!==false)fitView();
   if(!S.prevSt||L.status.mono_ns!==S.prevSt.mono_ns){S.barPrev=S.prevSt;S.prevSt=L.status}renderBar(L.status,videoBadge(L.video),S.barPrev);
-  liveVideo(L.video);liveCan(L.can_summary);drawAll()}catch(e){if(aborted(e)||g!==GEN)return;showStale(null);renderBar(null,badge("Web API",e.message,"crit"))}
+  liveVideo(L.video);liveCan(L.can_summary);drawAll()}catch(e){if(g!==GEN)return;if(aborted(e)&&ctrl&&ctrl.signal.aborted)return;showStale(null);renderBar(null,badge("Web API",aborted(e)?"request timed out":e.message,"crit"))}
  finally{if(g===GEN&&S.mode==="live"){clearTimeout(pollTimer);pollTimer=setTimeout(()=>pollLive(g),1000)}}}
 function liveVideo(v){const img=$("vimg");$("vvid").hidden=true;
  if(v&&v.status==="recording"){img.hidden=false;vWant="/api/live_frame?_="+Date.now();pump();$("vmsg").textContent=`${v.backend} ${v.device||""} → ${v.file||""}`}

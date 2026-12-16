@@ -80,6 +80,12 @@ class AviWriter:
     self.f.seek(0)
     self.f.write(b"RIFF" + struct.pack("<I", 0) + b"AVI " + b"LIST" + struct.pack("<I", len(hdrl)) + hdrl)
 
+  def projected_size(self, next_jpeg_len):
+    """Exact final AVI byte size if one more JPEG of next_jpeg_len bytes is appended and closed."""
+    frame_chunk = 8 + next_jpeg_len + (next_jpeg_len & 1)
+    idx1_chunk = 8 + (len(self.index) + 1) * 16
+    return self.f.tell() + frame_chunk + idx1_chunk
+
   def add(self, jpeg, mono_ns):
     off = self.f.tell() - self.movi_pos
     self.f.write(_chunk(b"00dc", jpeg))
@@ -447,8 +453,10 @@ class VideoRecorder:
       disk_full = False
       t_end = time.monotonic() + self.segment_s
       try:
-        while not stop.is_set() and time.monotonic() < t_end and w.f.tell() < self.max_segment_bytes:
+        while not stop.is_set() and time.monotonic() < t_end:
           jpeg, mono = cap.read()
+          if w.index and w.projected_size(len(jpeg)) > self.max_segment_bytes:
+            break
           first = mono if first is None else first
           last = mono
           w.add(jpeg, mono)
