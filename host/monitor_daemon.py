@@ -1,0 +1,403 @@
+"""Headless read-only Panda monitor + session logger for the C3/C3X 845 (Python 3 stdlib only).
+
+  python3 -m host.monitor_daemon [--data-dir /data/fsd-hybrid] [--transport auto|usb|spi]
+      [--port 8088 | --no-http] [--min-free-mb 1024] [--alive-ping]
+
+Per Panda connection it records <data-dir>/sessions/<YYYYMMDD_HHMMSS>/:
+  can.canlog          FSDCANL1 + "<IBHB8s" records (ts_us = CLOCK_MONOTONIC us mod 2^32), replayable
+                      with tools/rlog_replay.py (classic standard-ID received frames only)
+  telemetry.csv       10 Hz FsdTelemetryV1 (mono_ns, wall_ns, all fields)
+  steer_events.csv    50 Hz FsdSteerEventV1 (mono_ns, wall_ns, all fields)
+  status.jsonl        2 Hz FsdFwStatusV1 snapshots
+  session.json        metadata + clock anchor
+The Panda never depends on this process: a crash, restart or unplug changes nothing on the CAN side.
+"""
+
+import argparse
+import csv
+import json
+import math
+import os
+import signal
+import struct
+import sys
+import threading
+import time
+from collections import deque
+from pathlib import Path
+
+from host import common, protocol
+from host import panda_client as pc
+
+CANLOG_MAGIC = b"FSDCANL1"  # tools/rlog_replay.py
+CANLOG_REC = struct.Struct("<IBHB8s")
+U32 = 0xFFFFFFFF
+
+STATUS_PERIOD_S = 0.5
+TELEM_PERIOD_S = 0.1
+STEER_PERIOD_S = 0.02
+PING_PERIOD_S = 1.0
+LIVE_WRITE_PERIOD_S = 0.5
+META_PERIOD_S = 10.0
+QUOTA_PERIOD_S = 30.0
+LIVE_TELEM_S = 60
+LIVE_FILE_TELEM = 100   # last 10 s of telemetry in the live file
+LIVE_FILE_STEER = 100   # last 2 s of steer events in the live file
+MAX_CAN_ADDRS = 256
+
+
+def clock():
+  return time.monotonic_ns(), time.time_ns()
+
+
+def _clean(v):
+  return None if isinstance(v, float) and not math.isfinite(v) else v
+
+
+class SessionWriter:
+  def __init__(self, data_dir, meta, now):
+    root = Path(data_dir) / common.SESSIONS_DIR
+    root.mkdir(parents=True, exist_ok=True)
+    self.id = common.session_id_now(root)
+    self.dir = root / self.id
+    self.dir.mkdir()
+    mono, wall = now
+    self.meta = dict(meta, id=self.id, start_mono_ns=mono, start_wall_ns=wall, end_mono_ns=mono,
+                     end_wall_ns=wall, counts={"can": 0, "can_skipped": 0, "telemetry": 0, "steer_events": 0,
+                                               "status": 0})
+    self.can = open(self.dir / "can.canlog", "wb")
+    self.can.write(CANLOG_MAGIC)
+    self._tf = open(self.dir / "telemetry.csv", "w", newline="")
+    self.telem = csv.writer(self._tf)
+    self.telem.writerow(["mono_ns", "wall_ns"] + protocol.TELEMETRY_CSV_FIELDS)
+    self._sf = open(self.dir / "steer_events.csv", "w", newline="")
+    self.steer = csv.writer(self._sf)
+    self.steer.writerow(["mono_ns", "wall_ns"] + protocol.STEER_EVENT_CSV_FIELDS)
+    self.status = open(self.dir / "status.jsonl", "w")
+    self.write_meta()
+    tmp = Path(data_dir) / f".{common.ACTIVE_SESSION_FILE}.tmp"
+    tmp.write_text(self.id)
+    os.replace(tmp, Path(data_dir) / common.ACTIVE_SESSION_FILE)
+    self.data_dir = Path(data_dir)
+
+  def write_meta(self):
+    common.atomic_write_json(self.dir / "session.json", self.meta)
+
+  def add_can(self, mono_ns, f):
+    if f.extended or f.returned or f.fd or len(f.data) > 8 or f.addr > 0x7FF:
+      self.meta["counts"]["can_skipped"] += 1  # not representable in FSDCANL1 (classic standard RX only)
+      return
+    self.can.write(CANLOG_REC.pack((mono_ns // 1000) & U32, f.bus, f.addr, len(f.data), f.data.ljust(8, b"\0")))
+    self.meta["counts"]["can"] += 1
+
+  def add_telemetry(self, now, t):
+    self.telem.writerow([now[0], now[1]] + [t[k] for k in protocol.TELEMETRY_CSV_FIELDS])
+    self.meta["counts"]["telemetry"] += 1
+
+  def add_steer(self, now, e):
+    self.steer.writerow([now[0], now[1]] + [e[k] for k in protocol.STEER_EVENT_CSV_FIELDS])
+    self.meta["counts"]["steer_events"] += 1
+
+  def add_status(self, now, st):
+    self.status.write(json.dumps(dict(st, mono_ns=now[0], wall_ns=now[1]), allow_nan=False) + "\n")
+    self.meta["counts"]["status"] += 1
+
+  def flush(self, now):
+    for f in (self.can, self._tf, self._sf, self.status):
+      f.flush()
+    self.meta["end_mono_ns"], self.meta["end_wall_ns"] = now
+    self.write_meta()
+
+  def close(self, now):
+    self.flush(now)
+    for f in (self.can, self._tf, self._sf, self.status):
+      f.close()
+    active = self.data_dir / common.ACTIVE_SESSION_FILE
+    try:
+      if active.read_text().strip() == self.id:
+        active.unlink()
+    except OSError:
+      pass
+
+
+class LiveState:
+  """Thread-safe rolling view for the web UI: last 60 s of telemetry and steer events, latest
+  status and a per-(bus, addr) CAN summary."""
+
+  def __init__(self):
+    self.lock = threading.Lock()
+    self.telemetry = deque(maxlen=LIVE_TELEM_S * 10)
+    self.steer = deque(maxlen=LIVE_TELEM_S * 50)
+    self.status = None
+    self.info = {}
+    self.connected = False
+    self.session = None
+    self.errors = {"protocol": 0, "transport": 0, "can_checksum": 0}
+    self.can = {}       # (bus, addr) -> [count, last_mono_ns, data_hex, hz]
+    self.can_total = [0, 0, 0]
+
+  def add_can(self, mono_ns, f):
+    if f.bus < 3:
+      self.can_total[f.bus] += 1
+    key = (f.bus, f.addr)
+    e = self.can.get(key)
+    if e is None:
+      if len(self.can) >= MAX_CAN_ADDRS:
+        return
+      self.can[key] = e = [0, mono_ns, "", 0.0]
+    dt = (mono_ns - e[1]) / 1e9
+    if e[0] and dt > 0:
+      e[3] = 0.9 * e[3] + 0.1 / dt if e[3] else 1.0 / dt
+    e[0] += 1
+    e[1] = mono_ns
+    e[2] = f.data.hex()
+
+  def snapshot(self, telem_n=None, steer_n=None):
+    with self.lock:
+      telem = list(self.telemetry)[-telem_n:] if telem_n else list(self.telemetry)
+      steer = list(self.steer)[-steer_n:] if steer_n else list(self.steer)
+      can = [{"bus": b, "addr": a, "count": e[0], "hz": round(e[3], 1), "data": e[2]}
+             for (b, a), e in sorted(self.can.items())]
+      return {"connected": self.connected, "info": dict(self.info), "session": self.session,
+              "status": self.status, "telemetry": telem, "steer_events": steer, "errors": dict(self.errors),
+              "can_summary": {"rx_total": list(self.can_total), "messages": can}, "mono_ns": time.monotonic_ns(),
+              "wall_ns": time.time_ns()}
+
+
+class MonitorDaemon:
+  def __init__(self, data_dir, transport="auto", open_fn=None, min_free_mb=1024, alive_ping=False,
+               clock_fn=clock, log=print):
+    self.data_dir = Path(data_dir)
+    self.data_dir.mkdir(parents=True, exist_ok=True)
+    self.open_fn = open_fn or (lambda: pc.open_transport(transport, (pc.APP_PID,)))
+    self.min_free_mb = min_free_mb
+    self.alive_ping = alive_ping
+    self.clock = clock_fn
+    self.log = log
+    self.live = LiveState()
+    self.live_path = common.live_state_path(self.data_dir)
+    self.client = None
+    self.session = None
+    self.parser = protocol.CanStreamParser()
+    self.next = {}
+    self.bad_records = 0
+
+  # ---- connection
+  def connect(self):
+    self.client = pc.PandaMonitorClient(self.open_fn())
+    c = self.client
+    c.reset_mirror()  # start the mirror stream on a record boundary
+    self.parser.reset()
+    info = {"hw_type": c.get_hw_type(), "fw_version": c.get_version(), "uid": c.get_uid(),
+            "transport": c.transport_kind}
+    info["hw_name"] = protocol.HW_TYPE_NAMES.get(info["hw_type"], str(info["hw_type"]))
+    now = self.clock()
+    panda_ts = c.get_micros()
+    if self._quota_ok():
+      try:
+        self.session = SessionWriter(self.data_dir, dict(info, panda_ts_us=panda_ts), now)
+      except OSError as e:
+        self.log(f"monitor: cannot start session: {e}")
+    with self.live.lock:
+      self.live.info, self.live.connected = info, True
+      self.live.session = self.session.id if self.session else None
+    self.next = {"quota": now[0] / 1e9 + QUOTA_PERIOD_S}  # connect() just checked it
+    self.bad_records = 0
+    self.log(f"monitor: connected {info} session={self.live.session}")
+
+  def disconnect(self):
+    if self.session:
+      try:
+        self.session.close(self.clock())
+      except OSError:
+        pass
+      self.session = None
+    if self.client:
+      try:
+        self.client.close()
+      except Exception:  # noqa: BLE001 - a dead link may fail any way
+        pass
+      self.client = None
+    with self.live.lock:
+      self.live.connected = False
+      self.live.session = None
+
+  def _quota_ok(self):
+    keep = [self.session.dir] if self.session else []
+    try:
+      common.prune_oldest(self.data_dir, self.min_free_mb, keep=keep, log=self.log)
+      free = common.free_mb(self.data_dir)
+    except OSError as e:
+      self.log(f"monitor: quota check failed: {e}")
+      return False
+    if free < self.min_free_mb / 4:
+      self.log(f"monitor: only {free:.0f} MB free, not recording")
+      return False
+    return True
+
+  def _due(self, name, now_s, period):
+    if now_s >= self.next.get(name, 0.0):
+      self.next[name] = now_s + period
+      return True
+    return False
+
+  def _session_call(self, fn, *args):
+    if self.session:
+      try:
+        fn(*args)
+      except OSError as e:  # disk full or removed: keep monitoring, stop recording
+        self.log(f"monitor: session write failed, recording stopped: {e}")
+        try:
+          self.session.close(self.clock())
+        except (OSError, ValueError):  # ValueError: a file already closed by the failing call
+          pass
+        self.session = None
+        with self.live.lock:
+          self.live.session = None
+
+  def _record_error(self):
+    self.bad_records += 1
+    with self.live.lock:
+      self.live.errors["protocol"] += 1
+    if self.bad_records > 50:
+      raise pc.TransportError("too many corrupt records")
+
+  # ---- one scheduler step (called every few ms)
+  def step(self):
+    c, live = self.client, self.live
+    now = self.clock()
+    now_s = now[0] / 1e9
+
+    # CAN mirror: drain until a short read (bounded per step)
+    for _ in range(8):
+      chunk = c.read_can_mirror()
+      if chunk:
+        frames = self.parser.feed(chunk)
+        mono = self.clock()[0]
+        with live.lock:
+          for f in frames:
+            live.add_can(mono, f)
+        for f in frames:
+          self._session_call(self.session and self.session.add_can, mono, f)
+        if self.parser.needs_reset:
+          with live.lock:
+            live.errors["can_checksum"] += 1
+          c.reset_mirror()
+          self.parser.reset()
+      if len(chunk) < 1024:
+        break
+
+    if self._due("steer", now_s, STEER_PERIOD_S):
+      for _ in range(64):
+        try:
+          e = c.pop_steer_event()
+        except protocol.ProtocolError:
+          self._record_error()
+          continue
+        if e is None:
+          break
+        t = self.clock()
+        row = dict(e, mono_ns=t[0], wall_ns=t[1])
+        with live.lock:
+          live.steer.append(row)
+        self._session_call(self.session and self.session.add_steer, t, e)
+
+    if self._due("telemetry", now_s, TELEM_PERIOD_S):
+      for _ in range(16):
+        try:
+          tm = c.pop_telemetry()
+        except protocol.ProtocolError:
+          self._record_error()
+          continue
+        if tm is None:
+          break
+        t = self.clock()
+        row = {k: _clean(v) for k, v in tm.items()}
+        row.update(mono_ns=t[0], wall_ns=t[1])
+        with live.lock:
+          live.telemetry.append(row)
+        self._session_call(self.session and self.session.add_telemetry, t, tm)
+
+    if self._due("status", now_s, STATUS_PERIOD_S):
+      try:
+        st = protocol.describe_status(c.get_status())
+      except protocol.ProtocolError:
+        self._record_error()
+      else:
+        t = self.clock()
+        with live.lock:
+          live.status = dict(st, mono_ns=t[0], wall_ns=t[1])
+        self._session_call(self.session and self.session.add_status, t, st)
+
+    if self.alive_ping and self._due("ping", now_s, PING_PERIOD_S):
+      c.send_alive_ping()
+
+    if self._due("live", now_s, LIVE_WRITE_PERIOD_S):
+      self.write_live()
+    if self._due("meta", now_s, META_PERIOD_S):
+      self._session_call(self.session and self.session.flush, now)
+    if self._due("quota", now_s, QUOTA_PERIOD_S):
+      if not self._quota_ok() and self.session:
+        try:
+          self.session.close(now)
+        except (OSError, ValueError):
+          pass
+        self.session = None
+        with live.lock:
+          live.session = None
+
+  def write_live(self):
+    try:
+      common.atomic_write_json(self.live_path, self.live.snapshot(LIVE_FILE_TELEM, LIVE_FILE_STEER))
+    except (OSError, ValueError) as e:
+      self.log(f"monitor: live state write failed: {e}")
+
+  def run(self, stop):
+    backoff = 0.5
+    while not stop.is_set():
+      try:
+        if self.client is None:
+          self.connect()
+          backoff = 0.5
+        self.step()
+        stop.wait(0.005)
+      except (pc.TransportError, protocol.ProtocolError, OSError) as e:
+        if self.client is not None:
+          self.log(f"monitor: link lost: {e}")
+        with self.live.lock:
+          self.live.errors["transport"] += 1
+        self.disconnect()
+        self.write_live()
+        stop.wait(backoff)
+        backoff = min(backoff * 2, 5.0)
+    self.disconnect()
+    self.write_live()
+
+
+def main(argv=None):
+  ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+  ap.add_argument("--data-dir", default="/data/fsd-hybrid")
+  ap.add_argument("--transport", choices=["auto", "usb", "spi"], default="auto")
+  ap.add_argument("--host", default="0.0.0.0")
+  ap.add_argument("--port", type=int, default=8088)
+  ap.add_argument("--no-http", action="store_true", help="do not embed the web UI (run host.web_ui separately)")
+  ap.add_argument("--min-free-mb", type=float, default=1024)
+  ap.add_argument("--alive-ping", action="store_true", help="send 0xF3 at 1 Hz (C3 bootkick only)")
+  args = ap.parse_args(argv)
+
+  daemon = MonitorDaemon(args.data_dir, args.transport, min_free_mb=args.min_free_mb, alive_ping=args.alive_ping,
+                         log=lambda m: print(m, flush=True))
+  stop = threading.Event()
+  for sig in (signal.SIGINT, signal.SIGTERM):
+    signal.signal(sig, lambda *_: stop.set())
+  if not args.no_http:
+    from host import web_ui
+    srv = web_ui.make_server(args.data_dir, args.host, args.port, live_fn=daemon.live.snapshot)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    print(f"monitor: web UI on http://{args.host}:{args.port}/", flush=True)
+  daemon.run(stop)
+  return 0
+
+
+if __name__ == "__main__":
+  sys.exit(main())

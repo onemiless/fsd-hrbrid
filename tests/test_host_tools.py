@@ -1,0 +1,788 @@
+#!/usr/bin/env python3
+"""M2b host tools tests (stdlib unittest): protocol parsers, transports, flasher, monitor daemon,
+web UI, video recorder and the zero-dependency rule. Run: python3 -m unittest tests/test_host_tools.py -v"""
+
+import ast
+import base64
+import ctypes
+import hashlib
+import http.client
+import importlib.util
+import json
+import os
+import random
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+from host import common, protocol  # noqa: E402
+from host import flash_panda as fp  # noqa: E402
+from host import monitor_daemon as md  # noqa: E402
+from host import panda_client as pc  # noqa: E402
+from host import video_recorder as vr  # noqa: E402
+from host import web_ui  # noqa: E402
+from host.protocol import ProtocolError, crc32  # noqa: E402
+
+
+def _load(path, name):
+  spec = importlib.util.spec_from_file_location(name, path)
+  mod = importlib.util.module_from_spec(spec)
+  spec.loader.exec_module(mod)
+  return mod
+
+
+def telem(seq=1, **kw):
+  rec = dict(state=2, seq=seq, ts_us=seq * 100000, steer_proto=2, steer_ctrl_type=1, fsd_angle_deg=1.5,
+             out_angle_deg=1.5, meas_angle_deg=1.4, driver_torque_nm=0.2, v_ego_mps=20.0, v_esp_mps=20.1,
+             das_set_speed_kph=90.0, das_accel_min_mps2=-1.0, das_accel_max_mps2=1.0, das_autopilot_state=3,
+             gear=4, voltage_mv=12100, accel_pedal_pos_pct=255, flags=0x5)
+  rec.update(kw)
+  return protocol.TELEMETRY.pack(rec)
+
+
+def steer(seq=1, **kw):
+  rec = dict(state=2, seq=seq, ts_us=seq * 20000, counter=seq & 0xF, guard_reason=10, dest_bus=0,
+             orig_angle_01deg=-15, out_angle_01deg=-15, meas_angle_01deg=-14, driver_torque_cnm=-20, v_ego_cms=2000)
+  rec.update(kw)
+  return protocol.STEER_EVENT.pack(rec)
+
+
+# ------------------------------------------------------------------ 1. records
+
+
+class TestProtocol(unittest.TestCase):
+  def test_sizes_and_roundtrip(self):
+    for rec, size in ((protocol.FW_STATUS, 64), (protocol.TELEMETRY, 92), (protocol.STEER_EVENT, 36),
+                      (protocol.CONFIG, 92)):
+      self.assertEqual(rec.st.size, size)
+      b = rec.pack({})
+      self.assertEqual(len(b), size)
+      self.assertEqual(struct.unpack_from("<I", b, size - 4)[0], crc32(b[:-4]))
+      d = rec.unpack(b)
+      self.assertEqual((d["magic"], d["version"]), (rec.magic, rec.version))
+      bad = bytearray(b)
+      bad[size // 2] ^= 1
+      with self.assertRaises(ProtocolError):
+        rec.unpack(bytes(bad))
+      with self.assertRaises(ProtocolError):
+        rec.unpack(b[:-1])
+
+  def test_field_offsets_match_contract(self):
+    st = protocol.FW_STATUS.pack({"hw_type": 9, "state": 5, "fault_mask": 0x101, "voltage_mv": 12345,
+                                  "uptime_s": 77, "host_rejected_cnt": 3, "can_rx_cnt": [1, 2, 3],
+                                  "can_fwd_cnt": [4, 5, 6]})
+    self.assertEqual(st[3], 9)
+    self.assertEqual(st[4], 5)
+    self.assertEqual(struct.unpack_from("<I", st, 8)[0], 0x101)
+    self.assertEqual(struct.unpack_from("<H", st, 14)[0], 12345)
+    self.assertEqual(struct.unpack_from("<H", st, 32)[0], 3)
+    self.assertEqual(struct.unpack_from("<3I", st, 36), (1, 2, 3))
+    self.assertEqual(struct.unpack_from("<3I", st, 48), (4, 5, 6))
+    d = protocol.describe_status(protocol.FW_STATUS.unpack(st))
+    self.assertEqual((d["state_name"], d["hw_name"]), ("FAULT_BYPASS", "TRES"))
+    self.assertEqual(d["faults"], ["RX_INVALID", "FWD_TX_FAILURE"])
+    t = telem(gear=4, voltage_mv=11111, host_overflow_cnt=9)
+    self.assertEqual(struct.unpack_from("<f", t, 40)[0], 20.0)
+    self.assertEqual(t[68], 4)
+    self.assertEqual(struct.unpack_from("<H", t, 72)[0], 11111)
+    self.assertEqual(struct.unpack_from("<I", t, 84)[0], 9)
+    s = steer(dest_bus=-1)
+    self.assertEqual(struct.unpack_from("<b", s, 14)[0], -1)
+    self.assertEqual(struct.unpack_from("<H", s, 30)[0], 2000)
+
+  def test_cross_check_against_c_core(self):
+    rr = _load(ROOT / "tools" / "rlog_replay.py", "rlog_replay")
+    lib = rr.load_lib(rr.build_lib())  # also asserts ctypes vs C sizes/offsets
+    self.assertEqual(lib.fsd_ffi_telemetry_size(), protocol.TELEMETRY.size)
+    self.assertEqual(lib.fsd_ffi_telemetry_crc_offset(), protocol.TELEMETRY.size - 4)
+    self.assertEqual(lib.fsd_ffi_steer_event_size(), protocol.STEER_EVENT.size)
+    self.assertEqual(lib.fsd_ffi_steer_event_crc_offset(), protocol.STEER_EVENT.size - 4)
+    ctx = lib.fsd_ffi_create(0)
+    try:
+      for i in range(3):
+        lib.fsd_ffi_tick_10hz(ctx, i * 100000, 1, 12345)
+      out = rr.Telemetry()
+      self.assertEqual(lib.fsd_ffi_pop_telemetry(ctx, ctypes.byref(out)), 1)
+      rec = protocol.TELEMETRY.unpack(ctypes.string_at(ctypes.addressof(out), ctypes.sizeof(out)))
+      self.assertEqual(rec["voltage_mv"], 12345)
+      # A Python-sealed FsdHybridConfig must pass the C fsd_config_validate (magic, version, CRC, ranges)
+      cfg = protocol.CONFIG.pack(dict(
+        enabled=0, deadzone_nm=0.5, coop_max_torque_nm=2.5, disengage_torque_nm=4.5, coop_max_lat_accel_mps2=1.5,
+        slew_gain_away_deg_s_nm=100.0, slew_gain_center_deg_s_nm=125.0, min_return_rate_deg_s=3.0,
+        return_snap_deg=0.1, override_cap_speeds_mps=[0.0, 8.333, 16.667, 25.0, 33.333],
+        override_cap_deg=[15.0, 12.0, 8.0, 5.0, 4.0], max_intervention_ms=10000, arming_healthy_ms=500))
+      buf = ctypes.create_string_buffer(cfg, len(cfg))
+      self.assertEqual(lib.fsd_ffi_set_config(ctx, buf), 0)
+      bad = ctypes.create_string_buffer(cfg[:-1] + bytes([cfg[-1] ^ 1]), len(cfg))
+      self.assertEqual(lib.fsd_ffi_set_config(ctx, bad), -1)
+    finally:
+      lib.fsd_ffi_destroy(ctx)
+
+
+# ------------------------------------------------------------------ 2. CAN wire stream
+
+
+class TestCanStream(unittest.TestCase):
+  FRAMES = [(0, 0x123, b"\x01\x02"), (2, 0x488, bytes(range(8))), (1, 0x1ABCDEF, b""), (0, 0x7FF, bytes(64))]
+
+  def stream(self):
+    return b"".join(protocol.pack_can_packet(b, a, d, extended=a > 0x7FF, fd=len(d) > 8) for b, a, d in self.FRAMES)
+
+  def test_cross_chunk_reassembly(self):
+    s = self.stream()
+    for step in (1, 3, 7, 64, len(s)):
+      p = protocol.CanStreamParser()
+      got = []
+      for i in range(0, len(s), step):
+        got += p.feed(s[i:i + step])
+      self.assertEqual([(f.bus, f.addr, f.data) for f in got], self.FRAMES)
+      self.assertTrue(got[2].extended and got[3].fd and not got[0].returned)
+      self.assertEqual(p.buf, bytearray())
+
+  def test_flags_and_dlc(self):
+    f = protocol.CanStreamParser().feed(protocol.pack_can_packet(2, 0x488, bytes(12), returned=True, rejected=True,
+                                                                 fd=True))[0]
+    self.assertEqual((f.bus, f.addr, len(f.data), f.returned, f.rejected, f.fd), (2, 0x488, 12, True, True, True))
+    self.assertEqual(protocol.DLC_TO_LEN[9:], (12, 16, 20, 24, 32, 48, 64))
+
+  def test_corrupt_checksum_rejected(self):
+    s = bytearray(self.stream())
+    s[6 + 2 + 3] ^= 0x10  # payload byte of the second record
+    p = protocol.CanStreamParser()
+    got = p.feed(bytes(s))
+    self.assertEqual(len(got), 1)
+    self.assertTrue(p.needs_reset)
+    self.assertEqual(p.checksum_errors, 1)
+    p.reset()
+    self.assertEqual([f.addr for f in p.feed(self.stream())], [a for _, a, _ in self.FRAMES])
+
+
+# ------------------------------------------------------------------ 3. SPI framing
+
+
+class FakeSpiPanda:
+  """Mirror of firmware/bsp/drivers/spi.h spi_cs_rising + reply cache, with fault injection."""
+
+  def __init__(self, handler):
+    self.handler = handler
+    self.queued = bytes([pc.SPI_SLAVE_READY])
+    self.response_queued = False
+    self.handled = None
+    self.calls = 0
+    self.resp = b""
+    self.corrupt_next_response = 0
+    self.not_ready = 0
+
+  def __call__(self, tx):
+    rx = (self.queued + bytes(len(tx)))[:len(tx)]
+    if self.not_ready:
+      self.not_ready -= 1
+      return bytes(len(tx))  # host saw filler; the firmware treats this as a garbage request
+    if self.response_queued:
+      self.response_queued = False
+      send = False
+    else:
+      send = self._process(tx)
+    if send:
+      r = bytearray(self.resp)
+      if self.corrupt_next_response:
+        self.corrupt_next_response -= 1
+        r[-1] ^= 0xFF
+      self.queued, self.response_queued = bytes(r), True
+    else:
+      self.queued = bytes([pc.SPI_SLAVE_READY])
+    return rx
+
+  def _process(self, rx):
+    ep, pid, tx_len, rx_len = struct.unpack_from("<BIHH", rx, 0)
+    n = 9 + tx_len + 4
+    if n > len(rx) or struct.unpack_from("<I", rx, n - 4)[0] != crc32(rx[:n - 4]) or not 11 <= rx_len <= 4096:
+      return False
+    crc = struct.unpack_from("<I", rx, n - 4)[0]
+    if self.handled != (pid, crc):
+      self.calls += 1
+      data = self.handler(ep, rx[9:9 + tx_len])[:rx_len - 11]
+      body = struct.pack("<BIH", pc.SPI_ACK, pid, len(data)) + data
+      self.resp = body + struct.pack("<I", crc32(body))
+      self.handled = (pid, crc)
+    return True
+
+
+class TestSpi(unittest.TestCase):
+  def make(self):
+    pops = []
+
+    def handler(ep, data):
+      if ep == pc.SPI_ENDPOINT_INFO:
+        return bytes(range(12)) + bytes([9, 0xCC])
+      if ep == 0:
+        req, p1, p2, length = struct.unpack("<BHHH", data)
+        pops.append(req)
+        return bytes([req, p1 & 0xFF]) * 3
+      if ep == 1:
+        return b"\xAA" * 2000
+      return b""
+
+    fw = FakeSpiPanda(handler)
+    return pc.SpiTransport(xfer=fw, retry_sleep_s=0), fw, pops
+
+  def test_info_and_control(self):
+    t, fw, pops = self.make()
+    self.assertEqual((t.hw_type, t.pid, t.bootstub), (9, pc.APP_PID, False))
+    self.assertEqual(t.control_in(0xA2, 7, 0, 64), bytes([0xA2, 7]) * 3)
+    self.assertEqual(len(t.bulk_in(4096)), pc.SPI_CAN_READ_MAX_LEN)
+    with self.assertRaises(pc.BootstubOnly):
+      t.bulk_out_ep2(b"x")
+
+  def test_reply_cache_retry_runs_handler_once(self):
+    t, fw, pops = self.make()
+    fw.corrupt_next_response = 2  # two responses with a bad CRC: host resends the same id + CRC
+    self.assertEqual(t.control_in(0xA0, 0, 0, 64), bytes([0xA0, 0]) * 3)
+    self.assertEqual(pops, [0xA0])  # handler (e.g. telemetry pop) ran exactly once
+    self.assertGreaterEqual(t.retries, 2)
+    fw.not_ready = 1  # filler on the first transfer: the request is simply sent again
+    self.assertEqual(t.control_in(0xA1, 0, 0, 36), bytes([0xA1, 0]) * 3)
+    self.assertEqual(pops, [0xA0, 0xA1])
+
+  def test_request_frame_layout(self):
+    seen = []
+
+    def xfer(tx):
+      seen.append(bytes(tx))
+      return bytes(len(tx))  # never ready
+
+    with self.assertRaises(pc.TransportError):
+      pc.SpiTransport(xfer=xfer, timeout_s=0.02, retry_sleep_s=0)
+    ep, pid, tx_len, rx_len = struct.unpack_from("<BIHH", seen[0])
+    self.assertEqual((ep, tx_len, rx_len, len(seen[0])), (0xF0, 0, 25, 13))
+    self.assertEqual(struct.unpack_from("<I", seen[0], 9)[0], crc32(seen[0][:9]))
+    self.assertTrue(all(s == seen[0] for s in seen if len(s) == 13))  # same id for every retry
+
+  def test_client_has_no_can_tx(self):
+    names = [n for n in dir(pc.PandaMonitorClient) if not n.startswith("__")]
+    for bad in ("send", "write", "can_send", "tx", "safety", "relay", "bootloader", "reset_mcu", "config_write"):
+      self.assertFalse([n for n in names if bad in n.lower() and n not in ("reset_mirror", "send_alive_ping")], bad)
+    self.assertFalse(any("bulk_out" in n or "control_out" in n for n in names))
+
+
+# ------------------------------------------------------------------ 4. flasher
+
+
+def sign_image(base, body_len=3000, version=2, seed=1):
+  sign = _load(ROOT / "firmware" / "tools" / "sign.py", "fsd_sign")
+  pem = (ROOT / "firmware" / "tools" / "certs" / "debug").read_bytes()
+  der, _ = sign.read_der(base64.b64decode(b"".join(pem.splitlines()[1:-1])))
+  vals = []
+  while der:
+    v, der = sign.read_der(der)
+    vals.append(int.from_bytes(v, "big"))
+  n, d = vals[1], vals[3]
+  rnd = random.Random(seed)
+  raw = struct.pack("<II", 0x20010000, base + 0x101) + bytes(rnd.getrandbits(8) for _ in range(body_len))
+  dat = raw + b"VERS" + struct.pack("<I", version)
+  x = struct.pack("<I", len(dat)) + dat[4:]
+  em = b"\x00\x01" + b"\xff" * 0x69 + b"\x00" + hashlib.sha1(dat[4:]).digest()
+  return x + pow(int.from_bytes(em, "big"), d, n).to_bytes(128, "big")
+
+
+def opener(panda, opened=None):
+  def open_fn(pids):
+    t = pc.MockTransport(panda)
+    if t.pid not in pids:
+      raise pc.TransportError("wrong mode")
+    if opened is not None:
+      opened.append(t.pid)
+    return t
+  return open_fn
+
+
+class TestFlash(unittest.TestCase):
+  @classmethod
+  def setUpClass(cls):
+    cls.dos = sign_image(0x08004000)
+    cls.tres = sign_image(0x08020000, seed=2)
+
+  def run_flash(self, img, panda, **kw):
+    logs = []
+    rc = fp.flash(img, opener(panda), log=logs.append, wait_s=1.0, **kw)
+    return rc, logs
+
+  def test_validate(self):
+    self.assertEqual(fp.validate_image(self.dos, fp.DEFAULT_PUB), 6)
+    self.assertEqual(fp.validate_image(self.tres, fp.DEFAULT_PUB), 9)
+    for bad in (self.dos[:-1], self.dos[:200] + bytes([self.dos[200] ^ 1]) + self.dos[201:], b"\0" * 100):
+      with self.assertRaises(fp.FlashError):
+        fp.validate_image(bad, fp.DEFAULT_PUB)
+    with self.assertRaises(fp.FlashError):  # VERS < 2
+      fp.validate_image(sign_image(0x08004000, version=1), fp.DEFAULT_PUB)
+
+  def test_built_firmware_images(self):
+    found = 0
+    for name, hw in (("fsd_hybrid_dos_f4", 6), ("fsd_hybrid_tres_h7", 9)):
+      p = ROOT / "firmware" / "build" / f"{name}.bin.signed"
+      if p.exists():
+        self.assertEqual(fp.validate_image(p.read_bytes(), fp.DEFAULT_PUB), hw)
+        found += 1
+    if not found:
+      self.skipTest("firmware not built")
+
+  def test_refuses_bad_image_before_touching_hardware(self):
+    p = pc.MockPanda(6)
+    bad = bytearray(self.dos)
+    bad[-1] ^= 1
+    with self.assertRaises(fp.FlashError):
+      self.run_flash(bytes(bad), p)
+    self.assertEqual(p.requests, [])
+
+  def test_refuses_board_mismatch(self):
+    for img, hw in ((self.dos, 9), (self.tres, 6)):
+      p = pc.MockPanda(hw)
+      with self.assertRaisesRegex(fp.FlashError, "refusing"):
+        self.run_flash(img, p)
+      self.assertEqual([r[1] for r in p.requests], [0xC1])  # no 0xD1, no erase
+
+  def test_sector_bounds(self):
+    f4, h7 = fp.BOARDS[6]["sectors"], fp.BOARDS[9]["sectors"]
+    self.assertEqual(fp.last_sector_for(100, f4), 1)
+    self.assertEqual(fp.last_sector_for(16 * 1024, f4), 2)
+    self.assertEqual(fp.last_sector_for(100 * 1024, h7), 1)
+    self.assertEqual(fp.last_sector_for(300 * 1024, h7), 3)
+    with self.assertRaises(fp.FlashError):
+      fp.last_sector_for(16 * 3 * 1024 + 64 * 1024 + 256 * 1024, f4)  # would need sector 7
+    with self.assertRaises(fp.FlashError):
+      fp.last_sector_for(6 * 128 * 1024, h7)
+
+  def test_full_flash_dos_and_tres(self):
+    for img, hw in ((self.dos, 6), (self.tres, 9)):
+      p = pc.MockPanda(hw, version=b"old")
+      rc, logs = self.run_flash(img, p)
+      self.assertEqual(rc, 0)
+      self.assertEqual(bytes(p.flash), img)
+      self.assertEqual(p.erased, [1])
+      self.assertNotIn(0, p.erased)
+      seq = [(m, r) for m, r, _, _ in p.requests]
+      self.assertIn(("app", 0xD1), seq)
+      i = seq.index(("bootstub", 0xB1))
+      self.assertEqual(seq[i - 1], ("bootstub", 0xB0))
+      self.assertEqual(seq[i + 1], ("bootstub", 0xB2))
+      self.assertIn(("bootstub", 0xD8), seq)
+      self.assertEqual(seq[-2:], [("app", 0xD6), ("app", 0xA2)])
+      self.assertIn("flashed OK", logs[-1])
+
+  def test_locked_and_stock_and_bootstub_paths(self):
+    p = pc.MockPanda(6)
+    p.maint_unlocked = False
+    with self.assertRaisesRegex(fp.FlashError, "LOCKED_DRIVING"):
+      self.run_flash(self.dos, p)
+    self.assertEqual(p.erased, [])
+    p = pc.MockPanda(6, stock=True)  # stock firmware: 0xD1 reboots, no reply
+    self.assertEqual(self.run_flash(self.dos, p)[0], 0)
+    p = pc.MockPanda(9)
+    p.mode = "bootstub"
+    self.assertEqual(self.run_flash(self.tres, p, skip_enter=True)[0], 0)
+    p = pc.MockPanda(6)
+    self.assertEqual(self.run_flash(self.dos, p, dry_run=True)[0], 0)
+    self.assertEqual(p.flash, bytearray())
+
+  def test_ep2_refused_outside_bootstub(self):
+    with self.assertRaises(pc.BootstubOnly):
+      pc.MockTransport(pc.MockPanda(6)).bulk_out_ep2(b"\0" * 4)
+
+
+# ------------------------------------------------------------------ 5. monitor daemon
+
+
+class FakeClock:
+  def __init__(self):
+    self.mono = 5_000_000_000
+    self.wall = 1_700_000_000_000_000_000
+
+  def __call__(self):
+    return self.mono, self.wall
+
+  def advance(self, s):
+    self.mono += int(s * 1e9)
+    self.wall += int(s * 1e9)
+
+
+def feed_panda(p, n_telem=5, n_steer=20):
+  for i in range(n_telem):
+    p.telemetry.append(telem(seq=i + 1))
+  for i in range(n_steer):
+    p.steer.append(steer(seq=i + 1))
+  frames = [(0, 0x257, bytes(8)), (2, 0x39B, bytes(8)), (0, 0x123, b"\x01\x02\x03"), (1, 0x700, b"")]
+  for b, a, d in frames * 10:
+    p.mirror += protocol.pack_can_packet(b, a, d)
+  p.mirror += protocol.pack_can_packet(0, 0x18DAF110, bytes(8), extended=True)   # not FSDCANL1-representable
+  p.mirror += protocol.pack_can_packet(2, 0x488, bytes(8), returned=True)        # TX receipt: skipped
+
+
+class TestMonitorDaemon(unittest.TestCase):
+  def setUp(self):
+    self.tmp = tempfile.TemporaryDirectory()
+    self.dir = Path(self.tmp.name)
+    os.environ.pop("FSD_LIVE_STATE", None)
+
+  def tearDown(self):
+    self.tmp.cleanup()
+
+  def test_session_files_and_rlog_replay(self):
+    p = pc.MockPanda(6)
+    feed_panda(p)
+    clk = FakeClock()
+    d = md.MonitorDaemon(self.dir, open_fn=lambda: pc.MockTransport(p), min_free_mb=0, alive_ping=True,
+                         clock_fn=clk, log=lambda m: None)
+    d.connect()
+    self.assertEqual(p.mirror_resets, 1)
+    sdir = d.session.dir
+    self.assertEqual(common.read_active_session(self.dir), sdir)
+    for _ in range(30):
+      d.step()
+      clk.advance(0.05)
+    d.disconnect()
+    self.assertIsNone(common.read_active_session(self.dir))
+
+    meta = json.loads((sdir / "session.json").read_text())
+    for k in ("start_mono_ns", "start_wall_ns", "panda_ts_us", "hw_type", "fw_version", "uid"):
+      self.assertIn(k, meta)
+    self.assertEqual((meta["hw_type"], meta["fw_version"]), (6, "fsd-hybrid-m2a"))
+    self.assertEqual(meta["counts"]["telemetry"], 5)
+    self.assertEqual(meta["counts"]["steer_events"], 20)
+    self.assertEqual(meta["counts"]["can"], 40)
+    self.assertEqual(meta["counts"]["can_skipped"], 2)
+    self.assertGreater(meta["end_mono_ns"], meta["start_mono_ns"])
+    self.assertGreaterEqual(p.pings, 1)
+
+    rows = (sdir / "telemetry.csv").read_text().splitlines()
+    self.assertEqual(rows[0].split(","), ["mono_ns", "wall_ns"] + protocol.TELEMETRY_CSV_FIELDS)
+    self.assertEqual(len(rows), 6)
+    self.assertEqual(len((sdir / "steer_events.csv").read_text().splitlines()), 21)
+    st = [json.loads(line) for line in (sdir / "status.jsonl").read_text().splitlines()]
+    self.assertTrue(st and st[0]["state_name"] == "PASSTHROUGH" and "mono_ns" in st[0])
+
+    can = (sdir / "can.canlog").read_bytes()
+    self.assertEqual(can[:8], b"FSDCANL1")
+    self.assertEqual((len(can) - 8) % 16, 0)
+    r = subprocess.run([sys.executable, str(ROOT / "tools" / "rlog_replay.py"), str(sdir / "can.canlog"),
+                        "--passthrough-only"], capture_output=True, text=True, cwd=ROOT, timeout=120)
+    self.assertEqual(r.returncode, 0, r.stderr)
+    self.assertEqual(json.loads(r.stdout)["frames"], 40)
+
+    live = json.loads(common.live_state_path(self.dir).read_text())
+    self.assertEqual(live["status"]["hw_type"], 6)
+    self.assertEqual(len(live["telemetry"]), 5)
+    self.assertEqual(live["can_summary"]["rx_total"], [21, 10, 11])  # live view counts every mirrored frame
+
+  def test_corrupt_records_and_mirror_resync(self):
+    p = pc.MockPanda(6)
+    bad = bytearray(telem(seq=1))
+    bad[30] ^= 1
+    p.telemetry.extend([bytes(bad), telem(seq=2)])
+    s = bytearray(protocol.pack_can_packet(0, 0x100, b"\x01"))
+    s[-1] ^= 1
+    p.mirror += s
+    d = md.MonitorDaemon(self.dir, open_fn=lambda: pc.MockTransport(p), min_free_mb=0, clock_fn=FakeClock(),
+                         log=lambda m: None)
+    d.connect()
+    d.step()
+    self.assertEqual(d.live.errors["protocol"], 1)
+    self.assertEqual(d.live.errors["can_checksum"], 1)
+    self.assertEqual(p.mirror_resets, 2)
+    self.assertEqual([r["seq"] for r in d.live.telemetry], [2])
+    d.disconnect()
+
+  def test_reconnect_after_unplug(self):
+    p = pc.MockPanda(9)
+    d = md.MonitorDaemon(self.dir, open_fn=lambda: pc.MockTransport(p), min_free_mb=0, log=lambda m: None)
+    stop = threading.Event()
+    th = threading.Thread(target=d.run, args=(stop,), daemon=True)
+    th.start()
+    try:
+      self.assertTrue(_wait(lambda: d.live.connected))
+      p.connected = False
+      self.assertTrue(_wait(lambda: not d.live.connected))
+      time.sleep(1.1)  # session ids have 1 s resolution; keep the test deterministic
+      p.connected = True
+      self.assertTrue(_wait(lambda: d.live.connected, 5))
+      self.assertTrue(th.is_alive())
+    finally:
+      stop.set()
+      th.join(5)
+    self.assertEqual(len(list((self.dir / "sessions").iterdir())), 2)
+    self.assertGreaterEqual(d.live.errors["transport"], 1)
+
+  def test_disk_quota_rotation(self):
+    root = self.dir / "sessions"
+    vroot = self.dir / "video_sessions"
+    old = time.time() - 3600
+    names = ["20240101_000000", "20240102_000000", "20240103_000000"]
+    for n in names:
+      (root / n).mkdir(parents=True)
+      (root / n / "can.canlog").write_bytes(b"x")
+      os.utime(root / n / "can.canlog", (old, old))
+      os.utime(root / n, (old, old))
+    (vroot / "20240101_120000").mkdir(parents=True)
+    os.utime(vroot / "20240101_120000", (old, old))
+    (root / "20250101_000000").mkdir()  # fresh: in use, never pruned
+    free = {"mb": 100}
+
+    def free_fn(_):
+      return free["mb"]
+
+    def on_prune(_msg):  # each deletion frees 100 MB
+      free["mb"] += 100
+
+    deleted = common.prune_oldest(self.dir, 300, keep=[root / names[1]], free_fn=free_fn, log=on_prune)
+    self.assertEqual([p.name for p in deleted], ["20240101_000000", "20240101_120000"])
+    self.assertTrue((root / names[1]).exists() and (root / names[2]).exists())
+    self.assertTrue((root / "20250101_000000").exists())
+    self.assertEqual(common.prune_oldest(self.dir, 300, free_fn=free_fn), [])  # enough space now
+
+
+def _wait(cond, timeout=3.0):
+  deadline = time.monotonic() + timeout
+  while time.monotonic() < deadline:
+    if cond():
+      return True
+    time.sleep(0.02)
+  return False
+
+
+# ------------------------------------------------------------------ 6/7. video recorder + web UI
+
+
+class TestVideoRecorder(unittest.TestCase):
+  def setUp(self):
+    self.tmp = tempfile.TemporaryDirectory()
+    self.dir = Path(self.tmp.name)
+
+  def tearDown(self):
+    self.tmp.cleanup()
+
+  def test_synthetic_segments(self):
+    rec = vr.VideoRecorder(self.dir, segment_s=0.3, backend="synthetic", fps=20, min_free_mb=0, log=lambda m: None)
+    rec.run(threading.Event(), max_segments=2)
+    (vdir,) = list((self.dir / "video_sessions").iterdir())
+    idx = [json.loads(line) for line in (vdir / "video_index.jsonl").read_text().splitlines()]
+    self.assertEqual(len(idx), 2)
+    for k in ("file", "start_mono_ns", "end_mono_ns", "start_wall_ns", "backend", "device", "width", "height",
+              "fps", "frames", "bytes"):
+      self.assertIn(k, idx[0])
+    self.assertLess(idx[0]["end_mono_ns"], idx[1]["start_mono_ns"])
+    for e in idx:
+      self.assertLessEqual(e["start_mono_ns"], e["end_mono_ns"])
+      data = (vdir / e["file"]).read_bytes()
+      self.assertEqual((data[:4], data[8:12], len(data), e["bytes"]), (b"RIFF", b"AVI ", len(data), len(data)))
+      self.assertEqual(struct.unpack_from("<I", data, 4)[0], len(data) - 8)
+      self.assertIn(b"idx1", data)
+      with open(vdir / e["file"], "rb") as f:
+        offs = list(vr.iter_avi_frames(f))
+      self.assertEqual(len(offs), e["frames"])
+      self.assertGreater(e["frames"], 2)
+      self.assertEqual(data[offs[0][0]:offs[0][0] + 2], b"\xff\xd8")
+      self.assertEqual(data[offs[-1][0] + offs[-1][1] - 2:offs[-1][0] + offs[-1][1]], b"\xff\xd9")
+      ts = struct.unpack(f"<{e['frames']}Q", (vdir / f"{e['file']}.ts").read_bytes())
+      self.assertEqual(list(ts), sorted(ts))
+      self.assertEqual((ts[0], ts[-1]), (e["start_mono_ns"], e["end_mono_ns"]))
+    self.assertEqual(json.loads((self.dir / "video_status.json").read_text())["status"], "stopped")
+
+  def test_follows_active_session(self):
+    sdir = self.dir / "sessions" / "20240101_000000"
+    sdir.mkdir(parents=True)
+    (self.dir / "active_session").write_text(sdir.name)
+    rec = vr.VideoRecorder(self.dir, segment_s=0.15, backend="synthetic", fps=20, min_free_mb=0, log=lambda m: None)
+    rec.run(threading.Event(), max_segments=1)
+    self.assertTrue((sdir / "video_index.jsonl").exists())
+    self.assertFalse((self.dir / "video_sessions").exists())
+
+  def test_standby_without_uvc_camera(self):
+    nodes = [{"node": "/dev/video0", "name": "cam-req-mgr", "capture": False},
+             {"node": "/dev/video1", "name": "cam_sync", "capture": False}]
+    rec = vr.VideoRecorder(self.dir, backend="auto", log=lambda m: None, scan_fn=lambda: nodes)
+    stop = threading.Event()
+    th = threading.Thread(target=rec.run, args=(stop,), daemon=True)
+    th.start()
+    status = self.dir / "video_status.json"
+    self.assertTrue(_wait(lambda: status.exists()))
+    st = json.loads(status.read_text())
+    self.assertEqual(st["status"], "no_uvc_camera_csi_detected")
+    self.assertEqual([n["node"] for n in st["nodes"]], ["/dev/video0", "/dev/video1"])
+    self.assertTrue(th.is_alive())  # stays up in standby, no crash loop
+    stop.set()
+    th.join(5)
+
+  def test_scan_skips_qualcomm_nodes(self):
+    sysfs = self.dir / "sys"
+    for node, name in (("video0", "cam-req-mgr"), ("video1", "cam_sync"), ("video2", "sde_rotator"),
+                       ("video32", "qcom,vidc"), ("video3", "USB Camera: USB Camera"), ("video4", "USB meta")):
+      (sysfs / node).mkdir(parents=True)
+      (sysfs / node / "name").write_text(name + "\n")
+    caps = {"/dev/video3": vr.V4L2_CAP_VIDEO_CAPTURE | vr.V4L2_CAP_STREAMING, "/dev/video4": 0x00800000}
+    probed = []
+
+    def cap_fn(path):
+      probed.append(path)
+      return {"driver": "uvcvideo", "card": "cam", "device_caps": caps[path]}
+
+    nodes = vr.scan_video_nodes(sysfs, "/dev", cap_fn)
+    self.assertEqual(sorted(probed), ["/dev/video3", "/dev/video4"])
+    self.assertEqual([n["node"] for n in nodes if n["capture"]], ["/dev/video3"])
+    rec = vr.VideoRecorder(self.dir, backend="v4l2", scan_fn=lambda: nodes, log=lambda m: None)
+    self.assertEqual(rec.resolve()[:2], ("v4l2", "/dev/video3"))
+
+  def test_disk_pruning_and_full(self):
+    old_dir = self.dir / "video_sessions" / "20200101_000000"
+    old_dir.mkdir(parents=True)
+    old = time.time() - 3600
+    os.utime(old_dir, (old, old))
+    rec = vr.VideoRecorder(self.dir, segment_s=0.1, backend="synthetic", min_free_mb=1e12, log=lambda m: None)
+    rec.record_segment(vr.SyntheticCapture(), "synthetic", "synthetic", _Stopper())
+    self.assertFalse(old_dir.exists())
+    self.assertEqual(rec.status["status"], "disk_full")
+    self.assertEqual(rec.segments, 0)
+
+
+class _Stopper(threading.Event):
+  def wait(self, timeout=None):  # do not sleep in the disk-full back-off
+    return True
+
+
+class TestWebUi(unittest.TestCase):
+  @classmethod
+  def setUpClass(cls):
+    os.environ.pop("FSD_LIVE_STATE", None)
+    cls.tmp = tempfile.TemporaryDirectory()
+    cls.dir = Path(cls.tmp.name)
+    p = pc.MockPanda(9)
+    feed_panda(p, n_telem=8, n_steer=10)
+    d = md.MonitorDaemon(cls.dir, open_fn=lambda: pc.MockTransport(p), min_free_mb=0, log=lambda m: None)
+    d.connect()
+    cls.sid = d.session.id
+    for _ in range(10):
+      d.step()
+      time.sleep(0.01)
+    vr.VideoRecorder(cls.dir, segment_s=0.2, backend="synthetic", fps=20, min_free_mb=0,
+                     log=lambda m: None).run(threading.Event(), max_segments=1)
+    d.write_live()
+    d.disconnect()
+    cls.srv = web_ui.make_server(cls.dir, "127.0.0.1", 0)
+    cls.port = cls.srv.server_address[1]
+    threading.Thread(target=cls.srv.serve_forever, daemon=True).start()
+
+  @classmethod
+  def tearDownClass(cls):
+    cls.srv.shutdown()
+    cls.srv.server_close()
+    cls.tmp.cleanup()
+
+  def get(self, path, headers=None):
+    c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+    c.request("GET", path, headers=headers or {})
+    r = c.getresponse()
+    body = r.read()
+    c.close()
+    return r.status, dict(r.getheaders()), body
+
+  def test_index_is_self_contained(self):
+    code, h, body = self.get("/")
+    self.assertEqual(code, 200)
+    self.assertIn("text/html", h["Content-Type"])
+    html = body.decode()
+    self.assertIn("fsd-hybrid monitor", html)
+    for ext in ("http://", "https://", "//cdn", "@import", "<link"):
+      self.assertNotIn(ext, html.replace("http://localhost", ""))
+
+  def test_live_and_meta(self):
+    code, _, body = self.get("/api/live")
+    live = json.loads(body)
+    self.assertEqual(code, 200)
+    self.assertEqual(live["status"]["hw_type"], 9)
+    self.assertEqual(len(live["telemetry"]), 8)
+    self.assertEqual(live["video"]["status"], "stopped")
+    enums = json.loads(self.get("/api/meta")[2])["enums"]
+    self.assertEqual(enums["state"]["5"], "FAULT_BYPASS")
+
+  def test_sessions_and_series(self):
+    sessions = json.loads(self.get("/api/sessions")[2])
+    s = next(x for x in sessions if x["id"] == self.sid)
+    self.assertEqual((s["telemetry_rows"], s["steer_event_rows"], s["can_frames"]), (8, 10, 40))
+    self.assertEqual((s["hw_type"], s["video_clips"]), (9, 1))
+    t = json.loads(self.get(f"/api/sessions/{self.sid}/telemetry")[2])
+    self.assertEqual(t["rows"], 8)
+    self.assertEqual(t["columns"]["v_ego_mps"][0], 20.0)
+    self.assertEqual(len(json.loads(self.get(f"/api/sessions/{self.sid}/telemetry?max_points=4")[2])
+                         ["columns"]["seq"]), 4)
+    st = json.loads(self.get(f"/api/sessions/{self.sid}/status")[2])
+    self.assertTrue(st and st[0]["hw_type"] == 9 and "mono_ns" in st[0])
+    e = json.loads(self.get(f"/api/sessions/{self.sid}/steer_events")[2])
+    self.assertEqual(e["columns"]["dest_bus"][0], 0)
+    self.assertEqual(len(e["columns"]["mono_ns"]), 10)
+
+  def test_video_range_and_frames(self):
+    idx = json.loads(self.get(f"/api/sessions/{self.sid}/video_index")[2])
+    self.assertEqual(len(idx), 1)
+    url = f"/api/sessions/{self.sid}/video/{idx[0]['file']}"
+    code, h, full = self.get(url)
+    self.assertEqual((code, h["Accept-Ranges"], len(full)), (200, "bytes", idx[0]["bytes"]))
+    code, h, part = self.get(url, {"Range": "bytes=0-99"})
+    self.assertEqual((code, part, h["Content-Range"]), (206, full[:100], f"bytes 0-99/{len(full)}"))
+    code, _, tail = self.get(url, {"Range": "bytes=-10"})
+    self.assertEqual((code, tail), (206, full[-10:]))
+    self.assertEqual(self.get(url, {"Range": f"bytes={len(full)}-"})[0], 416)
+    code, h, jpeg = self.get(f"{url}?at_mono_ns={idx[0]['start_mono_ns']}")
+    self.assertEqual((code, h["Content-Type"], jpeg[:2]), (200, "image/jpeg", b"\xff\xd8"))
+    ts = struct.unpack("<2Q", (self.dir / "sessions" / self.sid / f"{idx[0]['file']}.ts").read_bytes()[:16])
+    self.assertNotEqual(jpeg, self.get(f"{url}?at_mono_ns={ts[1]}")[2])  # a different frame
+
+  def test_path_traversal_rejected(self):
+    for path in ("/api/sessions/../../etc/passwd/telemetry", "/api/sessions/..%2F..%2Fetc/telemetry",
+                 f"/api/sessions/{self.sid}/video/..%2Fsession.json", f"/api/sessions/{self.sid}/video/.hidden",
+                 f"/api/sessions/{self.sid}/video/%2Fetc%2Fpasswd", "/api/sessions/not_a_session/telemetry",
+                 "/etc/passwd", f"/api/sessions/{self.sid}/video/nope.avi"):
+      code = self.get(path)[0]
+      self.assertIn(code, (400, 404), path)
+
+
+# ------------------------------------------------------------------ 8. zero-dependency rule
+
+
+class TestZeroDependency(unittest.TestCase):
+  def test_no_openpilot_stack_references(self):
+    for p in sorted((ROOT / "host").rglob("*")):
+      if p.is_file() and p.suffix in (".py", ".sh", ".md"):
+        text = p.read_text().lower()
+        for word in ("opendbc", "cereal", "pandad"):
+          self.assertNotIn(word, text, p)
+        if p.suffix == ".py":
+          self.assertNotIn("openpilot", text, p)
+        else:  # deployment scripts may name /data/openpilot, never import from it
+          self.assertNotIn("pythonpath=/data/openpilot", text.replace(" ", ""), p)
+
+  def test_stdlib_only_imports(self):
+    allowed = set(sys.stdlib_module_names) | {"host"}
+    for p in sorted((ROOT / "host").glob("*.py")):
+      tree = ast.parse(p.read_text())
+      for node in ast.walk(tree):
+        mods = [a.name for a in node.names] if isinstance(node, ast.Import) else \
+          [node.module] if isinstance(node, ast.ImportFrom) and node.level == 0 else []
+        for m in mods:
+          self.assertIn(m.split(".")[0], allowed, f"{p.name}: import {m}")
+
+  def test_imports_without_site_packages(self):
+    mods = [f"host.{p.stem}" for p in sorted((ROOT / "host").glob("*.py")) if p.stem != "__init__"]
+    r = subprocess.run([sys.executable, "-S", "-E", "-c", "import sys; sys.path.insert(0, '.'); "
+                        + "; ".join(f"import {m}" for m in mods)], cwd=ROOT, capture_output=True, text=True,
+                       timeout=60)
+    self.assertEqual(r.returncode, 0, r.stderr)
+
+
+if __name__ == "__main__":
+  unittest.main()

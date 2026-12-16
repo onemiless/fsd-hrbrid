@@ -1,0 +1,611 @@
+"""Zero-dependency local dashboard + live/replay plotter for fsd-hybrid sessions (Python 3 stdlib only).
+
+  python3 -m host.web_ui [--data-dir /data/fsd-hybrid] [--host 0.0.0.0] [--port 8088]
+
+Serves one self-contained HTML page (no CDN, fonts or packages; works offline) and a JSON API:
+  GET /api/live                           latest status, recent telemetry/steer events, video status
+  GET /api/meta                           enum tables
+  GET /api/sessions                       recorded sessions
+  GET /api/sessions/<id>/telemetry        ?max_points=N (default 20000, stride-downsampled)
+  GET /api/sessions/<id>/steer_events     ?max_points=N
+  GET /api/sessions/<id>/status           2 Hz FsdFwStatusV1 snapshots (status.jsonl) ?max_points=N
+  GET /api/sessions/<id>/video_index      segment index (CLOCK_MONOTONIC)
+  GET /api/sessions/<id>/video/<file>     HTTP Range streaming; ?at_mono_ns=T returns the JPEG frame of
+                                          an MJPEG-in-AVI segment closest at or before T
+  GET /api/live_frame                     latest frame of the segment being recorded
+From a PC: `adb forward tcp:8088 tcp:8088`, then open http://localhost:8088/.
+"""
+
+import argparse
+import bisect
+import csv
+import json
+import math
+import os
+import re
+import struct
+import sys
+import threading
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, unquote, urlsplit
+
+from host import common, protocol
+from host.video_recorder import iter_avi_frames
+
+SESSION_RE = re.compile(r"^\d{8}_\d{6}(_\d{1,4})?$")
+FILE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
+CONTENT_TYPES = {".avi": "video/x-msvideo", ".mp4": "video/mp4", ".mkv": "video/x-matroska",
+                 ".mjpeg": "video/x-motion-jpeg", ".webm": "video/webm"}
+STREAM_CHUNK = 256 * 1024
+
+
+def _sanitize(o):
+  if isinstance(o, float):
+    return o if math.isfinite(o) else None
+  if isinstance(o, dict):
+    return {k: _sanitize(v) for k, v in o.items()}
+  if isinstance(o, (list, tuple)):
+    return [_sanitize(v) for v in o]
+  return o
+
+
+def json_bytes(obj):
+  try:
+    return json.dumps(obj, separators=(",", ":"), allow_nan=False, default=str).encode()
+  except ValueError:
+    return json.dumps(_sanitize(obj), separators=(",", ":"), default=str).encode()
+
+
+def _num(s):
+  try:
+    return int(s)
+  except ValueError:
+    try:
+      v = float(s)
+    except ValueError:
+      return s
+    return v if math.isfinite(v) else None
+
+
+def read_csv_columns(path, max_points=20000):
+  """CSV -> {"columns": {name: [values]}, "rows": n_total, "stride": k}."""
+  with open(path, newline="") as f:
+    rows = list(csv.reader(f))
+  if not rows:
+    return {"columns": {}, "rows": 0, "stride": 1}
+  header, body = rows[0], rows[1:]
+  stride = max(1, math.ceil(len(body) / max(1, max_points)))
+  picked = body[::stride]
+  cols = {name: [_num(r[i]) if i < len(r) else None for r in picked] for i, name in enumerate(header)}
+  return {"columns": cols, "rows": len(body), "stride": stride}
+
+
+def read_jsonl(path, max_points=20000):
+  try:
+    with open(path) as f:
+      lines = f.readlines()
+  except OSError:
+    return []
+  stride = max(1, math.ceil(len(lines) / max(1, max_points)))
+  out = []
+  for line in lines[::stride]:
+    try:
+      out.append(json.loads(line))
+    except ValueError:
+      pass  # a torn last line of a live session
+  return out
+
+
+class FrameCache:
+  """Frame offsets of AVI segments, rescanned when a file grows (live segment)."""
+
+  def __init__(self):
+    self.lock = threading.Lock()
+    self.cache = {}
+
+  def frames(self, path):
+    st = path.stat()
+    key = str(path)
+    with self.lock:
+      hit = self.cache.get(key)
+      if hit and hit[0] == (st.st_size, st.st_mtime_ns):
+        return hit[1]
+    with open(path, "rb") as f:
+      offs = list(iter_avi_frames(f))
+    with self.lock:
+      if len(self.cache) > 64:
+        self.cache.clear()
+      self.cache[key] = ((st.st_size, st.st_mtime_ns), offs)
+    return offs
+
+
+def read_frame_ts(path):
+  try:
+    data = path.read_bytes()
+  except OSError:
+    return None
+  n = len(data) // 8
+  return list(struct.unpack(f"<{n}Q", data[:n * 8]))
+
+
+class Dashboard:
+  def __init__(self, data_dir, live_fn=None):
+    self.data_dir = Path(data_dir)
+    self.live_fn = live_fn
+    self.frames = FrameCache()
+    self.count_cache = {}
+
+  # ---- sessions
+  def find_session(self, sid):
+    if not SESSION_RE.match(sid or ""):
+      return None
+    for sub in (common.SESSIONS_DIR, common.VIDEO_SESSIONS_DIR):
+      d = self.data_dir / sub / sid
+      if d.is_dir() and not d.is_symlink():
+        return d
+    return None
+
+  def _count_rows(self, path):
+    try:
+      st = path.stat()
+    except OSError:
+      return 0
+    key = (str(path), st.st_size, st.st_mtime_ns)
+    if key not in self.count_cache:
+      with open(path, "rb") as f:
+        n = sum(chunk.count(b"\n") for chunk in iter(lambda: f.read(1 << 20), b""))
+      self.count_cache[key] = max(0, n - 1)
+    return self.count_cache[key]
+
+  def video_index(self, d):
+    out = []
+    try:
+      with open(d / "video_index.jsonl") as f:
+        for line in f:
+          try:
+            e = json.loads(line)
+          except ValueError:
+            continue
+          if isinstance(e, dict) and FILE_RE.match(str(e.get("file", ""))):
+            out.append(e)
+    except OSError:
+      pass
+    return sorted(out, key=lambda e: e.get("start_mono_ns", 0))
+
+  def list_sessions(self):
+    out = []
+    active = common.read_active_session(self.data_dir)
+    for sub, kind in ((common.SESSIONS_DIR, "panda"), (common.VIDEO_SESSIONS_DIR, "video")):
+      root = self.data_dir / sub
+      if not root.is_dir():
+        continue
+      for d in root.iterdir():
+        if not d.is_dir() or not SESSION_RE.match(d.name):
+          continue
+        meta = common.read_json(d / "session.json", {}) or {}
+        vids = self.video_index(d)
+        start = meta.get("start_mono_ns") or (vids[0]["start_mono_ns"] if vids else None)
+        end = meta.get("end_mono_ns") or (vids[-1]["end_mono_ns"] if vids else None)
+        if vids and end is not None:
+          end = max(end, vids[-1].get("end_mono_ns", end))
+        out.append({
+          "id": d.name, "kind": kind, "active": active is not None and active.name == d.name,
+          "start_mono_ns": start, "end_mono_ns": end,
+          "start_wall_ns": meta.get("start_wall_ns") or (vids[0].get("start_wall_ns") if vids else None),
+          "duration_s": (end - start) / 1e9 if start and end else None,
+          "hw_type": meta.get("hw_type"), "hw_name": meta.get("hw_name"), "fw_version": meta.get("fw_version"),
+          "uid": meta.get("uid"),
+          "telemetry_rows": self._count_rows(d / "telemetry.csv"),
+          "steer_event_rows": self._count_rows(d / "steer_events.csv"),
+          "can_frames": max(0, ((d / "can.canlog").stat().st_size - 8) // 16) if (d / "can.canlog").exists() else 0,
+          "video_clips": len(vids), "video_frames": sum(int(v.get("frames", 0)) for v in vids),
+        })
+    return sorted(out, key=lambda s: s["id"], reverse=True)
+
+  # ---- live
+  def live(self):
+    if self.live_fn is not None:
+      state = self.live_fn()
+    else:
+      state = common.read_json(common.live_state_path(self.data_dir), None) or {"connected": False,
+                                                                                "stale": True}
+    state = dict(state)
+    state["video"] = common.read_json(self.data_dir / common.VIDEO_STATUS_FILE, None)
+    return state
+
+  def live_frame_path(self):
+    st = common.read_json(self.data_dir / common.VIDEO_STATUS_FILE, None) or {}
+    if st.get("status") != "recording" or not FILE_RE.match(str(st.get("file", ""))):
+      return None
+    d = Path(str(st.get("session_dir", ""))).resolve()
+    roots = [(self.data_dir / s).resolve() for s in (common.SESSIONS_DIR, common.VIDEO_SESSIONS_DIR)]
+    if d.parent not in roots or not SESSION_RE.match(d.name):
+      return None
+    p = d / st["file"]
+    return p if p.suffix == ".avi" and p.is_file() else None
+
+  def frame_at(self, path, index_entry, at_mono_ns):
+    """JPEG bytes of the frame shown at at_mono_ns (None = last frame)."""
+    offs = self.frames.frames(path)
+    if not offs:
+      return None
+    k = len(offs) - 1
+    if at_mono_ns is not None:
+      ts = read_frame_ts(path.with_name(path.name + ".ts"))
+      if ts:
+        k = bisect.bisect_right(ts, at_mono_ns) - 1
+      elif index_entry and index_entry.get("end_mono_ns", 0) > index_entry.get("start_mono_ns", 0):
+        s, e = index_entry["start_mono_ns"], index_entry["end_mono_ns"]
+        k = round((at_mono_ns - s) / (e - s) * (len(offs) - 1))
+      k = max(0, min(k, len(offs) - 1))
+    off, n = offs[k]
+    with open(path, "rb") as f:
+      f.seek(off)
+      return f.read(n)
+
+
+class Handler(BaseHTTPRequestHandler):
+  server_version = "fsd-hybrid-webui/1"
+  dash = None  # set by make_server
+
+  def log_message(self, fmt, *args):
+    pass
+
+  def _send(self, code, body, ctype="application/json", extra=None):
+    self.send_response(code)
+    self.send_header("Content-Type", ctype)
+    self.send_header("Content-Length", str(len(body)))
+    self.send_header("Cache-Control", "no-store")
+    for k, v in (extra or {}).items():
+      self.send_header(k, v)
+    self.end_headers()
+    if self.command != "HEAD":
+      self.wfile.write(body)
+
+  def _json(self, obj, code=200):
+    self._send(code, json_bytes(obj))
+
+  def _err(self, code, msg):
+    self._json({"error": msg}, code)
+
+  def do_HEAD(self):
+    self.do_GET()
+
+  def do_GET(self):
+    try:
+      self._route()
+    except (BrokenPipeError, ConnectionResetError):
+      pass
+    except Exception as e:  # noqa: BLE001 - never take the server down
+      try:
+        self._err(500, f"{type(e).__name__}: {e}")
+      except OSError:
+        pass
+
+  def _route(self):
+    url = urlsplit(self.path)
+    raw = url.path
+    if ".." in unquote(raw) or "\\" in unquote(raw):
+      return self._err(400, "bad path")
+    parts = [unquote(p) for p in raw.split("/") if p]
+    q = parse_qs(url.query)
+    dash = self.dash
+    if not parts:
+      return self._send(200, INDEX_HTML.encode(), "text/html; charset=utf-8")
+    if parts[0] != "api":
+      return self._err(404, "not found")
+    if parts[1:] == ["live"]:
+      return self._json(dash.live())
+    if parts[1:] == ["meta"]:
+      return self._json({"enums": {k: {str(n): v for n, v in t.items()} for k, t in protocol.ENUMS.items()}})
+    if parts[1:] == ["sessions"]:
+      return self._json(dash.list_sessions())
+    if parts[1:] == ["live_frame"]:
+      p = dash.live_frame_path()
+      jpeg = dash.frame_at(p, None, None) if p else None
+      return self._send(200, jpeg, "image/jpeg") if jpeg else self._err(404, "no live frame")
+    if len(parts) < 4 or parts[1] != "sessions":
+      return self._err(404, "not found")
+    d = dash.find_session(parts[2])
+    if d is None:
+      return self._err(404, "no such session")
+    what = parts[3]
+    max_points = int(q.get("max_points", ["20000"])[0] or 20000)
+    if what in ("telemetry", "steer_events") and len(parts) == 4:
+      path = d / f"{what}.csv"
+      if not path.exists():
+        return self._json({"columns": {}, "rows": 0, "stride": 1})
+      return self._json(read_csv_columns(path, max_points))
+    if what == "status" and len(parts) == 4:
+      return self._json(read_jsonl(d / "status.jsonl", max_points))
+    if what == "video_index" and len(parts) == 4:
+      return self._json(dash.video_index(d))
+    if what == "video" and len(parts) == 5:
+      name = parts[4]
+      if not FILE_RE.match(name):
+        return self._err(400, "bad file name")
+      path = d / name
+      if not path.is_file() or path.resolve().parent != d.resolve():
+        return self._err(404, "no such file")
+      if "at_mono_ns" in q:
+        entry = next((e for e in dash.video_index(d) if e["file"] == name), None)
+        jpeg = dash.frame_at(path, entry, int(q["at_mono_ns"][0])) if path.suffix == ".avi" else None
+        return self._send(200, jpeg, "image/jpeg") if jpeg else self._err(404, "no frame")
+      return self._stream(path)
+    return self._err(404, "not found")
+
+  def _stream(self, path):
+    size = path.stat().st_size
+    ctype = CONTENT_TYPES.get(path.suffix.lower(), "application/octet-stream")
+    start, end, code = 0, size - 1, 200
+    rng = self.headers.get("Range")
+    if rng:
+      m = re.match(r"^bytes=(\d*)-(\d*)$", rng.strip())
+      if not m or (m.group(1) == "" and m.group(2) == ""):
+        return self._send(416, b"", ctype, {"Content-Range": f"bytes */{size}"})
+      if m.group(1) == "":
+        start = max(0, size - int(m.group(2)))
+      else:
+        start = int(m.group(1))
+        end = min(int(m.group(2)), size - 1) if m.group(2) else size - 1
+      if start >= size or start > end:
+        return self._send(416, b"", ctype, {"Content-Range": f"bytes */{size}"})
+      code = 206
+    self.send_response(code)
+    self.send_header("Content-Type", ctype)
+    self.send_header("Accept-Ranges", "bytes")
+    self.send_header("Content-Length", str(end - start + 1))
+    if code == 206:
+      self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+    self.end_headers()
+    if self.command == "HEAD":
+      return
+    with open(path, "rb") as f:
+      f.seek(start)
+      left = end - start + 1
+      while left > 0:
+        chunk = f.read(min(STREAM_CHUNK, left))
+        if not chunk:
+          break
+        self.wfile.write(chunk)
+        left -= len(chunk)
+
+
+def make_server(data_dir, host="0.0.0.0", port=8088, live_fn=None):
+  handler = type("BoundHandler", (Handler,), {"dash": Dashboard(data_dir, live_fn)})
+  srv = ThreadingHTTPServer((host, port), handler)
+  srv.daemon_threads = True
+  return srv
+
+
+def main(argv=None):
+  ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+  ap.add_argument("--data-dir", default="/data/fsd-hybrid")
+  ap.add_argument("--host", default="0.0.0.0")
+  ap.add_argument("--port", type=int, default=8088)
+  args = ap.parse_args(argv)
+  Path(args.data_dir).mkdir(parents=True, exist_ok=True)
+  srv = make_server(args.data_dir, args.host, args.port)
+  print(f"web_ui: http://{args.host}:{args.port}/ (data {args.data_dir})", flush=True)
+  try:
+    srv.serve_forever()
+  except KeyboardInterrupt:
+    pass
+  return 0
+
+
+INDEX_HTML = r"""<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>fsd-hybrid monitor</title>
+<style>
+:root{color-scheme:dark;--bg:#111;--surface:#191919;--line:#2c2c2c;--grid:#262626;--text:#efefef;--muted:#9c9c9c;
+--s1:#338ced;--s2:#e76624;--s3:#00a888;--s4:#d28e05;--s5:#e24d8b;--s6:#0aac23;--s7:#9887ef;--s8:#eb6263;
+--good:#0aac23;--warn:#fbb315;--serious:#f18a59;--crit:#dc3c3d}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:13px/1.4 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+header{display:flex;gap:12px;align-items:center;padding:8px 14px;background:var(--surface);border-bottom:1px solid var(--line);flex-wrap:wrap}
+h1{font-size:15px;margin:0 8px 0 0;font-weight:600}
+button,select{background:#222;color:var(--text);border:1px solid #3a3a3a;border-radius:6px;padding:4px 10px;font:inherit;cursor:pointer}
+button.on{background:#1b64be;border-color:#338ced}button:focus-visible,select:focus-visible{outline:2px solid var(--s1);outline-offset:1px}
+#bar{display:flex;flex-wrap:wrap;gap:6px;padding:8px 14px;border-bottom:1px solid var(--line);background:#151515}
+.b{display:inline-flex;gap:5px;align-items:center;padding:2px 8px;border-radius:10px;background:#222;border:1px solid #333;white-space:nowrap}
+.b .k{color:var(--muted)}.b.good{border-color:var(--good)}.b.warn{border-color:var(--warn)}.b.crit{border-color:var(--crit);background:#2a1515}
+.b.good::before,.b.warn::before,.b.crit::before{content:"";width:7px;height:7px;border-radius:50%}
+.b.good::before{background:var(--good)}.b.warn::before{background:var(--warn)}.b.crit::before{background:var(--crit)}
+main{display:grid;grid-template-columns:minmax(0,1fr) 420px;gap:12px;padding:12px 14px}
+@media(max-width:1100px){main{grid-template-columns:1fr}}
+.card{background:var(--surface);border:1px solid var(--line);border-radius:8px;padding:8px 10px;margin-bottom:12px}
+.card h2{font-size:12px;font-weight:600;margin:0 0 4px;color:var(--text)}
+.legend{display:flex;flex-wrap:wrap;gap:4px 12px;font-size:12px;color:var(--text);margin-bottom:4px}
+.legend span{cursor:pointer;user-select:none}.legend span.off{opacity:.35}
+.legend i{display:inline-block;width:12px;height:3px;border-radius:2px;margin-right:5px;vertical-align:middle}
+.legend b{font-weight:500;color:var(--muted);margin-left:4px;font-variant-numeric:tabular-nums}
+canvas{display:block;width:100%;touch-action:none}
+#video img,#video video{width:100%;background:#000;border-radius:6px;min-height:120px;display:block}
+#vmsg{color:var(--muted);font-size:12px;margin-top:4px;white-space:pre-wrap}
+table{border-collapse:collapse;width:100%;font-size:12px;font-variant-numeric:tabular-nums}
+td,th{padding:2px 6px;border-bottom:1px solid #262626;text-align:left}th{color:var(--muted);font-weight:500}
+.muted{color:var(--muted)}#hint{color:var(--muted);font-size:12px}
+#ctl{display:flex;gap:8px;align-items:center;margin-top:6px}#ctl input{flex:1}
+</style></head><body>
+<header><h1>fsd-hybrid monitor</h1>
+<button id="mLive" class="on">Live</button><button id="mReplay">Session replay</button>
+<select id="sess" hidden aria-label="Session"></select>
+<span id="hint">Wheel = zoom · drag = pan · double-click = reset · click = move cursor</span></header>
+<div id="bar" aria-live="polite"></div>
+<main><section id="charts"></section>
+<aside>
+<div class="card" id="video"><h2>Video</h2><img id="vimg" alt="video frame" hidden><video id="vvid" muted playsinline hidden></video>
+<div id="ctl"><button id="play">Play</button><input id="scrub" type="range" min="0" max="1000" value="0" aria-label="Timeline"><span id="tlab" class="muted">-</span></div>
+<div id="vmsg"></div></div>
+<div class="card"><h2>Detected ADAS / vehicle signals (at cursor)</h2><table id="sig"></table></div>
+<div class="card" id="cancard"><h2>Live CAN summary</h2><table id="can"></table></div>
+</aside></main>
+<script>
+"use strict";
+const $=id=>document.getElementById(id);
+const COL=["--s1","--s2","--s3","--s4","--s5","--s6","--s7","--s8"].map(v=>getComputedStyle(document.documentElement).getPropertyValue(v).trim());
+let ENUMS={};
+const CHARTS=[
+ {id:"lat",title:"Lateral: steering angle (deg)",series:[["fsd_angle_deg","FSD command"],["out_angle_deg","Output"],["meas_angle_deg","Measured"],["override_angle_deg","Override"]],guards:true},
+ {id:"trq",title:"Lateral: driver torque (Nm)",series:[["driver_torque_nm","Driver torque"]]},
+ {id:"spd",title:"Longitudinal: speed (km/h)",series:[["v_ego_kph","v_ego"],["v_esp_kph","v_esp"],["das_set_speed_kph","DAS set speed"],["fused_speed_limit_kph","Fused speed limit"]]},
+ {id:"acc",title:"Longitudinal: DAS accel limits (m/s²)",series:[["das_accel_min_mps2","Accel min"],["das_accel_max_mps2","Accel max"]]},
+ {id:"ped",title:"Longitudinal: accelerator pedal (%)",series:[["accel_pedal_pct","Pedal"]]},
+];
+const LANES=[["state","Hybrid state","state"],["guard_reason","Guard (0x488)","guard_reason"],["das_autopilot_state","DAS autopilot","das_autopilot_state"],
+ ["das_alc_state","DAS ALC",null],["das_acc_state","DAS ACC",null],["das_aeb_event","DAS AEB event",null],["das_hands_on_state","DAS hands-on",null],
+ ["epas_hands_on_level","EPAS hands-on lvl",null],["epas_eac_status","EPAS EAC status","epas_eac_status"],["epas_eac_error","EPAS EAC error",null],
+ ["gear","Gear","gear"],["steer_ctrl_type","Steer ctrl type","steer_ctrl_type"],["blinkers","Blinkers","blinkers"],["blindspot","Blindspot","blindspot"],
+ ["f_brake","Brake",null],["f_gas","Gas",null],["f_standstill","Standstill",null],["f_aeb","AEB active",null],["f_relay","Relay intercept",null],["f_mod","0x488 modified",null]];
+const FLAGS={f_relay:0,f_brake:2,f_gas:3,f_standstill:4,f_aeb:5,f_mod:9};
+const S={mode:"live",t:null,st:null,view:null,cursor:null,session:null,vidx:[],playing:false,liveT:[],liveS:[]};
+
+function name(table,v){if(v==null)return"-";if(table==="blinkers")return["off","L","R","L+R"][v&3];
+ if(table==="blindspot")return v?`L${v&3}/R${(v>>2)&3}`:"none";const t=table&&ENUMS[table];return t&&t[v]!=null?t[v]:String(v)}
+function derive(c){const n=(c.mono_ns||[]).length,k=x=>x==null?null:x*3.6;
+ c.v_ego_kph=(c.v_ego_mps||[]).map(k);c.v_esp_kph=(c.v_esp_mps||[]).map(k);
+ c.accel_pedal_pct=(c.accel_pedal_pos_pct||[]).map(v=>v===255?null:v);
+ for(const[f,b]of Object.entries(FLAGS))c[f]=(c.flags||[]).map(v=>v==null?null:(v>>b)&1);
+ c.x=(c.mono_ns||[]).map(v=>v/1e9);return n}
+function rowsToCols(rows){const c={};if(!rows.length)return c;for(const k of Object.keys(rows[0]))c[k]=rows.map(r=>r[k]);return c}
+
+// ---------- charts
+function mkCard(title){const d=document.createElement("div");d.className="card";d.innerHTML=`<h2>${title}</h2><div class="legend"></div><canvas></canvas>`;$("charts").appendChild(d);return d}
+class Chart{constructor(cfg){this.cfg=cfg;this.el=mkCard(cfg.title);this.cv=this.el.querySelector("canvas");this.lg=this.el.querySelector(".legend");
+ this.hidden=new Set();this.h=cfg.lanes?LANES.length*17+22:170;this.cv.style.height=this.h+"px";
+ if(!cfg.lanes){this.lg.innerHTML=cfg.series.map((s,i)=>`<span data-k="${s[0]}" role="button" tabindex="0"><i style="background:${COL[i]}"></i>${s[1]}<b></b></span>`).join("");
+  this.lg.querySelectorAll("span").forEach(sp=>{const t=()=>{const k=sp.dataset.k;this.hidden.has(k)?this.hidden.delete(k):this.hidden.add(k);sp.classList.toggle("off");drawAll()};
+   sp.onclick=t;sp.onkeydown=e=>{if(e.key==="Enter"||e.key===" "){e.preventDefault();t()}}})}else this.lg.remove();
+ bindPointer(this)}
+ get pad(){return{l:this.cfg.lanes?118:48,r:10,t:6,b:18}}
+ draw(){const cv=this.cv,dpr=devicePixelRatio||1,W=cv.clientWidth,H=this.h;if(!W)return;cv.width=W*dpr;cv.height=H*dpr;
+  const g=cv.getContext("2d");g.setTransform(dpr,0,0,dpr,0,0);g.clearRect(0,0,W,H);const p=this.pad,v=S.view;if(!v)return;
+  const X=t=>p.l+(t-v[0])/(v[1]-v[0])*(W-p.l-p.r);this.X=X;g.font="11px system-ui,sans-serif";
+  this.cfg.lanes?this.drawLanes(g,X,W,H,p):this.drawLines(g,X,W,H,p);
+  g.fillStyle="#9c9c9c";g.textAlign="center";const step=niceStep((v[1]-v[0])/Math.max(2,(W-p.l)/90));
+  const t0=S.t0||0;for(let t=Math.ceil((v[0]-t0)/step)*step+t0;t<=v[1];t+=step){g.fillText(fmtT(t-t0),X(t),H-4)}
+  if(S.cursor!=null&&S.cursor>=v[0]&&S.cursor<=v[1]){g.strokeStyle="#efefef";g.lineWidth=1;g.beginPath();g.moveTo(X(S.cursor)+.5,p.t);g.lineTo(X(S.cursor)+.5,H-p.b);g.stroke()}}
+ drawLines(g,X,W,H,p){const c=S.tc,v=S.view;let lo=Infinity,hi=-Infinity;const xs=c&&c.x||[];
+  const i0=Math.max(0,lb(xs,v[0])-1),i1=Math.min(xs.length,lb(xs,v[1])+1);
+  for(const[k]of this.cfg.series){if(this.hidden.has(k))continue;const a=c&&c[k]||[];for(let i=i0;i<i1;i++){const y=a[i];if(y!=null){if(y<lo)lo=y;if(y>hi)hi=y}}}
+  if(!isFinite(lo)){lo=-1;hi=1}if(hi-lo<1e-6){lo-=1;hi+=1}const m=(hi-lo)*.08;lo-=m;hi+=m;
+  const Y=y=>p.t+(hi-y)/(hi-lo)*(H-p.t-p.b);g.strokeStyle="#262626";g.fillStyle="#9c9c9c";g.textAlign="right";g.lineWidth=1;
+  const st=niceStep((hi-lo)/4);for(let y=Math.ceil(lo/st)*st;y<=hi;y+=st){g.beginPath();g.moveTo(p.l,Y(y)+.5);g.lineTo(W-p.r,Y(y)+.5);g.stroke();g.fillText(+y.toFixed(3),p.l-4,Y(y)+4)}
+  if(this.cfg.guards&&S.sc&&S.sc.x){const sx=S.sc.x,gr=S.sc.guard_reason||[];g.fillStyle="#dc3c3d";
+   for(let i=Math.max(0,lb(sx,v[0])),n=lb(sx,v[1]);i<n;i++){const r=gr[i];if(r&&r!==10)g.fillRect(X(sx[i])-1,H-p.b-6,2,6)}}
+  this.cfg.series.forEach(([k],si)=>{if(this.hidden.has(k))return;const a=c&&c[k]||[];g.strokeStyle=COL[si];g.lineWidth=2;g.lineJoin="round";g.beginPath();let pen=false;
+   const step=Math.max(1,Math.floor((i1-i0)/(W*2)));
+   for(let i=i0;i<i1;i+=step){const y=a[i];if(y==null){pen=false;continue}const px=X(xs[i]),py=Y(y);pen?g.lineTo(px,py):g.moveTo(px,py);pen=true}g.stroke()})}
+ drawLanes(g,X,W,H,p){const v=S.view;LANES.forEach(([k,label,table],li)=>{const src=k==="guard_reason"?S.sc:S.tc;const y=p.t+li*17;
+  g.fillStyle="#efefef";g.textAlign="right";g.fillText(label,p.l-6,y+12);if(!src||!src.x)return;const xs=src.x,a=src[k]||[];
+  let i=Math.max(0,lb(xs,v[0])-1);const n=Math.min(xs.length,lb(xs,v[1])+1);
+  while(i<n){let j=i;while(j+1<n&&a[j+1]===a[i])j++;const x0=Math.max(p.l,X(xs[i])),x1=Math.min(W-p.r,j+1<xs.length?X(xs[j+1]):X(xs[j]));
+   const val=a[i];if(val!=null&&x1>x0){const flag=k.startsWith("f_");if(!(flag&&!val)){g.fillStyle=flag?COL[0]:laneColor(val);g.fillRect(x0,y+2,Math.max(1,x1-x0-2),13);
+    const t=flag?"":name(table,val);if(t&&x1-x0>g.measureText(t).width+8){g.fillStyle="#111";g.textAlign="left";g.fillText(t,x0+4,y+12)}}}i=j+1}})}}
+function laneColor(v){return COL[((v%8)+8)%8]}
+function lb(a,x){let lo=0,hi=a.length;while(lo<hi){const m=(lo+hi)>>1;a[m]<x?lo=m+1:hi=m}return lo}
+function niceStep(r){const p=Math.pow(10,Math.floor(Math.log10(r||1))),f=r/p;return(f<1.5?1:f<3?2:f<7?5:10)*p}
+function fmtT(s){if(S.mode==="live")return s.toFixed(Math.abs(s)<10?1:0)+"s";const m=Math.floor(s/60);return m?`${m}:${String((s%60).toFixed(0)).padStart(2,"0")}`:s.toFixed(1)+"s"}
+function bindPointer(ch){const cv=ch.cv;let drag=null;
+ cv.onwheel=e=>{if(!S.view)return;e.preventDefault();const r=cv.getBoundingClientRect(),p=ch.pad,f=(e.clientX-r.left-p.l)/(r.width-p.l-p.r),v=S.view,
+  span=(v[1]-v[0])*(e.deltaY>0?1.25:0.8),c=v[0]+f*(v[1]-v[0]);S.view=[c-f*span,c+(1-f)*span];S.follow=false;drawAll()};
+ cv.onpointerdown=e=>{drag={x:e.clientX,v:S.view,moved:false};cv.setPointerCapture(e.pointerId)};
+ cv.onpointermove=e=>{const r=cv.getBoundingClientRect(),p=ch.pad,v=S.view;if(!v)return;const t=v[0]+(e.clientX-r.left-p.l)/(r.width-p.l-p.r)*(v[1]-v[0]);
+  if(drag){const dx=e.clientX-drag.x;if(Math.abs(dx)>3)drag.moved=true;if(drag.moved){const dt=dx/(r.width-p.l-p.r)*(drag.v[1]-drag.v[0]);S.view=[drag.v[0]-dt,drag.v[1]-dt];S.follow=false;drawAll()}}
+  else hover(t)};
+ cv.onpointerup=e=>{const r=cv.getBoundingClientRect(),p=ch.pad,v=S.view;if(drag&&!drag.moved&&v){setCursor(v[0]+(e.clientX-r.left-p.l)/(r.width-p.l-p.r)*(v[1]-v[0]))}drag=null};
+ cv.ondblclick=()=>{S.follow=true;fitView();drawAll()}}
+function hover(t){for(const ch of CH){if(ch.cfg.lanes)continue;const c=S.tc;if(!c||!c.x)continue;const i=Math.min(c.x.length-1,Math.max(0,lb(c.x,t)));
+ ch.lg.querySelectorAll("span").forEach(sp=>{const a=c[sp.dataset.k]||[],y=a[i];sp.querySelector("b").textContent=y==null?"-":(+y).toFixed(2)})}}
+let CH=[];
+function drawAll(){for(const c of CH)c.draw();updateSignals();updateScrub();if(S.mode==="replay"&&S.session)replayBar()}
+function replayBar(){const R=S.stRows||[];let i=-1;if(S.cursor!=null){let lo=0,hi=R.length;while(lo<hi){const m=(lo+hi)>>1;R[m].mono_ns/1e9<=S.cursor?lo=m+1:hi=m}i=lo-1}
+ renderBar(i>=0?R[i]:null,S.sessBadges,i>0?R[i-1]:null)}
+function fitView(){const xs=(S.tc&&S.tc.x)||[],ss=(S.sc&&S.sc.x)||[];if(S.mode==="live"){const last=Math.max(xs[xs.length-1]||0,ss[ss.length-1]||0,S.liveNow||0);S.view=[last-60,last];return}
+ const lo=S.bounds?S.bounds[0]:Math.min(xs[0]??Infinity,ss[0]??Infinity),hi=S.bounds?S.bounds[1]:Math.max(xs[xs.length-1]??-Infinity,ss[ss.length-1]??-Infinity);S.view=isFinite(lo)&&hi>lo?[lo,hi]:[0,1]}
+function setCursor(t){S.cursor=t;drawAll();showVideo()}
+
+// ---------- side panels
+function updateSignals(){const c=S.tc;if(!c||!c.x||!c.x.length){$("sig").innerHTML='<tr><td class="muted">no telemetry</td></tr>';return}
+ const t=S.cursor??c.x[c.x.length-1],i=Math.max(0,Math.min(c.x.length-1,lb(c.x,t+1e-9)-1)),g=k=>(c[k]||[])[i];
+ const rows=[["Hybrid state",name("state",g("state"))],["Steer protocol",name("steer_proto",g("steer_proto"))],["Steer ctrl type",name("steer_ctrl_type",g("steer_ctrl_type"))],
+  ["DAS autopilot",name("das_autopilot_state",g("das_autopilot_state"))],["DAS ALC / ACC",`${g("das_alc_state")} / ${g("das_acc_state")}`],["DAS AEB event",g("das_aeb_event")],
+  ["EPAS EAC status / error",`${name("epas_eac_status",g("epas_eac_status"))} / ${g("epas_eac_error")}`],["EPAS hands-on level",g("epas_hands_on_level")],
+  ["Gear",name("gear",g("gear"))],["Blinkers",name("blinkers",g("blinkers"))],["Blindspot",name("blindspot",g("blindspot"))],["Fused speed limit",`${g("fused_speed_limit_kph")} km/h`],
+  ["v_ego / v_esp",`${fx(g("v_ego_kph"))} / ${fx(g("v_esp_kph"))} km/h`],["Pedal",g("accel_pedal_pct")==null?"SNA":g("accel_pedal_pct")+" %"],
+  ["Faults",bits(g("fault_mask"),"fault_bits")||"none"],["Flags",bits(g("flags"),"tflags")||"none"]];
+ $("sig").innerHTML=rows.map(([k,v])=>`<tr><th>${k}</th><td>${esc(v)}</td></tr>`).join("")}
+function fx(v){return v==null?"-":(+v).toFixed(1)}
+function bits(m,t){if(m==null)return"";const tb=ENUMS[t]||{};return Object.keys(tb).filter(b=>m&(1<<b)).map(b=>tb[b]).join(", ")}
+function esc(s){return String(s).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]))}
+function badge(k,v,cls){return`<span class="b ${cls||""}"><span class="k">${k}</span>${esc(v)}</span>`}
+function renderBar(st,extra,ps){const b=[];if(!st){$("bar").innerHTML=(S.mode==="live"?badge("Panda","disconnected","warn"):"")+(extra||"");return}
+ const sc={0:"warn",1:"warn",2:"good",3:"good",4:"good",5:"crit"}[st.state];b.push(badge("State",name("state",st.state),sc));
+ b.push(badge("HW",name("hw_type",st.hw_type)));b.push(badge("Steer proto",name("steer_proto",st.steer_proto)));
+ const f=bits(st.fault_mask,"fault_bits");b.push(badge("Faults",f||"none",f?"crit":"good"));
+ b.push(badge("Relay",st.relay_driven?"driven (split)":"released"));b.push(badge("Harness",name("harness_status",st.harness_status)));
+ b.push(badge("Voltage",(st.voltage_mv/1000).toFixed(2)+" V"));b.push(badge("Uptime",fmtDur(st.uptime_s)));
+ const dt=ps?(st.mono_ns-ps.mono_ns)/1e9:0;let rates=`rx ${st.can_rx_cnt.join("/")} total`;
+ if(ps&&dt>0&&st.uptime_s>=ps.uptime_s){const r=k=>st[k].map((v,i)=>Math.max(0,(v-ps[k][i])/dt).toFixed(0)).join("/");rates=`rx ${r("can_rx_cnt")} · fwd ${r("can_fwd_cnt")} fps`}
+ b.push(badge("CAN b0/b1/b2",rates));b.push(badge("Host rejected",st.host_rejected_cnt,st.host_rejected_cnt?"warn":""));
+ b.push(badge("Mirror drops",st.rx_overflow_cnt,st.rx_overflow_cnt?"warn":""));$("bar").innerHTML=b.join("")+(extra||"")}
+function fmtDur(s){const h=Math.floor(s/3600),m=Math.floor(s%3600/60);return h?`${h}h${m}m`:`${m}m${s%60}s`}
+function videoBadge(v){if(!v)return badge("Video","recorder not running","warn");const ok=v.status==="recording";
+ return badge("Video",v.status.replace(/_/g," "),ok?"good":"warn")}
+
+// ---------- video
+let vBusy=false,vWant=null;
+function segAt(t){const ns=t*1e9;let best=null;for(const e of S.vidx){if(e.start_mono_ns<=ns+5e8&&ns<=e.end_mono_ns+5e8)best=e}return best}
+function showVideo(){if(S.mode==="live")return;const t=S.cursor;const e=t==null?null:segAt(t);const img=$("vimg"),vid=$("vvid");
+ if(!S.vidx.length){$("vmsg").textContent="No video in this session.";img.hidden=vid.hidden=true;return}
+ if(!e){$("vmsg").textContent="No video at the cursor time.";return}
+ const url=`/api/sessions/${S.session}/video/${encodeURIComponent(e.file)}`;$("vmsg").textContent=`${e.file} · ${e.backend} ${e.width}x${e.height}@${(+e.fps).toFixed(0)} · ${e.device}`;
+ if(e.file.endsWith(".avi")){vid.hidden=true;img.hidden=false;vWant=`${url}?at_mono_ns=${Math.round(t*1e9)}`;pump()}
+ else{img.hidden=true;vid.hidden=false;if(!vid.src.endsWith(url))vid.src=url;const o=(t*1e9-e.start_mono_ns)/1e9;if(Math.abs(vid.currentTime-o)>0.3)vid.currentTime=Math.max(0,o)}}
+function pump(){if(vBusy||!vWant)return;const u=vWant;vWant=null;vBusy=true;const im=new Image();
+ im.onload=im.onerror=()=>{if(im.complete&&im.naturalWidth)$("vimg").src=im.src;vBusy=false;pump()};im.src=u}
+$("play").onclick=()=>{S.playing=!S.playing;$("play").textContent=S.playing?"Pause":"Play";$("play").classList.toggle("on",S.playing);if(S.playing){if(S.cursor==null||!S.bounds||S.cursor>=S.bounds[1])S.cursor=S.bounds?S.bounds[0]:0;S.lastF=performance.now();requestAnimationFrame(tick)}};
+function tick(now){if(!S.playing||S.mode!=="replay")return;S.cursor+=(now-S.lastF)/1000;S.lastF=now;if(S.bounds&&S.cursor>=S.bounds[1]){S.cursor=S.bounds[1];$("play").click()}
+ const v=S.view;if(v&&(S.cursor>v[1]||S.cursor<v[0])){const w=v[1]-v[0];S.view=[S.cursor-w*.1,S.cursor+w*.9]}drawAll();showVideo();requestAnimationFrame(tick)}
+$("scrub").oninput=e=>{if(!S.bounds)return;setCursor(S.bounds[0]+(S.bounds[1]-S.bounds[0])*e.target.value/1000)};
+function updateScrub(){const b=S.bounds;if(S.mode!=="replay"||!b||S.cursor==null){$("tlab").textContent="-";return}$("scrub").value=Math.round((S.cursor-b[0])/(b[1]-b[0])*1000);$("tlab").textContent=fmtT(S.cursor-S.t0)}
+
+// ---------- live / replay
+async function getJSON(u){const r=await fetch(u);if(!r.ok)throw new Error(`${u}: ${r.status}`);return r.json()}
+function merge(buf,rows,keep){const last=buf.length?buf[buf.length-1].mono_ns:-1;for(const r of rows||[])if(r.mono_ns>last)buf.push(r);
+ const cut=(buf.length?buf[buf.length-1].mono_ns:0)-keep*1e9;while(buf.length&&buf[0].mono_ns<cut)buf.shift()}
+async function pollLive(){if(S.mode!=="live")return;try{const L=await getJSON("/api/live");if(S.mode!=="live")return;
+  merge(S.liveT,L.telemetry,60);merge(S.liveS,L.steer_events,60);S.tc=rowsToCols(S.liveT);derive(S.tc);S.sc=rowsToCols(S.liveS);derive(S.sc);
+  S.liveNow=L.mono_ns/1e9;S.t0=S.liveNow;S.cursor=null;if(S.follow!==false)fitView();
+  if(L.status){if(!S.prevSt||L.status.mono_ns!==S.prevSt.mono_ns){S.barPrev=S.prevSt;S.prevSt=L.status}renderBar(L.status,videoBadge(L.video),S.barPrev)}else renderBar(null,videoBadge(L.video)+badge("Link",L.connected?"connected":"waiting for Panda","warn"));
+  liveVideo(L.video);liveCan(L.can_summary);drawAll()}catch(e){renderBar(null,badge("Web API",e.message,"crit"))}
+ setTimeout(pollLive,1000)}
+function liveVideo(v){const img=$("vimg");$("vvid").hidden=true;
+ if(v&&v.status==="recording"){img.hidden=false;vWant="/api/live_frame?_="+Date.now();pump();$("vmsg").textContent=`${v.backend} ${v.device||""} → ${v.file||""}`}
+ else{img.hidden=true;$("vmsg").textContent=v?`Recorder: ${v.status}${v.detail?"\n"+v.detail:""}${v.nodes&&v.nodes.length?"\nV4L2 nodes: "+v.nodes.map(n=>`${n.node} (${n.name})`).join(", "):""}`:"Video recorder is not running."}}
+function liveCan(cs){if(!cs){$("can").innerHTML="";return}const m=(cs.messages||[]).slice().sort((a,b)=>b.hz-a.hz).slice(0,40);
+ $("can").innerHTML="<tr><th>Bus</th><th>Addr</th><th>Hz</th><th>Count</th><th>Data</th></tr>"+m.map(r=>`<tr><td>${r.bus}</td><td>0x${r.addr.toString(16).toUpperCase()}</td><td>${r.hz}</td><td>${r.count}</td><td>${r.data}</td></tr>`).join("")}
+async function loadSessions(){const list=await getJSON("/api/sessions");const sel=$("sess");
+ sel.innerHTML=list.length?list.map(s=>`<option value="${s.id}">${s.id}${s.active?" (recording)":""} · ${s.kind} · ${s.duration_s?s.duration_s.toFixed(0)+"s":"?"} · ${s.telemetry_rows} telem · ${s.video_clips} clips</option>`).join(""):"<option value=''>no sessions</option>";
+ S.sessions=list;if(list.length)openSession(list[0].id)}
+async function openSession(id){if(!id)return;S.session=id;const meta=(S.sessions||[]).find(s=>s.id===id)||{};
+ const[t,s,v,st]=await Promise.all([getJSON(`/api/sessions/${id}/telemetry`),getJSON(`/api/sessions/${id}/steer_events?max_points=60000`),getJSON(`/api/sessions/${id}/video_index`),getJSON(`/api/sessions/${id}/status`)]);
+ S.stRows=st;
+ S.tc=t.columns;derive(S.tc);S.sc=s.columns;derive(S.sc);S.vidx=v;S.t0=(meta.start_mono_ns||0)/1e9;
+ S.bounds=meta.start_mono_ns&&meta.end_mono_ns?[meta.start_mono_ns/1e9,meta.end_mono_ns/1e9]:null;fitView();if(!S.bounds)S.bounds=S.view.slice();
+ S.cursor=S.bounds[0];
+ S.sessBadges=badge("Session",id)+badge("Firmware",meta.fw_version||"-")+badge("Telemetry rows",t.rows)+badge("Steer events",s.rows)+badge("Video clips",v.length);
+ drawAll();showVideo()}
+function setMode(m){S.mode=m;S.playing=false;$("play").textContent="Play";$("mLive").classList.toggle("on",m==="live");$("mReplay").classList.toggle("on",m==="replay");
+ $("sess").hidden=m!=="replay";$("cancard").hidden=m!=="live";$("ctl").style.display=m==="replay"?"flex":"none";S.follow=true;S.tc=S.sc=null;S.vidx=[];
+ if(m==="live"){S.liveT=[];S.liveS=[];pollLive()}else loadSessions().catch(e=>renderBar(null,badge("Web API",e.message,"crit")))}
+$("mLive").onclick=()=>setMode("live");$("mReplay").onclick=()=>setMode("replay");$("sess").onchange=e=>openSession(e.target.value);
+addEventListener("resize",drawAll);
+(async()=>{try{ENUMS=(await getJSON("/api/meta")).enums}catch(e){}CH=CHARTS.map(c=>new Chart(c));CH.push(new Chart({title:"Detected ADAS / vehicle state (lanes)",lanes:true}));setMode(location.hash==="#replay"?"replay":"live")})();
+</script></body></html>
+"""
+
+if __name__ == "__main__":
+  sys.exit(main())

@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+# Supervise the three independent fsd-hybrid host processes with auto-restart and log rotation.
+# Launched by /data/continue.sh (see install_on_c3.sh). Each process restarts on its own; none of them
+# can affect the Panda's CAN forwarding.
+set -u
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+DATA="${FSD_DATA_DIR:-/data/fsd-hybrid}"
+LOGS="${DATA}/logs"
+PORT="${FSD_HTTP_PORT:-8088}"
+MAX_LOG_BYTES=$((5 * 1024 * 1024))
+PY=/usr/bin/python3
+[ -x "${PY}" ] || PY="$(command -v python3)"
+
+mkdir -p "${LOGS}"
+export PYTHONPATH="${ROOT}" PYTHONUNBUFFERED=1
+# Keep the 2 Hz live snapshot on tmpfs (no eMMC wear) when available
+if [ -z "${FSD_LIVE_STATE:-}" ] && [ -d /dev/shm ] && [ -w /dev/shm ]; then
+  export FSD_LIVE_STATE=/dev/shm/fsd-hybrid-live.json
+fi
+
+rotate() {  # copytruncate, so the >> writer keeps its descriptor
+  local f="$1"
+  if [ -f "${f}" ] && [ "$(stat -c %s "${f}" 2>/dev/null || echo 0)" -gt "${MAX_LOG_BYTES}" ]; then
+    mv -f "${f}.2" "${f}.3" 2>/dev/null || true
+    mv -f "${f}.1" "${f}.2" 2>/dev/null || true
+    cp -f "${f}" "${f}.1" && : > "${f}"
+  fi
+}
+
+supervise() {
+  local name="$1"; shift
+  local log="${LOGS}/${name}.log"
+  while true; do
+    rotate "${log}"
+    echo "$(date -Is) [run_services] start: $*" >> "${log}"
+    "$@" >> "${log}" 2>&1
+    echo "$(date -Is) [run_services] ${name} exited ($?), restarting in 2 s" >> "${log}"
+    sleep 2
+  done
+}
+
+trap 'trap - TERM INT; kill 0; exit 0' TERM INT
+
+supervise monitor "${PY}" -m host.monitor_daemon --data-dir "${DATA}" --no-http --alive-ping ${FSD_MONITOR_ARGS:-} &
+supervise web_ui "${PY}" -m host.web_ui --data-dir "${DATA}" --port "${PORT}" &
+supervise video "${PY}" -m host.video_recorder --data-dir "${DATA}" ${FSD_VIDEO_ARGS:-} &
+
+while true; do
+  sleep 60 & wait $!  # wait, unlike a foreground sleep, lets the TERM trap run at once
+  for f in "${LOGS}"/*.log; do rotate "${f}"; done
+done
