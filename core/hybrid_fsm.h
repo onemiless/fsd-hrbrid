@@ -31,7 +31,8 @@ typedef enum {
   FSD_FAULT_EPAS_FAULT        = (1U << 4),
   FSD_FAULT_LIMITER_VIOLATION = (1U << 5),
   FSD_FAULT_RELAY_MALFUNCTION = (1U << 6),
-  FSD_FAULT_INVALID_CONFIG    = (1U << 7)
+  FSD_FAULT_INVALID_CONFIG    = (1U << 7),
+  FSD_FAULT_FWD_TX_FAILURE    = (1U << 8)  /* Firmware could not enqueue a split-relay forward */
 } FsdFaultBits;
 
 typedef struct {
@@ -165,7 +166,18 @@ static inline FsdHostGateContext fsd_hybrid_host_gate_ctx(const FsdHybridContext
   const FsdRxSlot *esp_slot = &ctx->safety.slots[FSD_RX_SLOT_ESP_B];
   const bool esp_b_fresh = fsd_safety_slot_valid(esp_slot) &&
                            (fsd_elapsed_us(now_us, esp_slot->last_ts_us) <= FSD_HOST_ESP_B_FRESH_US);
-  const bool fsd_active = fsd_is_ap_active_state(ctx->last_das_status.autopilot_state) ||
+  /* OEM-idle evidence must be fresh: missing / stale 0x39B, 0x488 or 0x286 reads as active (fail closed) */
+  const FsdRxSlot *das_status_slot = &ctx->safety.slots[FSD_RX_SLOT_DAS_STATUS];
+  const FsdRxSlot *das_steer_slot = &ctx->safety.slots[FSD_RX_SLOT_DAS_STEERING];
+  const FsdRxSlot *di_state_slot = &ctx->safety.slots[FSD_RX_SLOT_DI_STATE];
+  const bool das_status_fresh = fsd_safety_slot_valid(das_status_slot) &&
+                                (fsd_elapsed_us(now_us, das_status_slot->last_ts_us) <= das_status_slot->coop_fresh_us);
+  const bool das_steer_fresh = fsd_safety_slot_valid(das_steer_slot) &&
+                               (fsd_elapsed_us(now_us, das_steer_slot->last_ts_us) <= das_steer_slot->coop_fresh_us);
+  const bool di_state_fresh = fsd_safety_slot_valid(di_state_slot) &&
+                              (fsd_elapsed_us(now_us, di_state_slot->last_ts_us) <= di_state_slot->coop_fresh_us);
+  const bool fsd_active = !das_status_fresh || !das_steer_fresh ||
+                          fsd_is_ap_active_state(ctx->last_das_status.autopilot_state) ||
                           (ctx->last_steer_ctrl.logical_ctrl_type != FSD_STEER_CTRL_NONE);
   FsdHostGateContext g = {
     .lv_power_fresh = lv_fresh,
@@ -175,7 +187,7 @@ static inline FsdHostGateContext fsd_hybrid_host_gate_ctx(const FsdHybridContext
     .gear_fresh = gear_fresh,
     .gear = ctx->last_di_sys.gear,
     .fsd_active = fsd_active,
-    .cruise_enabled = ctx->last_di_state.cruise_enabled,
+    .cruise_enabled = !di_state_fresh || ctx->last_di_state.cruise_enabled,
   };
   return g;
 }

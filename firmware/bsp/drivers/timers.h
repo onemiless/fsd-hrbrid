@@ -24,7 +24,7 @@ void interrupt_timer_init(void) {
 #define TICK_TIMER_HZ 10U
 #define TICK_TIMER_CNT_HZ 10000U
 void tick_timer_init(void) {
-  register_set(&(TICK_TIMER->PSC), ((APB2_TIMER_FREQ * 1000000U) / TICK_TIMER_CNT_HZ) - 1U, 0xFFFFU);
+  register_set(&(TICK_TIMER->PSC), ((TICK_TIMER_FREQ * 1000000U) / TICK_TIMER_CNT_HZ) - 1U, 0xFFFFU);
   register_set(&(TICK_TIMER->ARR), (TICK_TIMER_CNT_HZ / TICK_TIMER_HZ) - 1U, 0xFFFFU);
   TICK_TIMER->EGR = TIM_EGR_UG;  // latch PSC/ARR now so the first period is already 100 ms
   TICK_TIMER->SR = 0;

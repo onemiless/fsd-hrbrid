@@ -572,7 +572,7 @@ static void usb_setup(void) {
       control_req.param2 = setup.b.wIndex.w;
       control_req.length = setup.b.wLength.w;
 
-      resp_len = comms_control_handler(&control_req, response);
+      resp_len = comms_control_handler(&control_req, response, COMMS_TRANSPORT_USB);
       USB_WritePacket(response, MIN(resp_len, setup.b.wLength.w), 0);
       USBx_OUTEP(0U)->DOEPCTL |= USB_OTG_DOEPCTL_CNAK;
   }
@@ -697,7 +697,7 @@ void usb_irqhandler(void) {
         // *** IN token received when TxFIFO is empty
         if ((USBx_INEP(1U)->DIEPINT & USB_OTG_DIEPMSK_ITTXFEMSK) != 0U) {
           // TODO: always assuming max len, can we get the length?
-          USB_WritePacket((void *)response, comms_can_read(response, 0x40), 1);
+          USB_WritePacket((void *)response, comms_can_read(response, 0x40, COMMS_TRANSPORT_USB), 1);
         }
         break;
 
@@ -705,7 +705,7 @@ void usb_irqhandler(void) {
         // *** IN token received when TxFIFO is empty
         if ((USBx_INEP(1U)->DIEPINT & USB_OTG_DIEPMSK_ITTXFEMSK) != 0U) {
           // TODO: always assuming max len, can we get the length?
-          int len = comms_can_read(response, 0x40);
+          int len = comms_can_read(response, 0x40, COMMS_TRANSPORT_USB);
           if (len > 0) {
             USB_WritePacket((void *)response, len, 1);
           }

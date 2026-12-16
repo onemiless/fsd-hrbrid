@@ -223,7 +223,7 @@ bool llcan_init(FDCAN_GlobalTypeDef *FDCANx) {
 void llcan_clear_send(FDCAN_GlobalTypeDef *FDCANx) {
   // from datasheet: "Transmit cancellation is not intended for Tx FIFO operation."
   // so we need to clear pending transmission manually by resetting FDCAN core
-  FDCANx->IR |= 0x3FCFFFFFU; // clear all interrupts
+  FDCANx->IR = 0x3FCFFFFFU; // clear all interrupts (W1C)
   bool ret = llcan_init(FDCANx);
   UNUSED(ret);
 }

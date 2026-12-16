@@ -4,7 +4,7 @@
 #include <stdint.h>
 
 /*
- * Standalone Panda USB/SPI CAN wire packet (no opendbc dependency).
+ * Standalone Panda USB/SPI CAN wire packet (standard Panda wire packet layout).
  *
  * Byte layout (little-endian, identical to Panda comms_can_read framing):
  *   byte 0     : DLC[7:4] | bus[3:1] | fd[0]
@@ -12,6 +12,11 @@
  *   byte 5     : checksum = XOR of header bytes 0..5 (with checksum = 0) and payload
  *   bytes 6..  : payload, GET_LEN(pkt) bytes (classic CAN <= 8, CAN-FD <= 64)
  * Only CANPACKET_HEAD_SIZE + GET_LEN(pkt) bytes go on the wire; sizeof() is 72 for alignment.
+ *
+ * `meta` lives in the trailing alignment padding (offset 70): firmware-internal per-frame
+ * flags that never reach the USB/SPI wire and are not covered by the XOR checksum.
+ *   CAN_META_BRS: received with CAN-FD bit-rate switch; a forward of it is sent with BRS.
+ *   CAN_META_RTR: remote frame (no payload); never decoded by core/, forwarded as RTR.
  */
 #define CANPACKET_HEAD_SIZE 6U
 #define CANPACKET_DATA_SIZE_MAX 64U
@@ -30,7 +35,12 @@ typedef struct {
   unsigned int addr : 29;
   unsigned char checksum;
   unsigned char data[CANPACKET_DATA_SIZE_MAX];
+  unsigned char meta; /* CAN_META_*; internal only, never on the wire */
 } __attribute__((packed, aligned(4))) CANPacket_t;
+
+#define CAN_META_BRS 0x01U
+#define CAN_META_RTR 0x02U
+#define CAN_CLASSIC_MAX_DLC 8U
 
 typedef char can_wire_size_check[(sizeof(CANPacket_t) == 72U) ? 1 : -1];
 

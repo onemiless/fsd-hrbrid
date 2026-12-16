@@ -1,9 +1,12 @@
 // fsd-hybrid M2a: standalone Panda STM32 firmware for Comma 3 (Dos, STM32F413, bxCAN)
 // and Comma 3X (Tres, STM32H725, FDCAN). Links core/ directly; zero host-side safety logic.
 //
-// Execution model: every IRQ shares NVIC priority 0 (none is raised anywhere), so the CAN,
-// USB, SPI and 10 Hz tick handlers never preempt each other. All FsdFw state is touched only
-// from those handlers; the main loop only fades the red LED.
+// Execution model: main() explicitly sets every IRQ (CAN TX/RX/SCE, the 10 Hz TICK_TIMER, the
+// 1 Hz INTERRUPT_TIMER, USB OTG, SPI CS EXTI, fan tach) to the single priority FSD_IRQ_PRIORITY,
+// so no handler ever preempts another. All FsdFw state is touched only from those handlers and
+// needs no locks; the main loop only fades the red LED. Every handler is bounded (SPI: see
+// spi.h budget; CAN re-init: one controller per tick, CAN_INIT_TIMEOUT_MS waits) so the tick
+// always kicks the ~500 ms IWDG in time.
 
 // ********************* Includes *********************
 #include "firmware/bsp/config.h"
@@ -31,19 +34,21 @@
 
 // ***************************** state *****************************
 
-#define REBOOT_NONE 0U
-#define REBOOT_ROM_DFU 1U
-#define REBOOT_SOFTLOADER 2U
-#define REBOOT_RESET 3U
+#define FSD_IRQ_PRIORITY 1U
 
 // Host fan control falls back to the stock "SOM up -> 30 %" policy after this much silence
 #define HOST_FAN_TIMEOUT_S 5U
 #define FAN_FALLBACK_PCT 30U
 
 static FsdFw g_fw;
-static uint8_t pending_reboot = REBOOT_NONE;  // performed by the next tick, after the reply is sent
 static uint8_t prev_harness_status = HARNESS_STATUS_NC;
 static uint32_t host_fan_age_s = HOST_FAN_TIMEOUT_S;
+
+// Interception is prohibited (harness_ready = false) until CAN1 + CAN3 initialized cleanly
+static bool g_can_ready = false;
+static bool g_can_reinit_pending = false;  // incremental re-init: one controller per 10 Hz tick
+static uint8_t g_can_reinit_next = 0U;
+static uint8_t g_can_reinit_ok = 0U;
 
 // ***************************** HAL for the bridge *****************************
 
@@ -59,12 +64,16 @@ static bool hal_can_tx(const CANPacket_t *pkt, uint8_t bus) {
   return can_send_internal(pkt, bus);
 }
 
+static void hal_can_abort_tx(void) {
+  can_abort_all_tx();
+}
+
 static bool hal_can_mirror(const CANPacket_t *pkt) {
   return can_mirror_push(pkt);
 }
 
-static void hal_mirror_reset_asm(void) {
-  comms_can_reset();
+static void hal_mirror_reset_asm(uint8_t transport) {
+  comms_can_reset(transport);
 }
 
 static void hal_mirror_clear(void) {
@@ -80,10 +89,11 @@ static uint16_t hal_read_fan_rpm(void) {
   return fan_state.rpm;
 }
 
+// 0xC2 serves the can_health[] snapshot the CAN ISRs maintain. It never reads controller
+// registers: FDCAN PSR reads clear LEC/DLEC and are reserved for the FDCAN error ISR.
 static uint32_t hal_read_can_health(uint8_t bus, uint8_t *out, uint32_t max_len) {
   COMPILE_TIME_ASSERT(sizeof(can_health_t) <= USBPACKET_MAX_SIZE);
   const uint8_t can_number = CAN_NUM_FROM_BUS_NUM(bus);
-  update_can_health_pkt(can_number, 0U);
   can_health[can_number].can_speed = (bus_config[bus].can_speed / 10U);
   can_health[can_number].can_data_speed = (bus_config[bus].can_data_speed / 10U);
   can_health[can_number].canfd_enabled = bus_config[bus].canfd_enabled;
@@ -102,18 +112,22 @@ static void hal_bootkick(bool ignition, bool recent_host_ping) {
   bootkick_tick(ignition, recent_host_ping);
 }
 
+// Called by fsd_fw_tick_10hz() only: the 0xD1 / 0xD8 reply went out a tick earlier and the
+// maintenance gate was re-checked right before this call.
 static void hal_enter_dfu(uint8_t mode) {
-  pending_reboot = (mode == FSD_FW_DFU_SOFTLOADER) ? REBOOT_SOFTLOADER : REBOOT_ROM_DFU;
+  enter_bootloader_mode = (mode == FSD_FW_DFU_SOFTLOADER) ? ENTER_SOFTLOADER_MAGIC : ENTER_BOOTLOADER_MAGIC;
+  NVIC_SystemReset();
 }
 
 static void hal_mcu_reset(void) {
-  pending_reboot = REBOOT_RESET;
+  NVIC_SystemReset();
 }
 
 static const FsdFwHal fw_hal = {
   .set_relay = hal_set_relay,
   .relay_driven = hal_relay_driven,
   .can_tx = hal_can_tx,
+  .can_abort_tx = hal_can_abort_tx,
   .can_mirror = hal_can_mirror,
   .mirror_reset_asm = hal_mirror_reset_asm,
   .mirror_clear = hal_mirror_clear,
@@ -132,8 +146,10 @@ void fsd_bsp_can_rx_hook(const CANPacket_t *pkt) {
   fsd_fw_on_can_rx(&g_fw, pkt, microsecond_timer_get());
 }
 
-int comms_control_handler(ControlPacket_t *req, uint8_t *resp) {
-  return (int)fsd_fw_on_host_control(&g_fw, req->request, req->param1, req->param2, resp, microsecond_timer_get());
+int comms_control_handler(ControlPacket_t *req, uint8_t *resp, uint8_t transport) {
+  COMPILE_TIME_ASSERT((COMMS_TRANSPORT_USB == FSD_FW_TRANSPORT_USB) && (COMMS_TRANSPORT_SPI == FSD_FW_TRANSPORT_SPI));
+  return (int)fsd_fw_on_host_control(&g_fw, transport, req->request, req->param1, req->param2, resp,
+                                     microsecond_timer_get());
 }
 
 void comms_endpoint2_write(const uint8_t *data, uint32_t len) {
@@ -160,24 +176,25 @@ static void __attribute__ ((noinline)) enable_fpu(void) {
   SCB->CPACR |= ((3UL << (10U * 2U)) | (3UL << (11U * 2U)));
 }
 
-static void handle_pending_reboot(void) {
-  if (pending_reboot == REBOOT_SOFTLOADER) {
-    enter_bootloader_mode = ENTER_SOFTLOADER_MAGIC;
-    NVIC_SystemReset();
-  } else if (pending_reboot == REBOOT_ROM_DFU) {
-    enter_bootloader_mode = ENTER_BOOTLOADER_MAGIC;
-    NVIC_SystemReset();
-  } else if (pending_reboot == REBOOT_RESET) {
-    NVIC_SystemReset();
-  } else {
-    // nothing pending
-  }
-}
-
-static void can_bus_init(void) {
+static void can_routing_init(void) {
   can_set_orientation(harness.status == HARNESS_STATUS_FLIPPED);
   current_board->set_can_mode(CAN_MODE_NORMAL);
-  can_init_all();
+}
+
+// One bounded step of the CAN re-init: a single controller per call, so the IWDG-kicking tick
+// is never blocked for more than a few CAN_INIT_TIMEOUT_MS waits. Retries until CAN1 + CAN3 pass.
+static void can_reinit_step(void) {
+  if (g_can_reinit_next == 0U) {
+    can_routing_init();
+    g_can_reinit_ok = 0U;
+  }
+  g_can_reinit_ok |= can_init_bus(g_can_reinit_next) ? (uint8_t)(1U << g_can_reinit_next) : 0U;
+  g_can_reinit_next++;
+  if (g_can_reinit_next >= PANDA_CAN_CNT) {
+    g_can_reinit_next = 0U;
+    g_can_ready = (g_can_reinit_ok & CAN_REQUIRED_MASK) == CAN_REQUIRED_MASK;
+    g_can_reinit_pending = !g_can_ready;
+  }
 }
 
 // called at exactly 10 Hz
@@ -186,21 +203,27 @@ static void tick_handler(void) {
     static uint8_t loop_counter = 0U;
 
     fsd_iwdg_kick();
-    handle_pending_reboot();
 
     // tick drivers at 10 Hz
     fan_tick();
     harness_tick();  // orientation detection only runs while !harness.relay_driven
     simple_watchdog_kick();
 
-    // re-init CAN routing when the harness is (re)plugged; only possible with the relay released
+    // Harness (re)plugged / flipped: physical bypass first, then re-init CAN routing one
+    // controller per tick. Interception stays prohibited until CAN1 + CAN3 are back.
     if (harness.status != prev_harness_status) {
       prev_harness_status = harness.status;
-      can_bus_init();
+      fsd_fw_drop_relay(&g_fw);
+      g_can_ready = false;
+      g_can_reinit_pending = true;
+      g_can_reinit_next = 0U;
+    }
+    if (g_can_reinit_pending) {
+      can_reinit_step();
     }
 
     const uint32_t voltage_mV = current_board->read_voltage_mV();
-    fsd_fw_tick_10hz(&g_fw, microsecond_timer_get(), harness.status, harness_check_ignition(),
+    fsd_fw_tick_10hz(&g_fw, microsecond_timer_get(), harness.status, g_can_ready, harness_check_ignition(),
                      (uint16_t)MIN(voltage_mV, 0xFFFFU));
 
     // decimated to 1 Hz
@@ -270,7 +293,9 @@ int main(void) {
   current_board->enable_can_transceiver(3U, true);
   can_silent = false;  // 500 kbps normal (ACKing) mode on every bus
   prev_harness_status = harness.status;
-  can_bus_init();
+  can_routing_init();
+  g_can_ready = can_init_all();  // blocking is fine here: the IWDG is not running yet
+  g_can_reinit_pending = !g_can_ready;
 
   // software watchdog on the tick loop (fault bit only); the IWDG below does the reset
   simple_watchdog_init(FAULT_TICK_LOOP_WATCHDOG, (3U * 1000000U / FSD_FW_TICKS_PER_S));
@@ -291,6 +316,12 @@ int main(void) {
   led_set(LED_BLUE, false);
 
   fault_cookie = 0U;
+
+  // Explicit single priority for every IRQ (CAN, TICK_TIMER, INTERRUPT_TIMER, USB, SPI, tach):
+  // handlers serialize and never preempt each other; do not rely on reset defaults.
+  for (uint32_t irq = 0U; irq < NUM_INTERRUPTS; irq++) {
+    NVIC_SetPriority((IRQn_Type)irq, FSD_IRQ_PRIORITY);
+  }
 
   // Hardware IWDG (~500 ms) after all blocking init; kicked only by the 10 Hz tick
   fsd_iwdg_init();

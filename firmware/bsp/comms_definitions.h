@@ -7,8 +7,13 @@ typedef struct {
   uint16_t length;
 } __attribute__((packed)) ControlPacket_t;
 
-int comms_control_handler(ControlPacket_t *req, uint8_t *resp);
+// Host transports; each keeps its own chunk reassembly / staging state (Tres runs both at once)
+#define COMMS_TRANSPORT_USB 0U
+#define COMMS_TRANSPORT_SPI 1U
+#define COMMS_TRANSPORT_CNT 2U
+
+int comms_control_handler(ControlPacket_t *req, uint8_t *resp, uint8_t transport);
 void comms_endpoint2_write(const uint8_t *data, uint32_t len);
 void comms_can_write(const uint8_t *data, uint32_t len);
-int comms_can_read(uint8_t *data, uint32_t max_len);
-void comms_can_reset(void);
+int comms_can_read(uint8_t *data, uint32_t max_len, uint8_t transport);
+void comms_can_reset(uint8_t transport);

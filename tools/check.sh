@@ -54,7 +54,7 @@ gcc "${COMMON_FLAGS[@]}" -fPIC -shared "${ROOT}/tools/hybrid_ffi.c" -o "${BUILD_
 (cd "${ROOT}" && python3 -m unittest tests/test_rlog_replay.py -v)
 
 if command -v arm-none-eabi-gcc >/dev/null 2>&1; then
-  echo "==> [6/6] Bare-metal firmware: Dos (STM32F413) + Tres (STM32H725) ELF/BIN"
+  echo "==> [6/6] Bare-metal firmware: Dos (STM32F413) + Tres (STM32H725) ELF/BIN/signed BIN"
   fw_log="${BUILD_DIR}/firmware_build.log"
   make -C "${ROOT}/firmware" clean all 2>&1 | tee "${fw_log}"
   if grep -qi "warning" "${fw_log}"; then
@@ -63,7 +63,15 @@ if command -v arm-none-eabi-gcc >/dev/null 2>&1; then
   for fw in fsd_hybrid_dos_f4 fsd_hybrid_tres_h7; do
     test -s "${ROOT}/firmware/build/${fw}.elf"
     test -s "${ROOT}/firmware/build/${fw}.bin"
+    test -s "${ROOT}/firmware/build/${fw}.bin.signed"
   done
+  # Exact bootstub.c acceptance rules against the debug key (app base = .isr_vector address)
+  python3 "${ROOT}/firmware/tools/verify_signed.py" --pubkey "${ROOT}/firmware/tools/certs/debug.pub" \
+    --base 0x08004000 --raw "${ROOT}/firmware/build/fsd_hybrid_dos_f4.bin" \
+    "${ROOT}/firmware/build/fsd_hybrid_dos_f4.bin.signed"
+  python3 "${ROOT}/firmware/tools/verify_signed.py" --pubkey "${ROOT}/firmware/tools/certs/debug.pub" \
+    --base 0x08020000 --raw "${ROOT}/firmware/build/fsd_hybrid_tres_h7.bin" \
+    "${ROOT}/firmware/build/fsd_hybrid_tres_h7.bin.signed"
 else
   echo "==> [6/6] arm-none-eabi-gcc not found, skipping firmware build"
 fi

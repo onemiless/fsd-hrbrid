@@ -65,7 +65,7 @@ extern bus_config_t bus_config[PANDA_CAN_CNT];
 #define BUS_NUM_FROM_CAN_NUM(num) (bus_config[num].bus_lookup)
 #define CAN_NUM_FROM_BUS_NUM(num) (bus_config[num].can_num_lookup)
 
-void can_init_all(void);
+bool can_init_all(void);
 void can_set_orientation(bool flipped);
 bool can_tx_check_min_slots_free(uint32_t min);
 void can_set_checksum(CANPacket_t *packet);

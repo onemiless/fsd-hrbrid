@@ -41,6 +41,8 @@ void update_can_health_pkt(uint8_t can_number, uint32_t ir_reg) {
   };
 
   FDCAN_GlobalTypeDef *FDCANx = CANIF_FROM_CAN_NUM(can_number);
+  // Reading PSR clears LEC/DLEC: only ever done here, from the FDCAN error ISR. The host's
+  // 0xC2 request serves the cached can_health[] instead.
   uint32_t psr_reg = FDCANx->PSR;
   uint32_t ecr_reg = FDCANx->ECR;
 
@@ -66,8 +68,8 @@ void update_can_health_pkt(uint8_t can_number, uint32_t ir_reg) {
   can_health[can_number].irq1_call_rate = interrupts[can_irq_number[can_number][1]].call_rate;
 
   if (ir_reg != 0U) {
-    // Clear error interrupts
-    FDCANx->IR |= (FDCAN_IR_PED | FDCAN_IR_PEA | FDCAN_IR_EP | FDCAN_IR_BO | FDCAN_IR_RF0L);
+    // Clear only the error flags handled here (IR is write-1-to-clear: never read-modify-write it)
+    FDCANx->IR = ir_reg & (FDCAN_IR_PED | FDCAN_IR_PEA | FDCAN_IR_EP | FDCAN_IR_BO | FDCAN_IR_RF0L);
     can_health[can_number].total_error_cnt += 1U;
     // Check for RX FIFO overflow
     if ((ir_reg & (FDCAN_IR_RF0L)) != 0U) {
@@ -92,7 +94,7 @@ void process_can(uint8_t can_number) {
     FDCAN_GlobalTypeDef *FDCANx = CANIF_FROM_CAN_NUM(can_number);
     uint8_t bus_number = BUS_NUM_FROM_CAN_NUM(can_number);
 
-    FDCANx->IR |= FDCAN_IR_TFE; // Clear Tx FIFO Empty flag
+    FDCANx->IR = FDCAN_IR_TFE; // Clear Tx FIFO Empty flag only (W1C)
 
     if ((FDCANx->TXFQS & FDCAN_TXFQS_TFQF) == 0U) {
       CANPacket_t to_send;
@@ -107,13 +109,15 @@ void process_can(uint8_t can_number) {
           canfd_fifo *fifo;
           fifo = (canfd_fifo *)(TxFIFOSA + (tx_index * FDCAN_TX_FIFO_EL_SIZE));
 
-          fifo->header[0] = (to_send.extended << 30) | ((to_send.extended != 0U) ? (to_send.addr) : (to_send.addr << 18));
+          const uint32_t rtr_header = ((to_send.meta & CAN_META_RTR) != 0U) ? (1UL << 29) : 0UL;
+          fifo->header[0] = (to_send.extended << 30) | rtr_header | ((to_send.extended != 0U) ? (to_send.addr) : (to_send.addr << 18));
 
           // If canfd_auto is set, outgoing packets will be automatically sent as CAN-FD if an incoming CAN-FD packet was seen
           bool fd = bus_config[can_number].canfd_auto ? bus_config[can_number].canfd_enabled : (bool)(to_send.fd > 0U);
           uint32_t canfd_enabled_header = fd ? (1UL << 21) : 0UL;
 
-          uint32_t brs_enabled_header = bus_config[can_number].brs_enabled ? (1UL << 20) : 0UL;
+          // BRS follows the received frame (per-frame meta), never a sticky per-bus setting
+          uint32_t brs_enabled_header = (fd && ((to_send.meta & CAN_META_BRS) != 0U)) ? (1UL << 20) : 0UL;
           fifo->header[1] = (to_send.data_len_code << 16) | canfd_enabled_header | brs_enabled_header;
 
           uint8_t data_len_w = (dlc_to_len[to_send.data_len_code] / 4U);
@@ -143,8 +147,8 @@ static void can_rx(uint8_t can_number) {
 
   uint32_t ir_reg = FDCANx->IR;
 
-  // Clear all new messages from Rx FIFO 0
-  FDCANx->IR |= FDCAN_IR_RF0N;
+  // Clear the Rx FIFO 0 new-message flag only (W1C)
+  FDCANx->IR = FDCAN_IR_RF0N;
   while ((FDCANx->RXF0S & FDCAN_RXF0S_F0FL) != 0U) {
     can_health[can_number].total_rx_cnt += 1U;
     // get the index of the next RX FIFO element (0 to FDCAN_RX_FIFO_0_EL_CNT - 1)
@@ -172,12 +176,19 @@ static void can_rx(uint8_t can_number) {
     to_push.extended = (fifo->header[0] >> 30) & 0x1U;
     to_push.addr = ((to_push.extended != 0U) ? (fifo->header[0] & 0x1FFFFFFFU) : ((fifo->header[0] >> 18) & 0x7FFU));
     to_push.bus = bus_number;
-    to_push.data_len_code = ((fifo->header[1] >> 16) & 0xFU);
+    uint32_t dlc = ((fifo->header[1] >> 16) & 0xFU);
+    if (!canfd_frame) {
+      // classic CAN: DLC 9..15 still means 8 data bytes (ISO 11898-1)
+      dlc = MIN(dlc, CAN_CLASSIC_MAX_DLC);
+    }
+    to_push.data_len_code = dlc;
+    const bool rtr = (!canfd_frame) && (((fifo->header[0] >> 29) & 0x1U) != 0U);
+    to_push.meta = (brs_frame ? CAN_META_BRS : 0U) | (rtr ? CAN_META_RTR : 0U);
 
     uint8_t data_len_w = (dlc_to_len[to_push.data_len_code] / 4U);
     data_len_w += ((dlc_to_len[to_push.data_len_code] % 4U) > 0U) ? 1U : 0U;
     for (unsigned int i = 0; i < data_len_w; i++) {
-      WORD_TO_BYTE_ARRAY(&to_push.data[i*4U], fifo->data_word[i]);
+      WORD_TO_BYTE_ARRAY(&to_push.data[i*4U], rtr ? 0U : fifo->data_word[i]);
     }
     can_set_checksum(&to_push);
 
@@ -214,8 +225,16 @@ static void FDCAN2_IT1_IRQ_Handler(void) { process_can(1); }
 static void FDCAN3_IT0_IRQ_Handler(void) { can_rx(2);  }
 static void FDCAN3_IT1_IRQ_Handler(void) { process_can(2); }
 
+void can_abort_hw_tx(uint8_t can_number) {
+  FDCAN_GlobalTypeDef *FDCANx = CANIF_FROM_CAN_NUM(can_number);
+  const uint32_t pending = FDCANx->TXBRP;
+  // Cancel every pending TX FIFO element; a frame already in arbitration/on the wire completes
+  FDCANx->TXBCR = 0xFFFFFFFFU;
+  can_health[can_number].total_tx_lost_cnt += (uint32_t)__builtin_popcount(pending);
+}
+
 bool can_init(uint8_t can_number) {
-  bool ret = false;
+  bool ret = true;
 
   REGISTER_INTERRUPT(FDCAN1_IT0_IRQn, FDCAN1_IT0_IRQ_Handler, CAN_INTERRUPT_RATE, FAULT_INTERRUPT_RATE_CAN_1)
   REGISTER_INTERRUPT(FDCAN1_IT1_IRQn, FDCAN1_IT1_IRQ_Handler, CAN_INTERRUPT_RATE, FAULT_INTERRUPT_RATE_CAN_1)
@@ -224,12 +243,14 @@ bool can_init(uint8_t can_number) {
   REGISTER_INTERRUPT(FDCAN3_IT0_IRQn, FDCAN3_IT0_IRQ_Handler, CAN_INTERRUPT_RATE, FAULT_INTERRUPT_RATE_CAN_3)
   REGISTER_INTERRUPT(FDCAN3_IT1_IRQn, FDCAN3_IT1_IRQ_Handler, CAN_INTERRUPT_RATE, FAULT_INTERRUPT_RATE_CAN_3)
 
-  if (can_number != 0xffU) {
+  if (can_number < PANDA_CAN_CNT) {
     FDCAN_GlobalTypeDef *FDCANx = CANIF_FROM_CAN_NUM(can_number);
     ret &= can_set_speed(can_number);
     ret &= llcan_init(FDCANx);
     // in case there are queued up messages
     process_can(can_number);
+  } else {
+    ret = false;
   }
   return ret;
 }

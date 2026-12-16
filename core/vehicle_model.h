@@ -1,6 +1,6 @@
 #pragma once
 
-/* Tesla Model Y (HW4) kinematic bicycle model matching opendbc/safety/modes/tesla.h */
+/* Tesla Model Y (HW4) kinematic bicycle model (standard Tesla lateral safety geometry) */
 #define FSD_VM_WHEELBASE_M 2.890f
 #define FSD_VM_STEER_RATIO 12.0f
 #define FSD_VM_SLIP_FACTOR (-0.000580374383851451f)

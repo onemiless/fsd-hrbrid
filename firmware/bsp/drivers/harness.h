@@ -4,6 +4,10 @@
 
 struct harness_t harness;
 
+// harness.relay_driven is software state: it records whether this driver is commanding the
+// relay coil. Panda hardware has no relay-contact feedback pin, so it can never report a
+// welded or stuck relay. fsd-hybrid detects that by observing the OEM 0x488 on the physical
+// Bus 0 after the split settles (firmware/app/hybrid_bridge.h, RELAY_MALFUNCTION).
 // The ignition relay is only used for testing purposes
 void set_intercept_relay(bool intercept, bool ignition_relay) {
   bool drive_relay = intercept;

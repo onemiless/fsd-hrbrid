@@ -34,6 +34,9 @@
     spans multiple transfers/chunks.
   * the overflow buffers are reset by a dedicated control transfer handler,
     which is sent by the host on each start of a connection.
+  * fsd-hybrid: USB and SPI each own a separate overflow buffer, so concurrent
+    reads on both transports never splice each other's partial packets.
+    0xC0 resets only the buffer of the transport it arrived on.
 */
 
 typedef struct {
@@ -42,21 +45,25 @@ typedef struct {
   uint8_t data[72];
 } asm_buffer;
 
-static asm_buffer can_read_buffer = {.ptr = 0U, .tail_size = 0U};
+static asm_buffer can_read_buffers[COMMS_TRANSPORT_CNT];
 
-int comms_can_read(uint8_t *data, uint32_t max_len) {
+int comms_can_read(uint8_t *data, uint32_t max_len, uint8_t transport) {
   uint32_t pos = 0U;
+  if (transport >= COMMS_TRANSPORT_CNT) {
+    return 0;
+  }
+  asm_buffer *const rb = &can_read_buffers[transport];
 
   // Send tail of previous message if it is in buffer
-  if (can_read_buffer.ptr > 0U) {
-    uint32_t overflow_len = MIN(max_len - pos, can_read_buffer.ptr);
-    (void)memcpy(&data[pos], can_read_buffer.data, overflow_len);
+  if (rb->ptr > 0U) {
+    uint32_t overflow_len = MIN(max_len - pos, rb->ptr);
+    (void)memcpy(&data[pos], rb->data, overflow_len);
     pos += overflow_len;
-    (void)memcpy(can_read_buffer.data, &can_read_buffer.data[overflow_len], can_read_buffer.ptr - overflow_len);
-    can_read_buffer.ptr -= overflow_len;
+    (void)memcpy(rb->data, &rb->data[overflow_len], rb->ptr - overflow_len);
+    rb->ptr -= overflow_len;
   }
 
-  if (can_read_buffer.ptr == 0U) {
+  if (rb->ptr == 0U) {
     // Fill rest of buffer with new data
     CANPacket_t can_packet;
     while ((pos < max_len) && can_pop(&can_rx_q, &can_packet)) {
@@ -66,9 +73,9 @@ int comms_can_read(uint8_t *data, uint32_t max_len) {
         pos += pckt_len;
       } else {
         (void)memcpy(&data[pos], (uint8_t*)&can_packet, max_len - pos);
-        can_read_buffer.ptr += pckt_len - (max_len - pos);
+        rb->ptr += pckt_len - (max_len - pos);
         // cppcheck-suppress objectIndex
-        (void)memcpy(can_read_buffer.data, &((uint8_t*)&can_packet)[(max_len - pos)], can_read_buffer.ptr);
+        (void)memcpy(rb->data, &((uint8_t*)&can_packet)[(max_len - pos)], rb->ptr);
         pos = max_len;
       }
     }
@@ -79,9 +86,11 @@ int comms_can_read(uint8_t *data, uint32_t max_len) {
 
 // fsd-hybrid: comms_can_write() lives in firmware/app/main.c and permanently rejects host CAN TX.
 
-void comms_can_reset(void) {
-  can_read_buffer.ptr = 0U;
-  can_read_buffer.tail_size = 0U;
+void comms_can_reset(uint8_t transport) {
+  if (transport < COMMS_TRANSPORT_CNT) {
+    can_read_buffers[transport].ptr = 0U;
+    can_read_buffers[transport].tail_size = 0U;
+  }
 }
 
 // TODO: make this more general!

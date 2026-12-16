@@ -34,6 +34,7 @@ separate IRQs for RX and TX.
 
 #define TICK_TIMER_IRQ TIM8_BRK_TIM12_IRQn
 #define TICK_TIMER TIM12
+#define TICK_TIMER_FREQ APB1_TIMER_FREQ  // TIM12 is clocked from APB1 (MHz)
 
 #define MICROSECOND_TIMER TIM2
 

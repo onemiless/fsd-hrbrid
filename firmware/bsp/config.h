@@ -2,7 +2,9 @@
 
 #include <stdbool.h>
 
-#define CAN_INIT_TIMEOUT_MS 500U
+// Each controller init wait (~1 ms per count) is short so a per-tick re-init (one controller,
+// at most 4 waits on FDCAN) stays far inside the ~500 ms IWDG window.
+#define CAN_INIT_TIMEOUT_MS 20U
 #define USBPACKET_MAX_SIZE 0x40U
 #define MAX_CAN_MSGS_PER_USB_BULK_TRANSFER 51U
 #define MAX_CAN_MSGS_PER_SPI_BULK_TRANSFER 170U

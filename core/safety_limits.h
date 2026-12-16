@@ -9,7 +9,7 @@
 #include "core/tesla_can.h"
 #include "core/vehicle_model.h"
 
-/* ISO 11270 limits matching opendbc/safety/lateral.h */
+/* ISO 11270 lateral acceleration / jerk limits */
 #define FSD_ISO_LATERAL_ACCEL_MPS2 (3.0f + (9.81f * 0.06f)) /* ~3.5886 m/s^2 */
 #define FSD_ISO_LATERAL_JERK_MPS3  (3.0f + (9.81f * 0.06f)) /* ~3.5886 m/s^3 */
 #define FSD_STEER_FREQ_HZ          50.0f
@@ -316,7 +316,7 @@ static inline bool fsd_iso_verify_angle_deg(float cmd_deg, float last_deg, float
 }
 
 /*
- * Exact integer CAN bounds in 0.1 deg (opendbc/safety/lateral.h:376,387 style +1 tolerance).
+ * Exact integer CAN bounds in 0.1 deg (ISO 11270 lateral limits, +1 LSB rounding tolerance).
  * The per-frame delta scales with elapsed dt, capped at the 20 ms nominal frame so a stale
  * gap never relaxes the single-step EPAS rate limit. Returns false on dt == 0 or NaN/Inf.
  */

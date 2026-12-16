@@ -16,6 +16,9 @@ typedef struct {
 
   uint32_t tx_cnt;
   bool tx_fail;
+  uint32_t tx_pending;      /* frames queued / in TX mailboxes, not yet on the wire */
+  uint32_t abort_calls;
+  uint32_t aborted_frames;
   CANPacket_t last_tx;
   uint8_t last_tx_bus;
   CANPacket_t last_tx_488;
@@ -26,6 +29,7 @@ typedef struct {
   CANPacket_t mirror_log[MIRROR_LOG_CAP];
 
   uint32_t mirror_reset_calls;
+  uint8_t mirror_reset_transport;
   uint32_t mirror_clear_calls;
   uint8_t fan_pct;
   uint32_t fan_calls;
@@ -52,6 +56,7 @@ static bool m_can_tx(const CANPacket_t *pkt, uint8_t bus) {
     return false;
   }
   hw.tx_cnt++;
+  hw.tx_pending++;
   hw.last_tx = *pkt;
   hw.last_tx_bus = bus;
   if ((pkt->addr == FSD_CAN_ID_DAS_STEERING_CTRL) && (pkt->extended == 0U)) {
@@ -68,7 +73,15 @@ static bool m_can_mirror(const CANPacket_t *pkt) {
   hw.mirror_cnt++;
   return true;
 }
-static void m_mirror_reset_asm(void) { hw.mirror_reset_calls++; }
+static void m_can_abort_tx(void) {
+  hw.abort_calls++;
+  hw.aborted_frames += hw.tx_pending;
+  hw.tx_pending = 0U;
+}
+static void m_mirror_reset_asm(uint8_t transport) {
+  hw.mirror_reset_calls++;
+  hw.mirror_reset_transport = transport;
+}
 static void m_mirror_clear(void) { hw.mirror_clear_calls++; }
 static void m_set_fan_pwm(uint8_t pct) { hw.fan_pct = pct; hw.fan_calls++; }
 static uint16_t m_read_fan_rpm(void) { return 4321U; }
@@ -94,6 +107,7 @@ static const FsdFwHal mock_hal = {
   .set_relay = m_set_relay,
   .relay_driven = m_relay_driven,
   .can_tx = m_can_tx,
+  .can_abort_tx = m_can_abort_tx,
   .can_mirror = m_can_mirror,
   .mirror_reset_asm = m_mirror_reset_asm,
   .mirror_clear = m_mirror_clear,
@@ -152,12 +166,17 @@ typedef struct {
   uint8_t gear;
   float fsd_angle;
   uint8_t ctrl;
+  uint8_t skip; /* SKIP_* frames left out of this cycle */
 } Cycle;
 
+#define SKIP_39B (1U << 0)
+#define SKIP_488 (1U << 1)
+#define SKIP_286 (1U << 2)
+
 static const Cycle CYC_IDLE_DRIVE = {20.0f, 0.0f, 0.0f, 0U, FSD_EAC_AVAILABLE, FSD_AP_AVAILABLE, 1U, 0U,
-                                     FSD_GEAR_D, 0.0f, 0U};
+                                     FSD_GEAR_D, 0.0f, 0U, 0U};
 static const Cycle CYC_PARKED = {0.0f, 0.0f, 0.0f, 0U, FSD_EAC_AVAILABLE, FSD_AP_AVAILABLE, 1U, 0U,
-                                 FSD_GEAR_P, 0.0f, FSD_STEER_CTRL_NONE};
+                                 FSD_GEAR_P, 0.0f, FSD_STEER_CTRL_NONE, 0U};
 
 /* Same frame set and order as sim_feed_healthy_cycle(), routed through fsd_fw_on_can_rx() */
 static FsdCanPacket fw_cycle(FsdFw *fw, TestBusSim *sim, const Cycle *c) {
@@ -171,18 +190,20 @@ static FsdCanPacket fw_cycle(FsdFw *fw, TestBusSim *sim, const Cycle *c) {
   p = make_0x257(c->v, false, sim->cnt_257++ & 0x0FU, sim->now_us); fw_rx(fw, &p);
   p = make_0x155(c->v, true, c->v <= 0.05f, sim->cnt_155++ & 0x0FU, sim->now_us); fw_rx(fw, &p);
   p = make_0x145(1U, sim->cnt_145++ & 0x0FU, sim->now_us); fw_rx(fw, &p);
-  p = make_0x286(c->cruise, 0U, sim->cnt_286++ & 0x0FU, sim->now_us); fw_rx(fw, &p);
+  p = make_0x286(c->cruise, 0U, sim->cnt_286++ & 0x0FU, sim->now_us);
+  if ((c->skip & SKIP_286) == 0U) { fw_rx(fw, &p); }
   p = make_0x370(c->sas, c->torque, c->hands_on, c->eac, 0U, false, true, sim->cnt_370++ & 0x0FU, sim->now_us);
   fw_rx(fw, &p);
   p = make_0x2b9(90.0f, c->acc, 0U, -0.5f, 0.5f, sim->cnt_2b9++ & 0x07U, sim->now_us); fw_rx(fw, &p);
-  p = make_0x39b(c->ap, 0U, 0U, 0U, 0U, 80U, sim->cnt_39b++ & 0x0FU, sim->now_us); fw_rx(fw, &p);
+  p = make_0x39b(c->ap, 0U, 0U, 0U, 0U, 80U, sim->cnt_39b++ & 0x0FU, sim->now_us);
+  if ((c->skip & SKIP_39B) == 0U) { fw_rx(fw, &p); }
   p = make_0x488(c->fsd_angle, c->ctrl, true, 0U, sim->cnt_488++ & 0x0FU, sim->now_us);
-  fw_rx(fw, &p);
+  if ((c->skip & SKIP_488) == 0U) { fw_rx(fw, &p); }
   return p;
 }
 
 static void fw_tick(FsdFw *fw, const TestBusSim *sim) {
-  fsd_fw_tick_10hz(fw, sim->now_us, HARNESS_NORMAL, true, 13800U);
+  fsd_fw_tick_10hz(fw, sim->now_us, HARNESS_NORMAL, true, true, 13800U);
 }
 
 /* 50 Hz frames with a 10 Hz supervisor tick */
@@ -205,11 +226,16 @@ static void fw_arm(FsdFw *fw, TestBusSim *sim, float v) {
   ASSERT_TRUE(hw.relay);
 }
 
-static uint32_t ctrl(FsdFw *fw, uint8_t req, uint16_t p1, uint16_t p2, uint8_t *resp, uint32_t now_us) {
+static uint32_t ctrl_on(FsdFw *fw, uint8_t transport, uint8_t req, uint16_t p1, uint16_t p2, uint8_t *resp,
+                        uint32_t now_us) {
   memset(resp, 0xEE, FSD_FW_CTRL_MAX_RESP);
-  const uint32_t n = fsd_fw_on_host_control(fw, req, p1, p2, resp, now_us);
+  const uint32_t n = fsd_fw_on_host_control(fw, transport, req, p1, p2, resp, now_us);
   ASSERT_TRUE(n <= FSD_FW_CTRL_MAX_RESP);
   return n;
+}
+
+static uint32_t ctrl(FsdFw *fw, uint8_t req, uint16_t p1, uint16_t p2, uint8_t *resp, uint32_t now_us) {
+  return ctrl_on(fw, FSD_FW_TRANSPORT_USB, req, p1, p2, resp, now_us);
 }
 
 static uint32_t rd_u32(const uint8_t *b) {
@@ -266,7 +292,7 @@ static void test_default_m2_passthrough_bit_exact(void) {
 
   /* Active FSD + 1.8 Nm driver torque (would modify under M3) stays bit-exact */
   const Cycle c = {22.0f, 3.0f, 1.8f, 1U, FSD_EAC_ACTIVE, FSD_AP_ACTIVE_FSD, 2U, 4U, FSD_GEAR_D, 3.0f,
-                   FSD_STEER_CTRL_FSD};
+                   FSD_STEER_CTRL_FSD, 0U};
   const uint32_t rx0_before = fw.can_rx_cnt[FSD_BUS_PARTY];
   const uint32_t fwd0_before = fw.can_fwd_cnt[FSD_BUS_PARTY];
   for (int i = 0; i < 30; i++) {
@@ -300,7 +326,7 @@ static void test_m3_modify_on_forward_in_rx_hook(void) {
   fw_arm(&fw, &sim, 25.0f);
 
   const Cycle c = {25.0f, 2.0f, 1.8f, 1U, FSD_EAC_ACTIVE, FSD_AP_ACTIVE_FSD, 2U, 4U, FSD_GEAR_D, 2.0f,
-                   FSD_STEER_CTRL_FSD};
+                   FSD_STEER_CTRL_FSD, 0U};
   int modified_frames = 0;
   for (int i = 0; i < 30; i++) {
     const uint32_t mirrors_before = hw.mirror_cnt;
@@ -350,11 +376,13 @@ static void test_m3_modify_on_forward_in_rx_hook(void) {
   ASSERT_EQ(memcmp(hw.last_tx.data, fd.data, 12U), 0);
   ASSERT_TRUE(can_wire_check_checksum(&hw.last_tx));
 
-  /* TX queue full: counted, never blocks */
+  /* TX queue full: the first failed forward latches bypass; the rest are mirror-only, never block */
   hw.tx_fail = true;
   hw.mirror_fail = true;
   (void)fw_cycle(&fw, &sim, &c);
-  ASSERT_EQ(fw.tx_overflow_cnt, 11U);
+  ASSERT_EQ(fw.tx_overflow_cnt, 1U);
+  ASSERT_TRUE((fw.ctx.fault_mask & FSD_FAULT_FWD_TX_FAILURE) != 0U);
+  ASSERT_TRUE(!hw.relay);
   ASSERT_TRUE(fw.rx_overflow_cnt >= 11U);
 }
 
@@ -417,7 +445,13 @@ static void test_isr_relay_release_and_relay_malfunction(void) {
   /* ...but not inside the settle window right after the split (frames in flight) */
   fw_reset(&fw, FSD_FW_HW_TYPE_TRES);
   memset(&sim, 0, sizeof(sim));
-  fw_arm(&fw, &sim, 20.0f);
+  for (int i = 0; (i < 400) && !fw.relay_engaged; i++) {
+    (void)fw_cycle(&fw, &sim, &CYC_IDLE_DRIVE);
+    if ((i % 5) == 4) {
+      fw_tick(&fw, &sim);
+    }
+  }
+  ASSERT_TRUE(fw.relay_engaged && !fw.relay_settled);
   leak.ts_us = fw.relay_engaged_ts_us + 1000U;
   fw_rx(&fw, &leak);
   ASSERT_EQ(fw.relay_malfunction_cnt, 0U);
@@ -439,7 +473,7 @@ static void test_845_isolation(void) {
   fw_reset(&fw, FSD_FW_HW_TYPE_TRES);
   fw_arm(&fw, &sim, 22.0f);
   const Cycle drive = {22.0f, 1.0f, 0.0f, 2U, FSD_EAC_ACTIVE, FSD_AP_ACTIVE_FSD, 2U, 4U, FSD_GEAR_D, 1.0f,
-                       FSD_STEER_CTRL_FSD};
+                       FSD_STEER_CTRL_FSD, 0U};
   (void)fw_cycle(&fw, &sim, &drive);
 
   /* Host CAN TX is permanently rejected and never reaches a TX queue */
@@ -523,11 +557,17 @@ static void test_845_isolation(void) {
   ASSERT_EQ(hw.dfu_calls, 0U);
   ASSERT_EQ(ctrl(&fw, FSD_REQ_ENTER_DFU, FSD_FW_DFU_SOFTLOADER, 0U, resp, sim.now_us), 1U);
   ASSERT_EQ(resp[0], FSD_HOST_OK);
+  ASSERT_EQ(hw.dfu_calls, 0U); /* reply first; the next tick re-checks the gate and acts */
+  fw_tick(&fw, &sim);
   ASSERT_EQ(hw.dfu_calls, 1U);
   ASSERT_EQ(hw.dfu_mode, FSD_FW_DFU_SOFTLOADER);
   ASSERT_EQ(ctrl(&fw, FSD_REQ_MCU_RESET, 0U, 0U, resp, sim.now_us), 1U);
   ASSERT_EQ(resp[0], FSD_HOST_OK);
+  ASSERT_EQ(hw.reset_calls, 0U);
+  fw_tick(&fw, &sim);
   ASSERT_EQ(hw.reset_calls, 1U);
+  fw_tick(&fw, &sim);
+  ASSERT_EQ(hw.reset_calls, 1U); /* one-shot */
 }
 
 /* 5. Chunked control protocol round-trips with CRC32 */
@@ -544,7 +584,7 @@ static void test_control_protocol_round_trips(void) {
 
   fw_arm(&fw, &sim, 20.0f);
   const Cycle drive = {20.0f, 0.0f, 0.0f, 0U, FSD_EAC_ACTIVE, FSD_AP_ACTIVE_FSD, 2U, 4U, FSD_GEAR_D, 0.5f,
-                       FSD_STEER_CTRL_FSD};
+                       FSD_STEER_CTRL_FSD, 0U};
   fw_run(&fw, &sim, &drive, 5);
 
   /* 0xA0: 92 B telemetry in two chunks */
@@ -600,8 +640,9 @@ static void test_control_protocol_round_trips(void) {
   ASSERT_TRUE(fsd_config_validate(&rd));
   ASSERT_EQ(rd.enabled, 0U);
 
-  /* 0xA4 / 0xA5 while parked: stage 16-bit words, commit validates CRC */
+  /* 0xA4 / 0xA5 while parked: stage 16-bit words, commit validates CRC (M3 build policy) */
   fw_run(&fw, &sim, &CYC_PARKED, 10);
+  fw.allow_m3_coop = true;
   FsdHybridConfig next = fsd_config_default_m3();
   next.deadzone_nm = 0.6f;
   fsd_config_seal(&next);
@@ -616,6 +657,7 @@ static void test_control_protocol_round_trips(void) {
   ASSERT_EQ(ctrl(&fw, FSD_REQ_CONFIG_STAGE, (uint16_t)sizeof(next), 0U, resp, sim.now_us), 1U); /* past end */
   ASSERT_EQ(resp[0], FSD_HOST_ERR_UNKNOWN_CMD);
   ASSERT_EQ(fw.ctx.cfg.enabled, 0U); /* staging alone changes nothing */
+  ASSERT_TRUE(fw.allow_m3_coop);
   ASSERT_EQ(ctrl(&fw, FSD_REQ_CONFIG_COMMIT, 0U, 0U, resp, sim.now_us), 1U);
   ASSERT_EQ(resp[0], FSD_HOST_OK);
   ASSERT_EQ(memcmp(&fw.ctx.cfg, &next, sizeof(next)), 0);
@@ -635,6 +677,11 @@ static void test_control_protocol_round_trips(void) {
   ASSERT_EQ(resp[0] | (resp[1] << 8U), 4321);
   ASSERT_EQ(ctrl(&fw, FSD_REQ_GET_HW_TYPE, 0U, 0U, resp, sim.now_us), 1U);
   ASSERT_EQ(resp[0], FSD_FW_HW_TYPE_DOS);
+  ASSERT_EQ(ctrl(&fw, FSD_REQ_MIRROR_RESET, 0U, 0U, resp, sim.now_us), 0U);
+  ASSERT_EQ(hw.mirror_reset_transport, FSD_FW_TRANSPORT_USB);
+  ASSERT_EQ(ctrl_on(&fw, FSD_FW_TRANSPORT_SPI, FSD_REQ_MIRROR_RESET, 0U, 0U, resp, sim.now_us), 0U);
+  ASSERT_EQ(hw.mirror_reset_transport, FSD_FW_TRANSPORT_SPI);
+  ASSERT_EQ(ctrl_on(&fw, FSD_FW_TRANSPORT_CNT, FSD_REQ_GET_HW_TYPE, 0U, 0U, resp, sim.now_us), 0U);
   ASSERT_EQ(ctrl(&fw, FSD_REQ_CAN_HEALTH, 2U, 0U, resp, sim.now_us), 64U);
   ASSERT_EQ(resp[0], 0xA2U);
   ASSERT_EQ(ctrl(&fw, FSD_REQ_CAN_HEALTH, 3U, 0U, resp, sim.now_us), 0U);
@@ -645,6 +692,331 @@ static void test_control_protocol_round_trips(void) {
   ASSERT_EQ(ctrl(&fw, 0x42U, 0U, 0U, resp, sim.now_us), 0U); /* unknown: empty reply */
 }
 
+
+/* 6. Every relay release (ISR fault, tick, enqueue failure) cancels queued + in-mailbox TX */
+static void test_tx_abort_on_every_relay_release(void) {
+  FsdFw fw;
+  TestBusSim sim = {0};
+  fw_reset(&fw, FSD_FW_HW_TYPE_TRES);
+  fw_arm(&fw, &sim, 20.0f);
+  (void)fw_cycle(&fw, &sim, &CYC_IDLE_DRIVE);
+  ASSERT_TRUE(hw.tx_pending > 0U); /* forwards still queued / occupying mailboxes */
+  ASSERT_EQ(hw.abort_calls, 0U);
+
+  /* In-ISR release on EPAS fault */
+  sim.now_us += 20000U;
+  const FsdCanPacket p370 = make_0x370(0.0f, 0.0f, 0U, FSD_EAC_FAULT, 0U, false, true, sim.cnt_370++ & 0x0FU,
+                                       sim.now_us);
+  const uint32_t pending = hw.tx_pending;
+  fw_rx(&fw, &p370);
+  ASSERT_TRUE(!hw.relay);
+  ASSERT_EQ(hw.abort_calls, 1U);
+  ASSERT_EQ(hw.tx_pending, 0U);
+  ASSERT_EQ(hw.aborted_frames, pending);
+  fw_tick(&fw, &sim); /* already released: no second abort needed, nothing re-queued */
+  ASSERT_EQ(hw.tx_pending, 0U);
+
+  /* Tick-driven release (ignition leaves drive): FSM stops wanting the relay at the tick */
+  fw_reset(&fw, FSD_FW_HW_TYPE_DOS);
+  memset(&sim, 0, sizeof(sim));
+  fw_arm(&fw, &sim, 20.0f);
+  ASSERT_TRUE(hw.tx_pending > 0U);
+  fsd_fw_tick_10hz(&fw, sim.now_us, FSD_FW_HARNESS_NC, true, true, 13800U); /* harness lost */
+  ASSERT_TRUE(!hw.relay);
+  ASSERT_TRUE(!fw.relay_engaged);
+  ASSERT_EQ(hw.abort_calls, 1U);
+  ASSERT_EQ(hw.tx_pending, 0U);
+
+  /* Relay readback failure at the tick also aborts */
+  fw_reset(&fw, FSD_FW_HW_TYPE_DOS);
+  memset(&sim, 0, sizeof(sim));
+  fw_arm(&fw, &sim, 20.0f);
+  hw.relay_readback_broken = true;
+  sim.now_us += 100000U;
+  fw_tick(&fw, &sim);
+  ASSERT_TRUE((fw.ctx.fault_mask & FSD_FAULT_RELAY_MALFUNCTION) != 0U);
+  ASSERT_EQ(hw.abort_calls, 1U);
+  ASSERT_EQ(hw.tx_pending, 0U);
+}
+
+/* 7. A forward that cannot be enqueued latches FAULT_BYPASS with no phantom TX state */
+static void test_forward_enqueue_failure_latches_bypass(void) {
+  FsdFw fw;
+  TestBusSim sim = {0};
+  fw_reset(&fw, FSD_FW_HW_TYPE_DOS);
+  const FsdHybridConfig m3 = fsd_config_default_m3();
+  fsd_hybrid_init(&fw.ctx, &m3); /* test-only: M3 so the 0x488 is actually modified */
+  fw_arm(&fw, &sim, 25.0f);
+  const Cycle c = {25.0f, 2.0f, 1.8f, 1U, FSD_EAC_ACTIVE, FSD_AP_ACTIVE_FSD, 2U, 4U, FSD_GEAR_D, 2.0f,
+                   FSD_STEER_CTRL_FSD, 0U};
+  for (int i = 0; i < 5; i++) {
+    (void)fw_cycle(&fw, &sim, &c);
+  }
+  ASSERT_EQ(fw.ctx.state, HYBRID_STATE_COOP_ACTIVE);
+  ASSERT_TRUE(fw.ctx.last_tx_angle_valid);
+
+  /* Everything up to the 0x488 forwards fine; the modified 0x488 itself cannot be enqueued */
+  sim.now_us += 20000U;
+  const FsdCanPacket p488 = make_0x488(c.fsd_angle, c.ctrl, true, 0U, sim.cnt_488++ & 0x0FU, sim.now_us);
+  hw.tx_fail = true;
+  const uint32_t mirrors_before = hw.mirror_cnt;
+  fw_rx(&fw, &p488);
+  ASSERT_EQ(fw.ctx.state, HYBRID_STATE_FAULT_BYPASS);
+  ASSERT_TRUE((fw.ctx.fault_mask & FSD_FAULT_FWD_TX_FAILURE) != 0U);
+  ASSERT_TRUE(!hw.relay);
+  ASSERT_TRUE(!fw.relay_engaged);
+  ASSERT_EQ(hw.abort_calls, 1U);
+  ASSERT_EQ(hw.tx_pending, 0U);
+  ASSERT_TRUE(!fw.ctx.last_tx_angle_valid);
+  ASSERT_EQ(fw.tx_overflow_cnt, 1U);
+  /* Only the raw RX frame is mirrored: zero modified-TX receipts for an unsent frame */
+  ASSERT_EQ(hw.mirror_cnt - mirrors_before, 1U);
+  ASSERT_EQ(hw.mirror_log[(hw.mirror_cnt - 1U) % MIRROR_LOG_CAP].returned, 0U);
+
+  /* Latched: queue recovery does not re-arm while driving */
+  hw.tx_fail = false;
+  const uint32_t tx_before = hw.tx_cnt;
+  fw_run(&fw, &sim, &CYC_IDLE_DRIVE, 50);
+  ASSERT_EQ(fw.ctx.state, HYBRID_STATE_FAULT_BYPASS);
+  ASSERT_TRUE(!hw.relay);
+  ASSERT_EQ(hw.tx_cnt, tx_before);
+}
+
+/* 8. Deferred 0xD1 / 0xD8 re-check the gate on the tick and cancel if driving evidence arrived */
+static void test_deferred_maintenance_recheck(void) {
+  FsdFw fw;
+  TestBusSim sim = {0};
+  uint8_t resp[FSD_FW_CTRL_MAX_RESP];
+  fw_reset(&fw, FSD_FW_HW_TYPE_TRES);
+  fw_run(&fw, &sim, &CYC_PARKED, 40);
+  ASSERT_EQ(ctrl(&fw, FSD_REQ_MCU_RESET, 0U, 0U, resp, sim.now_us), 1U);
+  ASSERT_EQ(resp[0], FSD_HOST_OK);
+  ASSERT_EQ(ctrl(&fw, FSD_REQ_ENTER_DFU, FSD_FW_DFU_ROM_BOOTLOADER, 0U, resp, sim.now_us), 1U);
+  ASSERT_EQ(resp[0], FSD_HOST_OK);
+  const uint32_t rejected = fw.ctx.host_stats.rejected_cnt;
+
+  /* Car shifts into Drive and rolls within the 100 ms before the tick */
+  const Cycle roll = {3.0f, 0.0f, 0.0f, 0U, FSD_EAC_AVAILABLE, FSD_AP_AVAILABLE, 1U, 0U, FSD_GEAR_D, 0.0f, 0U, 0U};
+  for (int i = 0; i < 4; i++) {
+    (void)fw_cycle(&fw, &sim, &roll);
+  }
+  fw_tick(&fw, &sim);
+  ASSERT_EQ(hw.reset_calls, 0U);
+  ASSERT_EQ(hw.dfu_calls, 0U);
+  ASSERT_EQ(fw.maint_cancel_cnt, 1U);
+  ASSERT_EQ(fw.pending_maint_req, 0U);
+  ASSERT_EQ(fw.ctx.host_stats.rejected_cnt, rejected + 1U);
+  /* Cancelled for good: parking again does not resurrect it */
+  fw_run(&fw, &sim, &CYC_PARKED, 40);
+  ASSERT_EQ(hw.dfu_calls + hw.reset_calls, 0U);
+}
+
+/* 9. Stale OEM-idle evidence (0x39B / 0x488 / 0x286) cannot unlock the gear == P branch */
+static void test_stale_oem_idle_evidence_locks_parked_branch(void) {
+  const uint8_t skips[3] = {SKIP_39B, SKIP_488, SKIP_286};
+  uint8_t resp[FSD_FW_CTRL_MAX_RESP];
+  for (uint32_t k = 0U; k < 3U; k++) {
+    FsdFw fw;
+    TestBusSim sim = {0};
+    fw_reset(&fw, FSD_FW_HW_TYPE_DOS);
+    fw_run(&fw, &sim, &CYC_PARKED, 40);
+    FsdHostGateContext g = fsd_hybrid_host_gate_ctx(&fw.ctx, sim.now_us);
+    ASSERT_TRUE(fsd_host_maintenance_unlocked(&g)); /* fresh: branch 2 (gear P) unlocks */
+    ASSERT_TRUE(!(g.lv_power_fresh && !g.ignition_drive)); /* branch 1 is not what unlocks */
+
+    Cycle stale = CYC_PARKED;
+    stale.skip = skips[k];
+    fw_run(&fw, &sim, &stale, 30); /* 600 ms > every coop_fresh_us, < 1 s RX timeout */
+    g = fsd_hybrid_host_gate_ctx(&fw.ctx, sim.now_us);
+    ASSERT_TRUE(g.gear_fresh && (g.gear == FSD_GEAR_P) && g.esp_b_fresh && g.standstill);
+    ASSERT_TRUE(!fsd_host_maintenance_unlocked(&g));
+    ASSERT_EQ(ctrl(&fw, FSD_REQ_MCU_RESET, 0U, 0U, resp, sim.now_us), 1U);
+    ASSERT_EQ(resp[0], FSD_HOST_ERR_LOCKED_DRIVING);
+    ASSERT_EQ(fw.pending_maint_req, 0U);
+  }
+}
+
+/* 10. Relay settle window is latched: no blind window after a full u32 microsecond wrap */
+static void test_relay_settle_latch_survives_u32_wrap(void) {
+  FsdFw fw;
+  TestBusSim sim = {0};
+  fw_reset(&fw, FSD_FW_HW_TYPE_TRES);
+  fw_arm(&fw, &sim, 20.0f);
+  fw_run(&fw, &sim, &CYC_IDLE_DRIVE, 10); /* 200 ms split */
+  ASSERT_TRUE(fw.relay_settled);
+  /* 2^32 us + 1 ms after the split the raw elapsed time reads 1 ms again */
+  FsdCanPacket leak = make_0x488(0.0f, 0U, true, 0U, 3U, fw.relay_engaged_ts_us + 1000U);
+  leak.bus = FSD_BUS_PARTY;
+  ASSERT_TRUE(fsd_elapsed_us(leak.ts_us, fw.relay_engaged_ts_us) < FSD_FW_RELAY_SETTLE_US);
+  fw_rx(&fw, &leak);
+  ASSERT_TRUE((fw.ctx.fault_mask & FSD_FAULT_RELAY_MALFUNCTION) != 0U);
+  ASSERT_TRUE(!hw.relay);
+  ASSERT_TRUE(!fw.relay_settled); /* re-armed for the next split */
+}
+
+/* 11. No interception until the required CAN controllers are up */
+static void test_can_not_ready_blocks_interception(void) {
+  FsdFw fw;
+  TestBusSim sim = {0};
+  uint8_t resp[FSD_FW_CTRL_MAX_RESP];
+  fw_reset(&fw, FSD_FW_HW_TYPE_DOS);
+  for (int i = 0; i < 40; i++) {
+    (void)fw_cycle(&fw, &sim, &CYC_IDLE_DRIVE);
+    if ((i % 5) == 4) {
+      fsd_fw_tick_10hz(&fw, sim.now_us, HARNESS_NORMAL, false, true, 13800U);
+    }
+  }
+  ASSERT_TRUE(!fw.relay_engaged);
+  ASSERT_TRUE(!hw.relay);
+  ASSERT_EQ(hw.tx_cnt, 0U);
+  ASSERT_EQ(ctrl(&fw, FSD_REQ_STATUS_READ, 0U, 0U, resp, sim.now_us), 64U);
+  FsdFwStatusV1 st;
+  memcpy(&st, resp, sizeof(st));
+  ASSERT_TRUE((st.flags & FSD_FW_FLAG_HARNESS_READY) == 0U);
+  /* CAN comes up: arming proceeds normally */
+  fw_arm(&fw, &sim, 20.0f);
+}
+
+/* 12. RTR never reaches core/, classic DLC > 8 is dropped, CAN-FD BRS is preserved per frame */
+static void test_rtr_dlc_and_brs_handling(void) {
+  FsdFw fw;
+  TestBusSim sim = {0};
+  fw_reset(&fw, FSD_FW_HW_TYPE_TRES);
+  fw_arm(&fw, &sim, 20.0f);
+
+  /* RTR 0x370 whose (stale) bytes would decode as an EPAS fault: forwarded as RTR, not decoded */
+  sim.now_us += 20000U;
+  FsdCanPacket f370 = make_0x370(0.0f, 0.0f, 0U, FSD_EAC_FAULT, 0U, false, true, sim.cnt_370 & 0x0FU, sim.now_us);
+  CANPacket_t rtr = to_wire(&f370);
+  rtr.meta = CAN_META_RTR;
+  fsd_fw_on_can_rx(&fw, &rtr, sim.now_us);
+  ASSERT_EQ(fw.ctx.fault_mask, FSD_FAULT_NONE);
+  ASSERT_TRUE(hw.relay);
+  ASSERT_EQ(fw.rx_rtr_cnt, 1U);
+  ASSERT_EQ(hw.last_tx_bus, FSD_BUS_AP_PARTY);
+  ASSERT_EQ(hw.last_tx.meta, CAN_META_RTR);
+  ASSERT_EQ(hw.last_tx.addr, FSD_CAN_ID_EPAS_SYS_STATUS);
+
+  /* Classic frame claiming DLC 12: dropped before core/, not forwarded, not mirrored */
+  CANPacket_t bad = to_wire(&f370);
+  bad.data_len_code = 9U;
+  const uint32_t tx_before = hw.tx_cnt;
+  const uint32_t mirrors_before = hw.mirror_cnt;
+  fsd_fw_on_can_rx(&fw, &bad, sim.now_us);
+  ASSERT_EQ(fw.rx_bad_dlc_cnt, 1U);
+  ASSERT_EQ(hw.tx_cnt, tx_before);
+  ASSERT_EQ(hw.mirror_cnt, mirrors_before);
+  ASSERT_EQ(fw.ctx.fault_mask, FSD_FAULT_NONE);
+
+  /* CAN-FD: BRS travels with each frame, independent of the previous one */
+  CANPacket_t fd;
+  memset(&fd, 0, sizeof(fd));
+  fd.fd = 1U;
+  fd.bus = FSD_BUS_PARTY;
+  fd.addr = 0x123U;
+  fd.data_len_code = can_wire_len_to_dlc(16U);
+  fd.meta = CAN_META_BRS;
+  can_wire_set_checksum(&fd);
+  fsd_fw_on_can_rx(&fw, &fd, sim.now_us);
+  ASSERT_EQ(hw.last_tx.meta, CAN_META_BRS);
+  ASSERT_EQ(hw.last_tx_bus, FSD_BUS_AP_PARTY);
+  fd.meta = 0U;
+  fsd_fw_on_can_rx(&fw, &fd, sim.now_us);
+  ASSERT_EQ(hw.last_tx.meta, 0U);
+  ASSERT_TRUE(can_wire_check_checksum(&hw.last_tx)); /* meta is outside the wire checksum */
+}
+
+/* 13. M2a build policy: 0xA5 rejects any enabled config even when parked */
+static void test_m2a_passthrough_lock(void) {
+  FsdFw fw;
+  TestBusSim sim = {0};
+  uint8_t resp[FSD_FW_CTRL_MAX_RESP];
+  fw_reset(&fw, FSD_FW_HW_TYPE_DOS);
+  ASSERT_EQ(FSD_ALLOW_M3_COOP, 0);
+  ASSERT_TRUE(!fw.allow_m3_coop);
+  fw_run(&fw, &sim, &CYC_PARKED, 40);
+
+  FsdHybridConfig next = fsd_config_default_m3();
+  fsd_config_seal(&next);
+  ASSERT_TRUE(next.enabled != 0U);
+  const uint8_t *src = (const uint8_t *)&next;
+  for (uint16_t off = 0U; off < sizeof(next); off += 2U) {
+    const uint16_t word = (uint16_t)(src[off] | (src[off + 1U] << 8U));
+    ASSERT_EQ(ctrl(&fw, FSD_REQ_CONFIG_STAGE, off, word, resp, sim.now_us), 1U);
+    ASSERT_EQ(resp[0], FSD_HOST_OK);
+  }
+  const uint32_t rejected = fw.ctx.host_stats.rejected_cnt;
+  ASSERT_EQ(ctrl(&fw, FSD_REQ_CONFIG_COMMIT, 0U, 0U, resp, sim.now_us), 1U);
+  ASSERT_EQ(resp[0], FSD_HOST_ERR_DISABLED_IN_ROUTE1);
+  ASSERT_EQ(fw.ctx.host_stats.rejected_cnt, rejected + 1U);
+  ASSERT_EQ(fw.ctx.cfg.enabled, 0U);
+  ASSERT_EQ(fw.cfg_stage.enabled, 0U); /* staging restarts from the active pass-through config */
+
+  /* A pass-through (enabled = 0) config is still accepted */
+  FsdHybridConfig pt = fsd_config_default_passthrough();
+  pt.deadzone_nm = 0.7f;
+  fsd_config_seal(&pt);
+  src = (const uint8_t *)&pt;
+  for (uint16_t off = 0U; off < sizeof(pt); off += 2U) {
+    const uint16_t word = (uint16_t)(src[off] | (src[off + 1U] << 8U));
+    ASSERT_EQ(ctrl(&fw, FSD_REQ_CONFIG_STAGE, off, word, resp, sim.now_us), 1U);
+  }
+  ASSERT_EQ(ctrl(&fw, FSD_REQ_CONFIG_COMMIT, 0U, 0U, resp, sim.now_us), 1U);
+  ASSERT_EQ(resp[0], FSD_HOST_OK);
+  ASSERT_EQ(memcmp(&fw.ctx.cfg, &pt, sizeof(pt)), 0);
+
+  /* M3 build policy: the same parked upload arms cooperative steering */
+  fw.allow_m3_coop = true;
+  src = (const uint8_t *)&next;
+  for (uint16_t off = 0U; off < sizeof(next); off += 2U) {
+    const uint16_t word = (uint16_t)(src[off] | (src[off + 1U] << 8U));
+    ASSERT_EQ(ctrl(&fw, FSD_REQ_CONFIG_STAGE, off, word, resp, sim.now_us), 1U);
+  }
+  ASSERT_EQ(ctrl(&fw, FSD_REQ_CONFIG_COMMIT, 0U, 0U, resp, sim.now_us), 1U);
+  ASSERT_EQ(resp[0], FSD_HOST_OK);
+  ASSERT_EQ(fw.ctx.cfg.enabled, next.enabled);
+  Cycle ramp = CYC_IDLE_DRIVE; /* drive away smoothly (a 0 -> 25 m/s step is a speed mismatch) */
+  for (int v = 1; v <= 25; v++) {
+    ramp.v = (float)v;
+    fw_run(&fw, &sim, &ramp, 5);
+  }
+  fw_arm(&fw, &sim, 25.0f);
+  const Cycle c = {25.0f, 2.0f, 1.8f, 1U, FSD_EAC_ACTIVE, FSD_AP_ACTIVE_FSD, 2U, 4U, FSD_GEAR_D, 2.0f,
+                   FSD_STEER_CTRL_FSD, 0U};
+  fw_run(&fw, &sim, &c, 10);
+  ASSERT_EQ(fw.ctx.state, HYBRID_STATE_COOP_ACTIVE);
+}
+
+/* 14. USB and SPI keep independent telemetry chunk staging */
+static void test_per_transport_telemetry_staging(void) {
+  FsdFw fw;
+  TestBusSim sim = {0};
+  uint8_t resp[FSD_FW_CTRL_MAX_RESP];
+  fw_reset(&fw, FSD_FW_HW_TYPE_TRES);
+  fw_arm(&fw, &sim, 20.0f);
+  const Cycle drive = {20.0f, 0.0f, 0.0f, 0U, FSD_EAC_ACTIVE, FSD_AP_ACTIVE_FSD, 2U, 4U, FSD_GEAR_D, 0.5f,
+                       FSD_STEER_CTRL_FSD, 0U};
+  fw_run(&fw, &sim, &drive, 5);
+
+  uint8_t usb[128];
+  uint8_t spi[128];
+  ASSERT_EQ(ctrl_on(&fw, FSD_FW_TRANSPORT_USB, FSD_REQ_TELEM_READ, 0U, 0U, resp, sim.now_us), 64U);
+  memcpy(usb, resp, 64U);
+  ASSERT_EQ(ctrl_on(&fw, FSD_FW_TRANSPORT_SPI, FSD_REQ_TELEM_READ, 0U, 0U, resp, sim.now_us), 64U);
+  memcpy(spi, resp, 64U);
+  ASSERT_EQ(ctrl_on(&fw, FSD_FW_TRANSPORT_USB, FSD_REQ_TELEM_READ, 1U, 0U, resp, sim.now_us), 28U);
+  memcpy(&usb[64], resp, 28U);
+  ASSERT_EQ(ctrl_on(&fw, FSD_FW_TRANSPORT_SPI, FSD_REQ_TELEM_READ, 1U, 0U, resp, sim.now_us), 28U);
+  memcpy(&spi[64], resp, 28U);
+  FsdTelemetryV1 tu;
+  FsdTelemetryV1 ts;
+  memcpy(&tu, usb, sizeof(tu));
+  memcpy(&ts, spi, sizeof(ts));
+  ASSERT_TRUE(fsd_telem_verify(&tu)); /* interleaved reads never splice records */
+  ASSERT_TRUE(fsd_telem_verify(&ts));
+  ASSERT_EQ(tu.seq + 1U, ts.seq);
+}
+
 int main(void) {
   test_can_wire_layout();
   test_default_m2_passthrough_bit_exact();
@@ -652,6 +1024,15 @@ int main(void) {
   test_isr_relay_release_and_relay_malfunction();
   test_845_isolation();
   test_control_protocol_round_trips();
+  test_tx_abort_on_every_relay_release();
+  test_forward_enqueue_failure_latches_bypass();
+  test_deferred_maintenance_recheck();
+  test_stale_oem_idle_evidence_locks_parked_branch();
+  test_relay_settle_latch_survives_u32_wrap();
+  test_can_not_ready_blocks_interception();
+  test_rtr_dlc_and_brs_handling();
+  test_m2a_passthrough_lock();
+  test_per_transport_telemetry_staging();
   printf("test_firmware_bridge: OK\n");
   return 0;
 }

@@ -97,7 +97,8 @@ void process_can(uint8_t can_number) {
         if (can_check_checksum(&to_send)) {
           can_health[can_number].total_tx_cnt += 1U;
           // only send if we have received a packet
-          CANx->sTxMailBox[0].TIR = ((to_send.extended != 0U) ? (to_send.addr << 3) : (to_send.addr << 21)) | (to_send.extended << 2);
+          const uint32_t rtr = ((to_send.meta & CAN_META_RTR) != 0U) ? CAN_TI0R_RTR : 0U;
+          CANx->sTxMailBox[0].TIR = ((to_send.extended != 0U) ? (to_send.addr << 3) : (to_send.addr << 21)) | (to_send.extended << 2) | rtr;
           CANx->sTxMailBox[0].TDTR = to_send.data_len_code;
           BYTE_ARRAY_TO_WORD(CANx->sTxMailBox[0].TDLR, &to_send.data[0]);
           BYTE_ARRAY_TO_WORD(CANx->sTxMailBox[0].TDHR, &to_send.data[4]);
@@ -134,10 +135,13 @@ void can_rx(uint8_t can_number) {
     to_push.rejected = 0U;
     to_push.extended = (CANx->sFIFOMailBox[0].RIR >> 2) & 0x1U;
     to_push.addr = (to_push.extended != 0U) ? (CANx->sFIFOMailBox[0].RIR >> 3) : (CANx->sFIFOMailBox[0].RIR >> 21);
-    to_push.data_len_code = CANx->sFIFOMailBox[0].RDTR & 0xFU;
+    // classic CAN: DLC 9..15 still means 8 data bytes (ISO 11898-1)
+    to_push.data_len_code = MIN(CANx->sFIFOMailBox[0].RDTR & 0xFU, CAN_CLASSIC_MAX_DLC);
     to_push.bus = bus_number;
-    WORD_TO_BYTE_ARRAY(&to_push.data[0], CANx->sFIFOMailBox[0].RDLR);
-    WORD_TO_BYTE_ARRAY(&to_push.data[4], CANx->sFIFOMailBox[0].RDHR);
+    const bool rtr = (CANx->sFIFOMailBox[0].RIR & CAN_RI0R_RTR) != 0U;
+    to_push.meta = rtr ? CAN_META_RTR : 0U;
+    WORD_TO_BYTE_ARRAY(&to_push.data[0], rtr ? 0U : CANx->sFIFOMailBox[0].RDLR);
+    WORD_TO_BYTE_ARRAY(&to_push.data[4], rtr ? 0U : CANx->sFIFOMailBox[0].RDHR);
     can_set_checksum(&to_push);
 
     // fsd-hybrid Modify-on-Forward: core FSM observe + transform, internal forward TX,
@@ -163,8 +167,14 @@ static void CAN3_TX_IRQ_Handler(void) { process_can(2); }
 static void CAN3_RX0_IRQ_Handler(void) { can_rx(2); }
 static void CAN3_SCE_IRQ_Handler(void) { can_sce(2); }
 
+void can_abort_hw_tx(uint8_t can_number) {
+  CAN_TypeDef *CANx = CANIF_FROM_CAN_NUM(can_number);
+  // ABRQx are set-only; direct write leaves the rc_w1 status flags (RQCP/TXOK/ALST/TERR) alone
+  CANx->TSR = CAN_TSR_ABRQ0 | CAN_TSR_ABRQ1 | CAN_TSR_ABRQ2;
+}
+
 bool can_init(uint8_t can_number) {
-  bool ret = false;
+  bool ret = true;
 
   REGISTER_INTERRUPT(CAN1_TX_IRQn, CAN1_TX_IRQ_Handler, CAN_INTERRUPT_RATE, FAULT_INTERRUPT_RATE_CAN_1)
   REGISTER_INTERRUPT(CAN1_RX0_IRQn, CAN1_RX0_IRQ_Handler, CAN_INTERRUPT_RATE, FAULT_INTERRUPT_RATE_CAN_1)
@@ -176,12 +186,14 @@ bool can_init(uint8_t can_number) {
   REGISTER_INTERRUPT(CAN3_RX0_IRQn, CAN3_RX0_IRQ_Handler, CAN_INTERRUPT_RATE, FAULT_INTERRUPT_RATE_CAN_3)
   REGISTER_INTERRUPT(CAN3_SCE_IRQn, CAN3_SCE_IRQ_Handler, CAN_INTERRUPT_RATE, FAULT_INTERRUPT_RATE_CAN_3)
 
-  if (can_number != 0xffU) {
+  if (can_number < PANDA_CAN_CNT) {
     CAN_TypeDef *CANx = CANIF_FROM_CAN_NUM(can_number);
     ret &= can_set_speed(can_number);
     ret &= llcan_init(CANx);
     // in case there are queued up messages
     process_can(can_number);
+  } else {
+    ret = false;
   }
   return ret;
 }

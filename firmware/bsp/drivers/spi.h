@@ -29,6 +29,18 @@ static uint8_t spi_buf_ready[1];
 // doesn't cleanly see what we queued, the host ends up sending its request again, and a
 // repeat of the request we last handled (same id) gets the same response again instead
 // of running twice. So it never matters how long we take to get to it.
+//
+// fsd-hybrid reply cache: the last handled request is identified by (packet id, request CRC32).
+// A transfer carrying the same id AND the same CRC is a retransmission: the cached response
+// in spi_buf_tx is re-queued unchanged and the endpoint handler does NOT run again (no second
+// telemetry pop, no second 0xD1/0xD8). A new id, or the same id with a different CRC, is a new
+// request. See docs/firmware-protocol.md.
+//
+// ISR latency budget (all IRQs share one NVIC priority, so this delays CAN and the 10 Hz tick):
+// per CS edge at most one CRC32 over <= SPI_BUF_SIZE (4 KiB) request bytes, one endpoint
+// handler, and one CRC32 over the response. The CAN mirror read copies at most
+// SPI_CAN_READ_MAX_LEN bytes (<= 73 packets) per request; the host simply reads again.
+#define SPI_CAN_READ_MAX_LEN 1024U
 #define SPI_SLAVE_READY 0x3CU
 #define SPI_ACK 0xC3U
 #define SPI_NACK 0x5AU
@@ -71,11 +83,11 @@ static bool spi_handle_endpoint(uint8_t endpoint, const uint8_t *data, uint16_t 
     if (data_len >= sizeof(ControlPacket_t)) {
       ControlPacket_t ctrl = {0};
       (void)memcpy((uint8_t*)&ctrl, data, sizeof(ControlPacket_t));
-      *resp_len = (uint16_t)comms_control_handler(&ctrl, resp);
+      *resp_len = (uint16_t)comms_control_handler(&ctrl, resp, COMMS_TRANSPORT_SPI);
       ack = true;
     }
   } else if ((endpoint == 1U) || (endpoint == 0x81U)) {
-    *resp_len = (uint16_t)comms_can_read(resp, max_resp_len);
+    *resp_len = (uint16_t)comms_can_read(resp, MIN(max_resp_len, SPI_CAN_READ_MAX_LEN), COMMS_TRANSPORT_SPI);
     ack = true;
   } else if (endpoint == 2U) {
     comms_endpoint2_write(data, data_len);

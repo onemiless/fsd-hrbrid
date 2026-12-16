@@ -121,15 +121,45 @@ bus_config_t bus_config[PANDA_CAN_CNT] = {
   { .bus_lookup = 2U, .can_num_lookup = 2U, .can_speed = 5000U, .can_data_speed = 20000U, .canfd_auto = false, .canfd_enabled = false, .brs_enabled = false, .canfd_non_iso = false },
 };
 
-void can_init_all(void) {
-  for (uint8_t i=0U; i < PANDA_CAN_CNT; i++) {
-    bus_config[i].canfd_enabled = false;
+// (Re)initialize one CAN controller; each blocking wait inside is bounded by CAN_INIT_TIMEOUT_MS
+bool can_init_bus(uint8_t can_number) {
+  bool ret = false;
+  if (can_number < PANDA_CAN_CNT) {
+    bus_config[can_number].canfd_enabled = false;
     #ifndef CANFD
-      bus_config[i].can_data_speed = 0U;
+      bus_config[can_number].can_data_speed = 0U;
     #endif
-    can_clear(can_queues[i]);
-    (void)can_init(i);
+    can_clear(can_queues[can_number]);
+    ret = can_init(can_number);
   }
+  return ret;
+}
+
+// fsd-hybrid needs CAN1 and CAN3 (Bus 0 party / Bus 2 AP party in either harness orientation);
+// CAN2 is still initialized but not required.
+#define CAN_REQUIRED_MASK ((1U << 0) | (1U << 2))
+
+// Returns true only if every required controller initialized cleanly
+bool can_init_all(void) {
+  uint8_t ok_mask = 0U;
+  for (uint8_t i=0U; i < PANDA_CAN_CNT; i++) {
+    ok_mask |= can_init_bus(i) ? (uint8_t)(1U << i) : 0U;
+  }
+  return (ok_mask & CAN_REQUIRED_MASK) == CAN_REQUIRED_MASK;
+}
+
+// Per-driver (bxcan.h / fdcan.h): cancel whatever sits in the controller's TX mailboxes / buffers
+void can_abort_hw_tx(uint8_t can_number);
+
+// Relay release: no forward may reach a bus once the split closes. Clears every software TX
+// queue, then aborts the hardware mailboxes. A frame already on the wire cannot be recalled.
+void can_abort_all_tx(void) {
+  ENTER_CRITICAL();
+  for (uint8_t i = 0U; i < PANDA_CAN_CNT; i++) {
+    can_clear(can_queues[i]);
+    can_abort_hw_tx(i);
+  }
+  EXIT_CRITICAL();
 }
 
 void can_set_orientation(bool flipped) {
