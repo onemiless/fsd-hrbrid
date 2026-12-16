@@ -36,8 +36,11 @@ typedef enum {
   FSD_HOST_ERR_UNKNOWN_CMD = 3U
 } FsdHostGateResult;
 
+/* Every field must come from positively validated, fresh CAN evidence; default = LOCKED */
 typedef struct {
+  bool lv_power_fresh;   /* Checksum+counter validated 0x221 received recently */
   bool ignition_drive;
+  bool esp_b_fresh;      /* Validated 0x155 received recently */
   bool standstill;
   bool gear_fresh;
   uint8_t gear;
@@ -55,10 +58,11 @@ static inline bool fsd_host_maintenance_unlocked(const FsdHostGateContext *ctx) 
   if (ctx == NULL) {
     return false;
   }
-  if (!ctx->ignition_drive && ctx->standstill) {
+  /* Missing or stale evidence evaluates as LOCKED */
+  if (ctx->lv_power_fresh && !ctx->ignition_drive && ctx->esp_b_fresh && ctx->standstill) {
     return true;
   }
-  return ctx->gear_fresh && (ctx->gear == FSD_GEAR_P) && ctx->standstill &&
+  return ctx->gear_fresh && (ctx->gear == FSD_GEAR_P) && ctx->esp_b_fresh && ctx->standstill &&
          !ctx->fsd_active && !ctx->cruise_enabled;
 }
 

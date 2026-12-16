@@ -46,6 +46,7 @@ typedef struct {
   uint8_t cnt_311;
   uint8_t cnt_221;
   uint32_t now_us;
+  bool suppress_3bit_marker; /* Encode 3-bit 0x488 but never send the 0x489 fingerprint */
 } TestBusSim;
 
 static inline FsdCanPacket make_0x488(float phys_angle_deg, uint8_t raw_ctrl_type, bool three_bit,
@@ -232,7 +233,7 @@ static inline void sim_feed_healthy_cycle(FsdHybridContext *ctx, TestBusSim *sim
                                           FsdCanPacket *out_488, int *out_488_dest) {
   sim->now_us += 20000U; /* 20 ms step (50 Hz) */
 
-  if (three_bit) {
+  if (three_bit && !sim->suppress_3bit_marker) {
     FsdCanPacket marker = {.addr = FSD_CAN_ID_DAS_REDUNDANT_BRK, .bus = FSD_BUS_AP_PARTY, .len = 8U, .ts_us = sim->now_us};
     (void)fsd_hybrid_process_rx_and_fwd(ctx, &marker);
   }
@@ -275,6 +276,12 @@ static inline void sim_feed_healthy_cycle(FsdHybridContext *ctx, TestBusSim *sim
   }
 }
 
+/* Validated (checksum + consecutive counter) 0x221 frame */
+static inline void sim_feed_0x221(FsdHybridContext *ctx, TestBusSim *sim, uint8_t power_state) {
+  FsdCanPacket p221 = make_0x221(power_state, sim->cnt_221++ & 0x0FU, sim->now_us);
+  (void)fsd_hybrid_process_rx_and_fwd(ctx, &p221);
+}
+
 static inline void sim_arm_to_passthrough_at_speed(FsdHybridContext *ctx, TestBusSim *sim, float v_mps) {
   for (int i = 0; i < 40; i++) {
     sim_feed_healthy_cycle(ctx, sim, v_mps, 0.0f, 0.0f, 0U, FSD_EAC_AVAILABLE,
@@ -285,7 +292,7 @@ static inline void sim_arm_to_passthrough_at_speed(FsdHybridContext *ctx, TestBu
   }
   fsd_hybrid_tick_10hz(ctx, sim->now_us, true, 13800U);
   ASSERT_EQ(ctx->state, HYBRID_STATE_PASSTHROUGH);
-  ASSERT_EQ(ctx->steer_proto, FSD_STEER_PROTO_THREE_BIT);
+  ASSERT_EQ(ctx->steer_proto, sim->suppress_3bit_marker ? FSD_STEER_PROTO_UNKNOWN : FSD_STEER_PROTO_THREE_BIT);
   ASSERT_TRUE(fsd_hybrid_want_relay_intercept(ctx));
 }
 

@@ -14,6 +14,7 @@
 #define FSD_ISO_LATERAL_JERK_MPS3  (3.0f + (9.81f * 0.06f)) /* ~3.5886 m/s^3 */
 #define FSD_STEER_FREQ_HZ          50.0f
 #define FSD_STEER_DT_S             (1.0f / FSD_STEER_FREQ_HZ)
+#define FSD_STEER_DT_US            20000U
 #define FSD_MAX_STEER_ANGLE_DEG    360.0f
 #define FSD_MAX_ANGLE_RATE_DEG     5.0f   /* deg per 20 ms frame (EPAS limit) */
 #define FSD_SPEED_MISMATCH_MAX_MPS 2.0f
@@ -37,7 +38,10 @@ typedef struct {
   uint8_t bus;
   uint8_t len;
   uint8_t max_counter;
-  uint32_t timeout_us;
+  uint32_t timeout_us;     /* Hard RX timeout -> FAULT_BYPASS (10 Hz supervisor) */
+  uint32_t coop_fresh_us;  /* Tight per-message deadline checked on every 0x488 coop decision */
+  uint8_t min_samples;     /* Continuous valid samples required before arming */
+  uint8_t valid_samples;   /* Consecutive valid frames (saturating), reset on any invalid frame */
   bool seen;
   bool checksum_ok;
   bool qf_ok;
@@ -97,15 +101,17 @@ static inline void fsd_safety_init(FsdSafetyMonitor *mon) {
     uint8_t len;
     uint8_t max_cnt;
     uint32_t timeout_us;
+    uint32_t coop_fresh_us;
+    uint8_t min_samples;
   } defs[FSD_RX_SLOT_COUNT] = {
-    {FSD_CAN_ID_DAS_STEERING_CTRL, FSD_BUS_AP_PARTY, 4U, 15U, 1000000U},
-    {FSD_CAN_ID_DAS_CONTROL,       FSD_BUS_AP_PARTY, 8U,  7U, 1000000U},
-    {FSD_CAN_ID_DAS_STATUS,        FSD_BUS_AP_PARTY, 8U, 15U, 1000000U},
-    {FSD_CAN_ID_EPAS_SYS_STATUS,   FSD_BUS_PARTY,    8U, 15U, 1000000U},
-    {FSD_CAN_ID_DI_SPEED,          FSD_BUS_PARTY,    8U, 15U, 1000000U},
-    {FSD_CAN_ID_ESP_B,             FSD_BUS_PARTY,    8U, 15U, 1000000U},
-    {FSD_CAN_ID_ESP_STATUS,        FSD_BUS_PARTY,    8U, 15U, 1000000U},
-    {FSD_CAN_ID_DI_STATE,          FSD_BUS_PARTY,    8U, 15U, 1000000U},
+    {FSD_CAN_ID_DAS_STEERING_CTRL, FSD_BUS_AP_PARTY, 4U, 15U, 1000000U, 100000U, 5U}, /* 50 Hz */
+    {FSD_CAN_ID_DAS_CONTROL,       FSD_BUS_AP_PARTY, 8U,  7U, 1000000U, 200000U, 5U}, /* 25 Hz */
+    {FSD_CAN_ID_DAS_STATUS,        FSD_BUS_AP_PARTY, 8U, 15U, 1000000U, 500000U, 3U}, /* 10 Hz */
+    {FSD_CAN_ID_EPAS_SYS_STATUS,   FSD_BUS_PARTY,    8U, 15U, 1000000U,  50000U, 5U}, /* 100 Hz */
+    {FSD_CAN_ID_DI_SPEED,          FSD_BUS_PARTY,    8U, 15U, 1000000U, 100000U, 5U}, /* 50 Hz */
+    {FSD_CAN_ID_ESP_B,             FSD_BUS_PARTY,    8U, 15U, 1000000U, 100000U, 5U}, /* 50 Hz */
+    {FSD_CAN_ID_ESP_STATUS,        FSD_BUS_PARTY,    8U, 15U, 1000000U, 100000U, 5U}, /* 50 Hz */
+    {FSD_CAN_ID_DI_STATE,          FSD_BUS_PARTY,    8U, 15U, 1000000U, 500000U, 3U}, /* 10 Hz */
   };
   for (uint8_t i = 0U; i < FSD_RX_SLOT_COUNT; i++) {
     mon->slots[i].addr = defs[i].addr;
@@ -113,6 +119,8 @@ static inline void fsd_safety_init(FsdSafetyMonitor *mon) {
     mon->slots[i].len = defs[i].len;
     mon->slots[i].max_counter = defs[i].max_cnt;
     mon->slots[i].timeout_us = defs[i].timeout_us;
+    mon->slots[i].coop_fresh_us = defs[i].coop_fresh_us;
+    mon->slots[i].min_samples = defs[i].min_samples;
     mon->slots[i].checksum_ok = true;
     mon->slots[i].qf_ok = true;
   }
@@ -167,6 +175,9 @@ static inline bool fsd_safety_rx_check(FsdSafetyMonitor *mon, const FsdCanPacket
   const bool valid = fsd_safety_slot_valid(slot);
   if (!valid) {
     mon->rx_invalid_cnt++;
+    slot->valid_samples = 0U;
+  } else if (slot->valid_samples < 255U) {
+    slot->valid_samples++;
   }
   return valid;
 }
@@ -196,6 +207,7 @@ static inline bool fsd_safety_check_timeouts(FsdSafetyMonitor *mon, uint32_t now
     }
     if (fsd_elapsed_us(now_us, slot->last_ts_us) > slot->timeout_us) {
       slot->lagging = true;
+      slot->valid_samples = 0U;
     }
     if (!fsd_safety_slot_valid(slot)) {
       all_ok = false;
@@ -216,6 +228,29 @@ static inline bool fsd_safety_all_healthy(const FsdSafetyMonitor *mon) {
   return true;
 }
 
+/* Every critical slot valid AND received within its tight per-message coop deadline */
+static inline bool fsd_safety_coop_fresh(const FsdSafetyMonitor *mon, uint32_t now_us) {
+  if (!fsd_safety_all_healthy(mon)) {
+    return false;
+  }
+  for (uint8_t i = 0U; i < FSD_RX_SLOT_COUNT; i++) {
+    if (fsd_elapsed_us(now_us, mon->slots[i].last_ts_us) > mon->slots[i].coop_fresh_us) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/* Every critical slot has accumulated its minimum continuous healthy samples */
+static inline bool fsd_safety_arming_samples_ok(const FsdSafetyMonitor *mon) {
+  for (uint8_t i = 0U; i < FSD_RX_SLOT_COUNT; i++) {
+    if (mon->slots[i].valid_samples < mon->slots[i].min_samples) {
+      return false;
+    }
+  }
+  return true;
+}
+
 /* ISO 11270 single-step delta & absolute angle bounds at fudged speed */
 static inline void fsd_iso_angle_bounds_deg(float v_min_mps, float *max_angle_deg_out, float *max_delta_deg_out) {
   const float fudged_v = ((v_min_mps - 1.0f) > 1.0f) ? (v_min_mps - 1.0f) : 1.0f;
@@ -229,6 +264,10 @@ static inline void fsd_iso_angle_bounds_deg(float v_min_mps, float *max_angle_de
 }
 
 static inline float fsd_iso_clamp_angle_deg(float desired_deg, float last_deg, float v_min_mps) {
+  if (!isfinite(desired_deg) || !isfinite(last_deg) || !isfinite(v_min_mps)) {
+    /* Hold last finite output; the integer verifier rejects any resulting violation */
+    return isfinite(last_deg) ? last_deg : 0.0f;
+  }
   float max_angle_deg = 0.0f;
   float max_delta_deg = 0.0f;
   fsd_iso_angle_bounds_deg(v_min_mps, &max_angle_deg, &max_delta_deg);
@@ -239,6 +278,9 @@ static inline float fsd_iso_clamp_angle_deg(float desired_deg, float last_deg, f
 
 /* Independent verifier with 0.15 deg CAN quantization tolerance (matching +1 in 0.1 deg units) */
 static inline bool fsd_iso_verify_angle_deg(float cmd_deg, float last_deg, float v_min_mps) {
+  if (!isfinite(cmd_deg) || !isfinite(last_deg) || !isfinite(v_min_mps)) {
+    return false;
+  }
   const float tol_deg = 0.15f;
   float max_angle_deg = 0.0f;
   float max_delta_deg = 0.0f;
@@ -251,4 +293,38 @@ static inline bool fsd_iso_verify_angle_deg(float cmd_deg, float last_deg, float
     return false;
   }
   return true;
+}
+
+/*
+ * Exact integer CAN bounds in 0.1 deg (opendbc/safety/lateral.h:376,387 style +1 tolerance).
+ * The per-frame delta scales with elapsed dt, capped at the 20 ms nominal frame so a stale
+ * gap never relaxes the single-step EPAS rate limit. Returns false on dt == 0 or NaN/Inf.
+ */
+static inline bool fsd_iso_bounds_01deg(float v_min_mps, uint32_t dt_us,
+                                        int32_t *max_angle_01deg, int32_t *max_delta_01deg) {
+  if (!isfinite(v_min_mps) || (dt_us == 0U)) {
+    return false;
+  }
+  float max_angle_deg = 0.0f;
+  float max_delta_deg = 0.0f;
+  fsd_iso_angle_bounds_deg(v_min_mps, &max_angle_deg, &max_delta_deg);
+  const float scale = (dt_us >= FSD_STEER_DT_US) ? 1.0f : ((float)dt_us / (float)FSD_STEER_DT_US);
+  *max_angle_01deg = (int32_t)(max_angle_deg * 10.0f) + 1;
+  *max_delta_01deg = (int32_t)(max_delta_deg * 10.0f * scale) + 1;
+  return true;
+}
+
+/* Independent verifier on the exact integer written to 0x488 vs what EPAS last received */
+static inline bool fsd_iso_verify_angle_01deg(int32_t out_01deg, int32_t last_tx_01deg,
+                                              uint32_t dt_us, float v_min_mps) {
+  int32_t max_angle_01deg = 0;
+  int32_t max_delta_01deg = 0;
+  if (!fsd_iso_bounds_01deg(v_min_mps, dt_us, &max_angle_01deg, &max_delta_01deg)) {
+    return false;
+  }
+  if ((out_01deg > max_angle_01deg) || (out_01deg < -max_angle_01deg)) {
+    return false;
+  }
+  const int32_t step = out_01deg - last_tx_01deg;
+  return (step <= max_delta_01deg) && (step >= -max_delta_01deg);
 }

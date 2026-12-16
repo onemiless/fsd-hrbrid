@@ -3,6 +3,8 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#include <math.h>
+
 #include "core/can_packet.h"
 
 /* Tesla Model 3/Y Party CAN message IDs */
@@ -26,10 +28,16 @@
 #define FSD_EPAS_SAS_ZERO_RAW 8192
 #define FSD_EPAS_TORQUE_ZERO_RAW 2050
 
+/*
+ * UNKNOWN (0) until positively fingerprinted (0x489 Bus 2 / 0x054 Bus 0 -> THREE_BIT)
+ * or forced by config. 0x488 is never modified while UNKNOWN.
+ * Values 1..3 match FsdProtoOverride.
+ */
 typedef enum {
-  FSD_STEER_PROTO_LEGACY_2BIT = 0U,
-  FSD_STEER_PROTO_FSD14_2BIT = 1U,
-  FSD_STEER_PROTO_THREE_BIT = 2U
+  FSD_STEER_PROTO_UNKNOWN = 0U,
+  FSD_STEER_PROTO_LEGACY_2BIT = 1U,
+  FSD_STEER_PROTO_FSD14_2BIT = 2U,
+  FSD_STEER_PROTO_THREE_BIT = 3U
 } FsdSteerProtocol;
 
 /* Logical steering control type after normalizing 2-bit / FSD14 / 3-bit */
@@ -113,7 +121,7 @@ typedef struct {
   uint8_t hands_on_state;
   uint8_t blindspot_left;
   uint8_t blindspot_right;
-  uint8_t fused_speed_limit_kph;
+  uint8_t fused_speed_limit_kph; /* 0 when NONE/SNA (raw 0, 30, 31) */
   uint8_t counter;
 } FsdDasStatusMsg;
 
@@ -142,12 +150,15 @@ typedef struct {
   uint8_t autopark_state;
   bool cruise_enabled;
   bool summon_now;
+  bool speed_units_kph;   /* DI_speedUnits (bit 24): 0 = MPH, 1 = KPH */
   uint8_t counter;
 } FsdDiStateMsg;
 
 typedef struct {
   uint8_t gear;
   uint8_t accel_pedal_pos_raw;
+  bool accel_pedal_valid;     /* false when raw == 255 (SNA) */
+  float accel_pedal_pos_pct;  /* DI_accelPedalPos 0.4 %/bit; 0 when SNA */
   uint8_t counter;
 } FsdDiSystemStatusMsg;
 
@@ -260,6 +271,16 @@ static inline bool fsd_is_steer_ctrl_coop_eligible(uint8_t logical_ctrl_type) {
 }
 
 static inline uint8_t fsd_normalize_steer_ctrl_type(FsdSteerProtocol proto, uint8_t raw_type) {
+  if (proto == FSD_STEER_PROTO_UNKNOWN) {
+    /* Ambiguous width: never classify as ANGLE_CONTROL; any nonzero value means OEM active */
+    if (raw_type == 0U) {
+      return FSD_STEER_CTRL_NONE;
+    }
+    if (raw_type == 3U) {
+      return FSD_STEER_CTRL_EMERGENCY_LANE_KEEP;
+    }
+    return (raw_type > 3U) ? FSD_STEER_CTRL_FSD : FSD_STEER_CTRL_LANE_KEEP_ASSIST;
+  }
   if (proto == FSD_STEER_PROTO_FSD14_2BIT) {
     if (raw_type == 1U) {
       return FSD_STEER_CTRL_LANE_KEEP_ASSIST;
@@ -277,7 +298,8 @@ static inline bool fsd_decode_steering_control(const FsdCanPacket *pkt, FsdSteer
   }
   const int32_t raw_angle = (int32_t)((((uint32_t)pkt->data[0] & 0x7FU) << 8U) | (uint32_t)pkt->data[1]);
   const int32_t can_01deg = raw_angle - FSD_STEERING_ZERO_RAW;
-  const uint8_t raw_type = (proto == FSD_STEER_PROTO_THREE_BIT)
+  /* UNKNOWN reads the 3-bit superset field (bits 7..5) so 3-bit values > 3 are never aliased */
+  const uint8_t raw_type = ((proto == FSD_STEER_PROTO_THREE_BIT) || (proto == FSD_STEER_PROTO_UNKNOWN))
                              ? (uint8_t)((pkt->data[2] >> 5U) & 0x07U)
                              : (uint8_t)((pkt->data[2] >> 6U) & 0x03U);
   out->angle_can_01deg = can_01deg;
@@ -289,21 +311,42 @@ static inline bool fsd_decode_steering_control(const FsdCanPacket *pkt, FsdSteer
   return true;
 }
 
+/* Physical left-positive angle in 0.1 deg units carried by a 0x488 payload */
+static inline int32_t fsd_steering_phys_01deg(const FsdCanPacket *pkt) {
+  const int32_t raw_angle = (int32_t)((((uint32_t)pkt->data[0] & 0x7FU) << 8U) | (uint32_t)pkt->data[1]);
+  return FSD_STEERING_ZERO_RAW - raw_angle;
+}
+
+/* Round finite physical deg to 0.1 deg units; caller guarantees isfinite() and |deg| < 3276.7 */
+static inline int32_t fsd_deg_to_01deg(float deg) {
+  const float f = deg * 10.0f;
+  return (int32_t)((f >= 0.0f) ? (f + 0.5f) : (f - 0.5f));
+}
+
 /*
  * Modify ONLY DAS_steeringAngleRequest and DAS_steeringControlChecksum in-place.
+ * phys_01deg is the exact physical left-positive request in 0.1 deg units.
  * Preserves haptic bit, ctrl_type bits (2-bit or 3-bit), and rolling 4-bit counter verbatim.
  */
-static inline bool fsd_encode_steering_angle_inplace(FsdCanPacket *pkt, float phys_angle_deg) {
-  if ((pkt->addr != FSD_CAN_ID_DAS_STEERING_CTRL) || (pkt->len != 4U)) {
+static inline bool fsd_encode_steering_01deg_inplace(FsdCanPacket *pkt, int32_t phys_01deg) {
+  if ((pkt->addr != FSD_CAN_ID_DAS_STEERING_CTRL) || (pkt->len != 4U) || (pkt->extended != 0U)) {
     return false;
   }
-  const float can_01deg_f = -phys_angle_deg * 10.0f;
-  const int32_t can_01deg = (int32_t)((can_01deg_f >= 0.0f) ? (can_01deg_f + 0.5f) : (can_01deg_f - 0.5f));
-  const int32_t raw_angle = fsd_clampi(can_01deg + FSD_STEERING_ZERO_RAW, 0, 32767);
+  const int32_t raw_angle = FSD_STEERING_ZERO_RAW - phys_01deg;
+  if ((raw_angle < 0) || (raw_angle > 32767)) {
+    return false;
+  }
   pkt->data[0] = (uint8_t)((pkt->data[0] & 0x80U) | (((uint32_t)raw_angle >> 8U) & 0x7FU));
   pkt->data[1] = (uint8_t)((uint32_t)raw_angle & 0xFFU);
   pkt->data[3] = fsd_tesla_compute_checksum(pkt);
   return true;
+}
+
+static inline bool fsd_encode_steering_angle_inplace(FsdCanPacket *pkt, float phys_angle_deg) {
+  if (!isfinite(phys_angle_deg) || (fabsf(phys_angle_deg) > 1638.4f)) {
+    return false;
+  }
+  return fsd_encode_steering_01deg_inplace(pkt, fsd_deg_to_01deg(phys_angle_deg));
 }
 
 static inline bool fsd_decode_epas_status(const FsdCanPacket *pkt, FsdEpasStatusMsg *out) {
@@ -352,7 +395,8 @@ static inline bool fsd_decode_das_status(const FsdCanPacket *pkt, FsdDasStatusMs
   out->autopilot_state = (uint8_t)(pkt->data[0] & 0x0FU);
   out->blindspot_left = (uint8_t)((pkt->data[0] >> 4U) & 0x03U);
   out->blindspot_right = (uint8_t)((pkt->data[0] >> 6U) & 0x03U);
-  out->fused_speed_limit_kph = (uint8_t)((pkt->data[1] & 0x1FU) * 5U);
+  const uint8_t raw_limit = (uint8_t)(pkt->data[1] & 0x1FU);
+  out->fused_speed_limit_kph = ((raw_limit == 0U) || (raw_limit >= 30U)) ? 0U : (uint8_t)(raw_limit * 5U);
   out->hands_on_state = (uint8_t)((pkt->data[5] >> 2U) & 0x0FU);
   out->auto_lane_change_state = (uint8_t)((((uint8_t)pkt->data[6] & 0x07U) << 2U) | (pkt->data[5] >> 6U));
   out->counter = (uint8_t)(pkt->data[6] >> 4U);
@@ -405,6 +449,7 @@ static inline bool fsd_decode_di_state(const FsdCanPacket *pkt, FsdDiStateMsg *o
   out->autopark_state = autopark;
   out->cruise_enabled = (cruise == 2U) || (cruise == 3U) || (cruise == 4U) || (cruise == 6U) || (cruise == 7U);
   out->summon_now = (autopark == 3U) || (autopark == 4U) || (autopark == 9U);
+  out->speed_units_kph = (pkt->data[3] & 0x01U) != 0U;
   out->counter = (uint8_t)(pkt->data[1] & 0x0FU);
   return true;
 }
@@ -415,6 +460,8 @@ static inline bool fsd_decode_di_system_status(const FsdCanPacket *pkt, FsdDiSys
   }
   out->gear = (uint8_t)((pkt->data[2] >> 5U) & 0x07U);
   out->accel_pedal_pos_raw = pkt->data[4];
+  out->accel_pedal_valid = (pkt->data[4] != 255U);
+  out->accel_pedal_pos_pct = out->accel_pedal_valid ? (0.4f * (float)pkt->data[4]) : 0.0f;
   out->counter = (uint8_t)(pkt->data[1] & 0x0FU);
   return true;
 }

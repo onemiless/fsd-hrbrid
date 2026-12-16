@@ -7,9 +7,25 @@
 #include "core/config.h"
 
 #define FSD_TELEM_MAGIC 0x4654U /* "FT" */
-#define FSD_TELEM_VERSION 1U
+#define FSD_TELEM_VERSION 2U
 #define FSD_TELEM_RING_CAP 16U  /* Power of 2; SPSC lock-free ring */
 #define FSD_TELEM_RING_MASK (FSD_TELEM_RING_CAP - 1U)
+
+#define FSD_STEER_EVT_MAGIC 0x4653U /* "FS" */
+#define FSD_STEER_EVT_VERSION 1U
+#define FSD_STEER_EVT_RING_CAP 64U  /* Power of 2; SPSC lock-free ring */
+#define FSD_STEER_EVT_RING_MASK (FSD_STEER_EVT_RING_CAP - 1U)
+
+/*
+ * SPSC publication fence: producer writes the slot, fences, then publishes head;
+ * consumer reads head, fences, copies the slot, fences, then releases tail.
+ * volatile alone does not order the payload copy against the index store.
+ */
+#if defined(__GNUC__)
+#define FSD_MEMORY_BARRIER() __atomic_thread_fence(__ATOMIC_SEQ_CST)
+#else
+#error "FSD_MEMORY_BARRIER: unsupported compiler"
+#endif
 
 /* Telemetry boolean flags bitmask */
 #define FSD_TFLAG_RELAY_INTERCEPT (1U << 0)
@@ -22,6 +38,31 @@
 #define FSD_TFLAG_COOP_ENABLED    (1U << 7)
 #define FSD_TFLAG_MAINT_UNLOCKED  (1U << 8)
 #define FSD_TFLAG_MODIFIED_0X488  (1U << 9)
+
+/* Why a forwarded 0x488 was (or was not) cooperatively modified */
+typedef enum {
+  FSD_GUARD_NONE = 0U,            /* Eligible (modified, or below deadzone in PASSTHROUGH) */
+  FSD_GUARD_BAD_CHECKSUM = 1U,
+  FSD_GUARD_PROTO_UNKNOWN = 2U,
+  FSD_GUARD_ELK = 3U,
+  FSD_GUARD_AEB = 4U,             /* DAS_aebEvent != 0 (active, fault or SNA) */
+  FSD_GUARD_AUTOPARK = 5U,
+  FSD_GUARD_SUMMON = 6U,
+  FSD_GUARD_BRAKE = 7U,
+  FSD_GUARD_DRIVER_OVERRIDE = 8U, /* Hard torque or hands-on level 3 */
+  FSD_GUARD_REENTRY_LATCH = 9U,
+  FSD_GUARD_CONFIG_DISABLED = 10U,
+  FSD_GUARD_RX_STALE = 11U,       /* Invalid or past per-message coop deadline */
+  FSD_GUARD_AP_INACTIVE = 12U,
+  FSD_GUARD_CTRL_INELIGIBLE = 13U,
+  FSD_GUARD_EPAS_INACTIVE = 14U,
+  FSD_GUARD_STANDSTILL = 15U,
+  FSD_GUARD_HIGH_G = 16U,         /* OEM at ISO limit: unmodified */
+  FSD_GUARD_HIGH_G_WITHDRAW = 17U,/* Near ISO limit: smooth forced return */
+  FSD_GUARD_NO_TX_REF = 18U,
+  FSD_GUARD_LIMITER_FAULT = 19U,
+  FSD_GUARD_FORCE_RETURN = 20U    /* Intervention timeout latch */
+} FsdGuardReason;
 
 /*
  * Fixed-layout read-only telemetry snapshot streamed from Panda to C3 845.
@@ -69,13 +110,45 @@ typedef struct {
 
   /* Panda health & isolation diagnostics */
   uint16_t voltage_mv;
-  uint16_t reserved;
+  uint8_t accel_pedal_pos_pct;    /* 0x118 DI_accelPedalPos rounded %, 255 = SNA */
+  uint8_t speed_units_kph;        /* 0x286 DI_speedUnits: 0 = MPH, 1 = KPH */
   uint32_t rx_invalid_cnt;
   uint32_t host_rejected_cnt;
   uint32_t host_overflow_cnt;
 
   uint32_t crc32;
 } FsdTelemetryV1;
+
+/* Per-forwarded-0x488 (50 Hz) steering decision event; angles physical left-positive */
+typedef struct {
+  uint16_t magic;
+  uint8_t version;
+  uint8_t state;                  /* FsdHybridState after the decision */
+  uint32_t seq;
+  uint32_t ts_us;
+  uint8_t counter;
+  uint8_t guard_reason;           /* FsdGuardReason */
+  int8_t dest_bus;
+  uint8_t modified;
+  uint8_t steer_proto;
+  uint8_t ctrl_type;              /* Normalized FsdSteerCtrlType */
+  uint16_t reserved;
+  int16_t orig_angle_01deg;
+  int16_t out_angle_01deg;
+  int16_t override_01deg;
+  int16_t meas_angle_01deg;
+  int16_t driver_torque_cnm;
+  uint16_t v_ego_cms;
+  uint32_t crc32;
+} FsdSteerEventV1;
+
+typedef struct {
+  FsdSteerEventV1 buf[FSD_STEER_EVT_RING_CAP];
+  volatile uint32_t head;
+  volatile uint32_t tail;
+  uint32_t overflow_cnt;
+  uint32_t seq_cnt;
+} FsdSteerEventRing;
 
 typedef struct {
   FsdTelemetryV1 buf[FSD_TELEM_RING_CAP];
@@ -116,15 +189,67 @@ static inline bool fsd_telem_ring_push(FsdTelemetryRing *ring, FsdTelemetryV1 *p
   pkt->host_overflow_cnt = ring->overflow_cnt;
   pkt->crc32 = fsd_telem_compute_crc(pkt);
   ring->buf[ring->head] = *pkt;
+  FSD_MEMORY_BARRIER();
   ring->head = next_head;
   return true;
 }
 
 static inline bool fsd_telem_ring_pop(FsdTelemetryRing *ring, FsdTelemetryV1 *out) {
-  if (ring->tail == ring->head) {
+  const uint32_t tail = ring->tail;
+  if (tail == ring->head) {
     return false;
   }
-  *out = ring->buf[ring->tail];
-  ring->tail = (ring->tail + 1U) & FSD_TELEM_RING_MASK;
+  FSD_MEMORY_BARRIER();
+  *out = ring->buf[tail];
+  FSD_MEMORY_BARRIER();
+  ring->tail = (tail + 1U) & FSD_TELEM_RING_MASK;
+  return true;
+}
+
+static inline void fsd_steer_ring_init(FsdSteerEventRing *ring) {
+  ring->head = 0U;
+  ring->tail = 0U;
+  ring->overflow_cnt = 0U;
+  ring->seq_cnt = 0U;
+}
+
+static inline uint32_t fsd_steer_evt_compute_crc(const FsdSteerEventV1 *evt) {
+  return fsd_crc32((const uint8_t *)evt, offsetof(FsdSteerEventV1, crc32));
+}
+
+static inline bool fsd_steer_evt_verify(const FsdSteerEventV1 *evt) {
+  if ((evt->magic != FSD_STEER_EVT_MAGIC) || (evt->version != FSD_STEER_EVT_VERSION)) {
+    return false;
+  }
+  return evt->crc32 == fsd_steer_evt_compute_crc(evt);
+}
+
+/* Non-blocking push: drops on full (overflow_cnt++) and never stalls CAN forwarding */
+static inline bool fsd_steer_ring_push(FsdSteerEventRing *ring, FsdSteerEventV1 *evt) {
+  const uint32_t next_head = (ring->head + 1U) & FSD_STEER_EVT_RING_MASK;
+  if (next_head == ring->tail) {
+    ring->overflow_cnt++;
+    return false;
+  }
+  evt->magic = FSD_STEER_EVT_MAGIC;
+  evt->version = FSD_STEER_EVT_VERSION;
+  evt->reserved = 0U;
+  evt->seq = ++ring->seq_cnt;
+  evt->crc32 = fsd_steer_evt_compute_crc(evt);
+  ring->buf[ring->head] = *evt;
+  FSD_MEMORY_BARRIER();
+  ring->head = next_head;
+  return true;
+}
+
+static inline bool fsd_steer_ring_pop(FsdSteerEventRing *ring, FsdSteerEventV1 *out) {
+  const uint32_t tail = ring->tail;
+  if (tail == ring->head) {
+    return false;
+  }
+  FSD_MEMORY_BARRIER();
+  *out = ring->buf[tail];
+  FSD_MEMORY_BARRIER();
+  ring->tail = (tail + 1U) & FSD_STEER_EVT_RING_MASK;
   return true;
 }

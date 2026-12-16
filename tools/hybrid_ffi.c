@@ -106,6 +106,30 @@ FSD_FFI_EXPORT int fsd_ffi_telemetry_verify(const FsdTelemetryV1 *pkt) {
   return ((pkt != NULL) && fsd_telem_verify(pkt)) ? 1 : 0;
 }
 
+FSD_FFI_EXPORT uint32_t fsd_ffi_steer_event_size(void) {
+  return (uint32_t)sizeof(FsdSteerEventV1);
+}
+
+FSD_FFI_EXPORT uint32_t fsd_ffi_steer_event_crc_offset(void) {
+  return (uint32_t)offsetof(FsdSteerEventV1, crc32);
+}
+
+/* Pops one per-forwarded-0x488 steering event; returns 1 if one was available */
+FSD_FFI_EXPORT int fsd_ffi_pop_steer_event(void *ctx, FsdSteerEventV1 *out) {
+  if ((ctx == NULL) || (out == NULL)) {
+    return 0;
+  }
+  return fsd_steer_ring_pop(&((FsdHybridContext *)ctx)->steer_ring, out) ? 1 : 0;
+}
+
+FSD_FFI_EXPORT int fsd_ffi_steer_event_verify(const FsdSteerEventV1 *evt) {
+  return ((evt != NULL) && fsd_steer_evt_verify(evt)) ? 1 : 0;
+}
+
+FSD_FFI_EXPORT uint32_t fsd_ffi_steer_event_overflow(void *ctx) {
+  return (ctx == NULL) ? 0U : ((FsdHybridContext *)ctx)->steer_ring.overflow_cnt;
+}
+
 FSD_FFI_EXPORT int fsd_ffi_get_state(void *ctx) {
   return (ctx == NULL) ? -1 : (int)((FsdHybridContext *)ctx)->state;
 }

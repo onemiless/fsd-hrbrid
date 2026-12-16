@@ -19,12 +19,18 @@ Input formats (auto-detected by extension, or --format):
                     data[8] (zero-padded past len). Classic CAN only (len <= 8).
 
 Timestamps are microseconds on any epoch; they are passed to the core modulo
-2^32. The supervisor tick runs every 100 ms of log time with harness_ready=1.
+2^32. 32-bit logger timestamps that wrap (a backwards jump > 2^31) are unwrapped
+into a monotonic 64-bit timeline for duration and tick scheduling. The
+supervisor tick runs every 100 ms of log time with harness_ready=1.
 
 Optional synthetic driver torque (--inject-torque-nm, left-positive Nm) rewrites
 EPAS3S torsion torque in Bus 0 0x370 inside [--inject-start-s, --inject-end-s)
 (seconds from the first frame) and recomputes the 0x370 checksum, so a real
-zero-torque drive can be stress-tested with simulated driver input.
+zero-torque drive can be stress-tested with simulated driver input. A 0x370
+frame whose original checksum is bad is never injected (it stays corrupt).
+
+--out-csv exports the 10 Hz FsdTelemetryV1 health series; --out-steer-csv
+exports the 50 Hz per-forwarded-0x488 FsdSteerEventV1 decision stream.
 
 Prints a JSON summary to stdout. Exit status 0 when every invariant holds,
 1 when any is violated, 2 on usage/input errors.
@@ -54,6 +60,9 @@ CANLOG_REC = struct.Struct("<IBHB8s")
 TICK_US = 100_000
 U32 = 0xFFFFFFFF
 ISO_TOL_DEG = 0.15  # matches fsd_iso_verify_angle_deg CAN quantization tolerance
+ISO_TOL_01DEG = 1.5  # same tolerance in 0.1 deg CAN units
+STEER_DT_US = 20_000
+WRAP_US = 1 << 32
 V_WINDOW_LEN = 6    # FSD_SAMPLE_WINDOW_LEN
 
 ID_DI_AUTONOMY_HEALTH = 0x054
@@ -72,6 +81,12 @@ STATE_NAMES = {
     3: "COOP_ACTIVE",
     4: "COOP_RETURNING",
     5: "FAULT_BYPASS",
+}
+GUARD_NAMES = {
+    0: "NONE", 1: "BAD_CHECKSUM", 2: "PROTO_UNKNOWN", 3: "ELK", 4: "AEB", 5: "AUTOPARK", 6: "SUMMON",
+    7: "BRAKE", 8: "DRIVER_OVERRIDE", 9: "REENTRY_LATCH", 10: "CONFIG_DISABLED", 11: "RX_STALE",
+    12: "AP_INACTIVE", 13: "CTRL_INELIGIBLE", 14: "EPAS_INACTIVE", 15: "STANDSTILL", 16: "HIGH_G",
+    17: "HIGH_G_WITHDRAW", 18: "NO_TX_REF", 19: "LIMITER_FAULT", 20: "FORCE_RETURN",
 }
 AUTOPARK_ACC_STATES = {5, 6, 9, 11}
 AP_FAULT_STATES = {14, 15}
@@ -114,7 +129,8 @@ class Telemetry(ctypes.Structure):
         ("blindspot", ctypes.c_uint8),
         ("fused_speed_limit_kph", ctypes.c_uint8),
         ("voltage_mv", ctypes.c_uint16),
-        ("reserved", ctypes.c_uint16),
+        ("accel_pedal_pos_pct", ctypes.c_uint8),
+        ("speed_units_kph", ctypes.c_uint8),
         ("rx_invalid_cnt", ctypes.c_uint32),
         ("host_rejected_cnt", ctypes.c_uint32),
         ("host_overflow_cnt", ctypes.c_uint32),
@@ -122,7 +138,37 @@ class Telemetry(ctypes.Structure):
     ]
 
 
-TELEM_CSV_FIELDS = [name for name, _ in Telemetry._fields_ if name not in ("magic", "version", "reserved")]
+TELEM_CSV_FIELDS = [name for name, _ in Telemetry._fields_ if name not in ("magic", "version")]
+TELEM_FLOAT_FIELDS = [name for name, t in Telemetry._fields_ if t is ctypes.c_float]
+
+
+class SteerEvent(ctypes.Structure):
+    """Mirror of FsdSteerEventV1 (core/telemetry.h); size checked against the C side at load."""
+
+    _fields_ = [
+        ("magic", ctypes.c_uint16),
+        ("version", ctypes.c_uint8),
+        ("state", ctypes.c_uint8),
+        ("seq", ctypes.c_uint32),
+        ("ts_us", ctypes.c_uint32),
+        ("counter", ctypes.c_uint8),
+        ("guard_reason", ctypes.c_uint8),
+        ("dest_bus", ctypes.c_int8),
+        ("modified", ctypes.c_uint8),
+        ("steer_proto", ctypes.c_uint8),
+        ("ctrl_type", ctypes.c_uint8),
+        ("reserved", ctypes.c_uint16),
+        ("orig_angle_01deg", ctypes.c_int16),
+        ("out_angle_01deg", ctypes.c_int16),
+        ("override_01deg", ctypes.c_int16),
+        ("meas_angle_01deg", ctypes.c_int16),
+        ("driver_torque_cnm", ctypes.c_int16),
+        ("v_ego_cms", ctypes.c_uint16),
+        ("crc32", ctypes.c_uint32),
+    ]
+
+
+STEER_CSV_FIELDS = [name for name, _ in SteerEvent._fields_ if name not in ("magic", "version", "reserved")]
 
 
 # --------------------------------------------------------------------------- build / load
@@ -158,6 +204,11 @@ def load_lib(path):
         "fsd_ffi_tick_10hz": (None, [vp, ctypes.c_uint32, ctypes.c_int, ctypes.c_uint16]),
         "fsd_ffi_pop_telemetry": (ctypes.c_int, [vp, ctypes.POINTER(Telemetry)]),
         "fsd_ffi_telemetry_verify": (ctypes.c_int, [ctypes.POINTER(Telemetry)]),
+        "fsd_ffi_steer_event_size": (ctypes.c_uint32, []),
+        "fsd_ffi_steer_event_crc_offset": (ctypes.c_uint32, []),
+        "fsd_ffi_pop_steer_event": (ctypes.c_int, [vp, ctypes.POINTER(SteerEvent)]),
+        "fsd_ffi_steer_event_verify": (ctypes.c_int, [ctypes.POINTER(SteerEvent)]),
+        "fsd_ffi_steer_event_overflow": (ctypes.c_uint32, [vp]),
         "fsd_ffi_get_state": (ctypes.c_int, [vp]),
         "fsd_ffi_get_fault_mask": (ctypes.c_uint32, [vp]),
         "fsd_ffi_want_relay": (ctypes.c_int, [vp]),
@@ -174,6 +225,11 @@ def load_lib(path):
                            f"ctypes={ctypes.sizeof(Telemetry)}")
     if lib.fsd_ffi_telemetry_crc_offset() != Telemetry.crc32.offset:
         raise RuntimeError("FsdTelemetryV1 crc32 offset mismatch between C and ctypes")
+    if lib.fsd_ffi_steer_event_size() != ctypes.sizeof(SteerEvent):
+        raise RuntimeError(f"FsdSteerEventV1 size mismatch: C={lib.fsd_ffi_steer_event_size()} "
+                           f"ctypes={ctypes.sizeof(SteerEvent)}")
+    if lib.fsd_ffi_steer_event_crc_offset() != SteerEvent.crc32.offset:
+        raise RuntimeError("FsdSteerEventV1 crc32 offset mismatch between C and ctypes")
     return lib
 
 
@@ -260,14 +316,25 @@ def inject_epas_torque(data, torque_nm):
     return bytes(d)
 
 
-def steer_angle_deg(data):
+def steer_angle_01deg(data):
+    """Physical left-positive 0x488 steering request in 0.1 deg units."""
     raw = ((data[0] & 0x7F) << 8) | data[1]
-    return -0.1 * (raw - 16384)
+    return 16384 - raw
+
+
+def steer_angle_deg(data):
+    return 0.1 * steer_angle_01deg(data)
+
+
+def expected_dest(bus, relay_intercepting):
+    if not relay_intercepting:
+        return -1
+    return {2: 0, 0: 2}.get(bus, -1)
 
 
 # --------------------------------------------------------------------------- replay
 
-def replay(frames, lib, enabled_m3=True, inject=None, out_csv=None, voltage_mv=12000):
+def replay(frames, lib, enabled_m3=True, inject=None, out_csv=None, voltage_mv=12000, out_steer_csv=None):
     """Replay frames through the core; return the invariant summary dict.
 
     inject: optional (torque_nm, start_s, end_s).
@@ -278,22 +345,30 @@ def replay(frames, lib, enabled_m3=True, inject=None, out_csv=None, voltage_mv=1
 
     s = {
         "mode": "m3" if enabled_m3 else "passthrough_only",
-        "frames": 0, "duration_s": 0.0,
+        "frames": 0, "duration_s": 0.0, "ts_wraps": 0,
         "x488_total": 0, "x488_bit_exact": 0, "x488_modified": 0,
         "x488_modified_bad_checksum": 0, "x488_modified_counter_changed": 0,
         "x488_modified_ctrl_changed": 0,  # ctrl_type bits or haptic bit
         "x2b9_total": 0, "x2b9_bit_exact": 0, "non_x488_modified": 0,
-        "injected_frames": 0, "guard_frames": 0, "guard_violations": 0, "guard_violation_samples": [],
-        "iso_violations": 0, "max_override_deg": 0.0, "max_applied_override_deg": 0.0,
-        "max_delta_out_deg": 0.0, "telemetry_count": 0, "telemetry_crc_failures": 0,
+        "unexpected_dest_bus": 0, "unexpected_dest_samples": [], "modified_flag_mismatch": 0,
+        "injected_frames": 0, "inject_skipped_bad_checksum": 0, "x257_bad_checksum_skipped": 0,
+        "guard_frames": 0, "guard_violations": 0, "guard_violation_samples": [],
+        "iso_violations": 0, "iso_violation_samples": [], "guard_exit_steps": 0, "max_guard_exit_step_deg": 0.0,
+        "max_override_deg": 0.0, "max_applied_override_deg": 0.0, "max_delta_out_deg": 0.0,
+        "nonfinite_values": 0, "telemetry_count": 0, "telemetry_crc_failures": 0, "telemetry_nonfinite": 0,
+        "steer_event_count": 0, "steer_event_crc_failures": 0, "steer_event_mismatch": 0,
+        "steer_event_overflow": 0, "guard_reason_counts": {},
         "transitions": [],
     }
     trk = {"three_bit": False, "aeb": False, "autopark": False, "brake": False, "ap_fault": False}
     v_window = deque(maxlen=V_WINDOW_LEN)
     prev_out_deg = None
+    prev_tx = None        # (phys 0.1 deg, ts64) of what EPAS last received
+    prev_modified = False
     last_state = None
     max_a, max_d = ctypes.c_float(), ctypes.c_float()
     telem = Telemetry()
+    evt = SteerEvent()
     buf = (ctypes.c_uint8 * 8)()
     modified = ctypes.c_int(0)
 
@@ -301,6 +376,16 @@ def replay(frames, lib, enabled_m3=True, inject=None, out_csv=None, voltage_mv=1
     writer = csv.writer(csv_file) if csv_file else None
     if writer:
         writer.writerow(TELEM_CSV_FIELDS + ["crc_ok"])
+    steer_file = open(out_steer_csv, "w", newline="") if out_steer_csv else None
+    steer_writer = csv.writer(steer_file) if steer_file else None
+    if steer_writer:
+        steer_writer.writerow(STEER_CSV_FIELDS + ["guard_name", "crc_ok"])
+
+    def finite_max(key, v):
+        if not math.isfinite(v):
+            s["nonfinite_values"] += 1
+            return
+        s[key] = max(s[key], v)
 
     def note_state():
         nonlocal last_state
@@ -317,6 +402,8 @@ def replay(frames, lib, enabled_m3=True, inject=None, out_csv=None, voltage_mv=1
             s["telemetry_count"] += 1
             if not ok:
                 s["telemetry_crc_failures"] += 1
+            if not all(math.isfinite(getattr(telem, n)) for n in TELEM_FLOAT_FIELDS):
+                s["telemetry_nonfinite"] += 1
             if writer:
                 row = []
                 for name in TELEM_CSV_FIELDS:
@@ -324,9 +411,35 @@ def replay(frames, lib, enabled_m3=True, inject=None, out_csv=None, voltage_mv=1
                     row.append(f"{v:.4f}" if isinstance(v, float) else v)
                 writer.writerow(row + [1 if ok else 0])
 
+    def drain_steer_events():
+        out = []
+        while lib.fsd_ffi_pop_steer_event(ctx, ctypes.byref(evt)):
+            raw = bytes(evt)
+            ok = (zlib.crc32(raw[:SteerEvent.crc32.offset]) & U32) == evt.crc32 and \
+                lib.fsd_ffi_steer_event_verify(ctypes.byref(evt)) == 1
+            s["steer_event_count"] += 1
+            if not ok:
+                s["steer_event_crc_failures"] += 1
+            name = GUARD_NAMES.get(evt.guard_reason, str(evt.guard_reason))
+            s["guard_reason_counts"][name] = s["guard_reason_counts"].get(name, 0) + 1
+            if steer_writer:
+                steer_writer.writerow([getattr(evt, n) for n in STEER_CSV_FIELDS] + [name, 1 if ok else 0])
+            out.append(SteerEvent.from_buffer_copy(evt))
+        return out
+
     try:
         t0 = next_tick = ts_last = None
-        for ts, bus, addr, data in frames:
+        prev_raw_ts = None
+        wrap_offset = 0
+        for raw_ts, bus, addr, data in frames:
+            # Unwrap 32-bit logger timestamps into a monotonic 64-bit timeline
+            if (prev_raw_ts is not None and raw_ts < prev_raw_ts and prev_raw_ts <= U32
+                    and prev_raw_ts - raw_ts > (1 << 31)):
+                wrap_offset += WRAP_US
+                s["ts_wraps"] += 1
+            prev_raw_ts = raw_ts
+            ts = raw_ts + wrap_offset
+
             if t0 is None:
                 t0 = next_tick = ts
             ts_last = ts
@@ -340,51 +453,81 @@ def replay(frames, lib, enabled_m3=True, inject=None, out_csv=None, voltage_mv=1
 
             if (inject is not None and bus == 0 and addr == ID_EPAS_SYS_STATUS and len(data) == 8
                     and inject[1] <= t_rel < inject[2]):
-                data = inject_epas_torque(data, inject[0])
-                s["injected_frames"] += 1
+                if checksum_ok(addr, data):
+                    data = inject_epas_torque(data, inject[0])
+                    s["injected_frames"] += 1
+                else:
+                    s["inject_skipped_bad_checksum"] += 1  # keep a corrupt frame corrupt
 
-            # Track guard conditions from the untouched input stream (same view the core gets)
+            # Track guard conditions from checksum-valid input frames (same view the core accepts)
             if bus == 2 and addr == ID_DAS_REDUNDANT_BRK or bus == 0 and addr == ID_DI_AUTONOMY_HEALTH:
                 trk["three_bit"] = True
-            elif bus == 2 and addr == ID_DAS_CONTROL and len(data) == 8:
-                trk["aeb"] = (data[2] & 0x03) == 1
+            elif bus == 2 and addr == ID_DAS_CONTROL and len(data) == 8 and checksum_ok(addr, data):
+                trk["aeb"] = (data[2] & 0x03) != 0  # active, fault and SNA all inhibit
                 trk["autopark"] = (data[1] >> 4) in AUTOPARK_ACC_STATES
-            elif bus == 0 and addr == ID_ESP_STATUS and len(data) == 8:
+            elif bus == 0 and addr == ID_ESP_STATUS and len(data) == 8 and checksum_ok(addr, data):
                 trk["brake"] = ((data[3] >> 5) & 0x03) == 2
-            elif bus == 2 and addr == ID_DAS_STATUS and len(data) == 8:
+            elif bus == 2 and addr == ID_DAS_STATUS and len(data) == 8 and checksum_ok(addr, data):
                 trk["ap_fault"] = (data[0] & 0x0F) in AP_FAULT_STATES
             elif bus == 0 and addr == ID_DI_SPEED and len(data) == 8:
-                raw = (data[2] << 4) | (data[1] >> 4)
-                v_window.append((raw * 0.08 - 40.0) / 3.6)
+                if checksum_ok(addr, data):
+                    raw = (data[2] << 4) | (data[1] >> 4)
+                    v_window.append((raw * 0.08 - 40.0) / 3.6)
+                else:
+                    s["x257_bad_checksum_skipped"] += 1
 
             n = len(data)
             ctypes.memmove(buf, data, n)
-            lib.fsd_ffi_process_frame(ctx, ts & U32, bus, addr, n, buf, ctypes.byref(modified))
+            dest = lib.fsd_ffi_process_frame(ctx, ts & U32, bus, addr, n, buf, ctypes.byref(modified))
             out = bytes(buf[:n])
-            is_mod = modified.value != 0
+            is_mod = out != data  # independent raw-byte comparison
+            if is_mod != (modified.value != 0):
+                s["modified_flag_mismatch"] += 1
+            relay = lib.fsd_ffi_want_relay(ctx) == 1
             note_state()
+            events = drain_steer_events()
+
+            exp = expected_dest(bus, relay)
+            if dest != exp:
+                s["unexpected_dest_bus"] += 1
+                if len(s["unexpected_dest_samples"]) < 10:
+                    s["unexpected_dest_samples"].append({"t_s": round(t_rel, 3), "addr": hex(addr),
+                                                         "bus": bus, "dest": dest, "expected": exp})
 
             if bus == 2 and addr == ID_DAS_STEERING_CTRL and n == 4:
                 s["x488_total"] += 1
                 ctrl = (data[2] >> 5) if trk["three_bit"] else (data[2] >> 6)
                 guards = [k for k in ("aeb", "autopark", "brake", "ap_fault") if trk[k]]
+                if not trk["three_bit"]:
+                    guards.append("proto_unknown")
                 if ctrl == ELK_CTRL_TYPE:
                     guards.append("elk")
+                if ctrl == 0:
+                    guards.append("ctrl_none")
                 if lib.fsd_ffi_get_fault_mask(ctx) != 0:
                     guards.append("core_fault")
                 if guards:
                     s["guard_frames"] += 1
 
-                in_deg, out_deg = steer_angle_deg(data), steer_angle_deg(out)
+                in_01, out_01 = steer_angle_01deg(data), steer_angle_01deg(out)
+                out_deg = 0.1 * out_01
                 if prev_out_deg is not None:
-                    s["max_delta_out_deg"] = max(s["max_delta_out_deg"], abs(out_deg - prev_out_deg))
-                s["max_override_deg"] = max(s["max_override_deg"], abs(lib.fsd_ffi_get_override_deg(ctx)))
+                    finite_max("max_delta_out_deg", abs(out_deg - prev_out_deg))
+                finite_max("max_override_deg", abs(lib.fsd_ffi_get_override_deg(ctx)))
+
+                # Per-0x488 steer event must describe exactly this forwarded frame
+                if dest >= 0 or events:
+                    e = events[0] if len(events) == 1 else None
+                    if (e is None or e.dest_bus != dest or bool(e.modified) != is_mod
+                            or e.orig_angle_01deg != in_01 or e.out_angle_01deg != out_01
+                            or e.counter != (out[2] & 0x0F)):
+                        s["steer_event_mismatch"] += 1
 
                 if not is_mod:
                     s["x488_bit_exact"] += 1
                 else:
                     s["x488_modified"] += 1
-                    s["max_applied_override_deg"] = max(s["max_applied_override_deg"], abs(out_deg - in_deg))
+                    finite_max("max_applied_override_deg", abs(out_01 - in_01) * 0.1)
                     if not checksum_ok(addr, out):
                         s["x488_modified_bad_checksum"] += 1
                     if (out[2] & 0x0F) != (data[2] & 0x0F):
@@ -395,14 +538,36 @@ def replay(frames, lib, enabled_m3=True, inject=None, out_csv=None, voltage_mv=1
                         s["guard_violations"] += 1
                         if len(s["guard_violation_samples"]) < 10:
                             s["guard_violation_samples"].append({"t_s": round(t_rel, 3), "guards": guards})
+                    # ISO on the exact integer EPAS receives, vs what it last received (covers coop entry)
                     v_min = min(v_window) if v_window else 0.0
                     lib.fsd_ffi_iso_bounds(v_min, ctypes.byref(max_a), ctypes.byref(max_d))
-                    jerk_bad = prev_out_deg is not None and abs(out_deg - prev_out_deg) > max_d.value + ISO_TOL_DEG
-                    if abs(out_deg) > max_a.value + ISO_TOL_DEG or jerk_bad:
+                    bad = not (math.isfinite(max_a.value) and math.isfinite(max_d.value))
+                    bad = bad or abs(out_01) > max_a.value * 10 + ISO_TOL_01DEG
+                    if prev_tx is not None:
+                        dt = ts - prev_tx[1]
+                        scale = min(dt / STEER_DT_US, 1.0)
+                        bad = bad or dt <= 0 or abs(out_01 - prev_tx[0]) > max_d.value * 10 * scale + ISO_TOL_01DEG
+                    if bad:
                         s["iso_violations"] += 1
+                        if len(s["iso_violation_samples"]) < 10:
+                            s["iso_violation_samples"].append({"t_s": round(t_rel, 3), "out_01deg": out_01,
+                                                               "prev_tx_01deg": prev_tx and prev_tx[0]})
+                if not is_mod and prev_modified and prev_tx is not None and dest >= 0:
+                    # Guard exit / return completion: OEM priority step, reported separately
+                    s["guard_exit_steps"] += 1
+                    finite_max("max_guard_exit_step_deg", abs(out_01 - prev_tx[0]) * 0.1)
+
+                # What EPAS actually received: forwarded output, or the OEM frame via the closed relay
+                rx_frame = out if dest >= 0 else (data if not relay else None)
+                if rx_frame is not None and checksum_ok(addr, rx_frame):
+                    prev_tx = (steer_angle_01deg(rx_frame), ts)
+                    prev_modified = is_mod and dest >= 0
                 prev_out_deg = out_deg
-            elif is_mod:
-                s["non_x488_modified"] += 1
+            else:
+                if is_mod:
+                    s["non_x488_modified"] += 1
+                if events:
+                    s["steer_event_mismatch"] += 1
 
             if bus == 2 and addr == ID_DAS_CONTROL:
                 s["x2b9_total"] += 1
@@ -411,27 +576,31 @@ def replay(frames, lib, enabled_m3=True, inject=None, out_csv=None, voltage_mv=1
         if ts_last is not None:
             s["duration_s"] = round((ts_last - t0) / 1e6, 6)
         drain_telemetry()
+        drain_steer_events()
+        s["steer_event_overflow"] = int(lib.fsd_ffi_steer_event_overflow(ctx))
         s["final_state"] = STATE_NAMES.get(lib.fsd_ffi_get_state(ctx), "UNKNOWN")
         s["fault_mask"] = int(lib.fsd_ffi_get_fault_mask(ctx))
     finally:
         lib.fsd_ffi_destroy(ctx)
         if csv_file:
             csv_file.close()
+        if steer_file:
+            steer_file.close()
 
-    for k in ("max_override_deg", "max_applied_override_deg", "max_delta_out_deg"):
+    for k in ("max_override_deg", "max_applied_override_deg", "max_delta_out_deg", "max_guard_exit_step_deg"):
         s[k] = round(s[k], 4)
 
     violations = []
     for k in ("x488_modified_bad_checksum", "x488_modified_counter_changed", "x488_modified_ctrl_changed",
-              "non_x488_modified", "guard_violations", "iso_violations", "telemetry_crc_failures"):
+              "non_x488_modified", "unexpected_dest_bus", "modified_flag_mismatch", "guard_violations",
+              "iso_violations", "telemetry_crc_failures", "telemetry_nonfinite", "nonfinite_values",
+              "steer_event_crc_failures", "steer_event_mismatch", "steer_event_overflow"):
         if s[k]:
             violations.append(k)
     if s["x2b9_bit_exact"] != s["x2b9_total"]:
         violations.append("x2b9_not_bit_exact")
     if not enabled_m3 and s["x488_bit_exact"] != s["x488_total"]:
         violations.append("passthrough_only_modified_0x488")
-    if not math.isfinite(s["max_override_deg"]):
-        violations.append("non_finite_override")
     s["violations"] = violations
     s["ok"] = not violations
     return s
@@ -449,6 +618,7 @@ def main(argv=None):
     ap.add_argument("--inject-end-s", type=float, default=math.inf)
     ap.add_argument("--voltage-mv", type=int, default=12000)
     ap.add_argument("--out-csv", help="export 10 Hz FsdTelemetryV1 series (lateral/longitudinal/ADAS)")
+    ap.add_argument("--out-steer-csv", help="export 50 Hz per-0x488 FsdSteerEventV1 decision stream")
     args = ap.parse_args(argv)
 
     if args.inject_torque_nm is not None and not math.isfinite(args.inject_torque_nm):
@@ -459,7 +629,8 @@ def main(argv=None):
         if args.inject_torque_nm is not None:
             inject = (args.inject_torque_nm, args.inject_start_s, args.inject_end_s)
         summary = replay(read_frames(args.log, args.format), lib, enabled_m3=not args.passthrough_only,
-                         inject=inject, out_csv=args.out_csv, voltage_mv=args.voltage_mv)
+                         inject=inject, out_csv=args.out_csv, voltage_mv=args.voltage_mv,
+                         out_steer_csv=args.out_steer_csv)
     except (OSError, ValueError, KeyError, RuntimeError, subprocess.CalledProcessError) as e:
         print(f"rlog_replay: error: {e}", file=sys.stderr)
         return 2

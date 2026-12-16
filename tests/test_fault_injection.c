@@ -76,8 +76,24 @@ static void test_oem_ap_fault_epas_fault_and_ignition_cycle_recovery(void) {
   fsd_hybrid_tick_10hz(&ctx, sim.now_us, true, 13800U);
   ASSERT_EQ(ctx.state, HYBRID_STATE_FAULT_BYPASS);
 
-  /* Clean ignition off clears latch back to BOOT_BYPASS */
+  /* 0x221 merely going silent (timeout) must NOT clear the latched fault */
   sim.now_us += 2500000U;
+  fsd_hybrid_tick_10hz(&ctx, sim.now_us, true, 12600U);
+  ASSERT_TRUE(!ctx.ignition_drive);
+  ASSERT_EQ(ctx.state, HYBRID_STATE_FAULT_BYPASS);
+
+  /* Corrupt-checksum ignition-off frames are ignored */
+  for (int i = 0; i < 3; i++) {
+    FsdCanPacket bad = make_0x221(0U, sim.cnt_221++ & 0x0FU, sim.now_us);
+    bad.data[7] ^= 0x5AU;
+    (void)fsd_hybrid_process_rx_and_fwd(&ctx, &bad);
+  }
+  fsd_hybrid_tick_10hz(&ctx, sim.now_us, true, 12600U);
+  ASSERT_EQ(ctx.state, HYBRID_STATE_FAULT_BYPASS);
+
+  /* Positively validated consecutive ignition-off 0x221 clears latch back to BOOT_BYPASS */
+  sim_feed_0x221(&ctx, &sim, 0U);
+  sim_feed_0x221(&ctx, &sim, 0U);
   fsd_hybrid_tick_10hz(&ctx, sim.now_us, true, 12600U);
   ASSERT_EQ(ctx.state, HYBRID_STATE_BOOT_BYPASS);
   ASSERT_EQ(ctx.fault_mask, FSD_FAULT_NONE);
@@ -100,12 +116,115 @@ static void test_corrupt_init_config_fails_safe(void) {
   ASSERT_EQ(ctx.state, HYBRID_STATE_BOOT_BYPASS);
 }
 
+
+static void test_corrupt_0x221_never_sets_ignition(void) {
+  const FsdHybridConfig cfg = fsd_config_default_m3();
+  FsdHybridContext ctx;
+  TestBusSim sim = {0};
+  fsd_hybrid_init(&ctx, &cfg);
+  for (int i = 0; i < 5; i++) {
+    sim.now_us += 100000U;
+    FsdCanPacket bad = make_0x221(3U, sim.cnt_221++ & 0x0FU, sim.now_us);
+    bad.data[7] ^= 0x01U;
+    (void)fsd_hybrid_process_rx_and_fwd(&ctx, &bad);
+  }
+  ASSERT_TRUE(!ctx.ignition_drive);
+  ASSERT_TRUE(!ctx.lv_power_valid);
+  ASSERT_TRUE(!ctx.lv_power_seen);
+  fsd_hybrid_tick_10hz(&ctx, sim.now_us, true, 13800U);
+  ASSERT_EQ(ctx.state, HYBRID_STATE_BOOT_BYPASS);
+}
+
+static void test_aeb_fault_and_sna_inhibit_coop(void) {
+  const FsdHybridConfig cfg = fsd_config_default_m3();
+  for (uint8_t aeb = 2U; aeb <= 3U; aeb++) {
+    FsdHybridContext ctx;
+    TestBusSim sim = {0};
+    fsd_hybrid_init(&ctx, &cfg);
+    sim_arm_to_passthrough_at_speed(&ctx, &sim, 25.0f);
+    FsdCanPacket out = {0};
+    int dest = -1;
+    for (int i = 0; i < 10; i++) {
+      const uint8_t cnt = sim.cnt_488 & 0x0FU;
+      const FsdCanPacket expected = make_0x488(2.0f, FSD_STEER_CTRL_FSD, true, 0U, cnt, sim.now_us + 20000U);
+      sim_feed_healthy_cycle(&ctx, &sim, 25.0f, 2.0f, 1.8f, 1U, FSD_EAC_ACTIVE,
+                             FSD_AP_ACTIVE_FSD, 2U, 4U, aeb, FSD_GEAR_D, 1U, 2.0f, FSD_STEER_CTRL_FSD, true, &out, &dest);
+      ASSERT_EQ(dest, FSD_BUS_PARTY);
+      ASSERT_EQ(ctx.state, HYBRID_STATE_PASSTHROUGH);
+      ASSERT_EQ(memcmp(out.data, expected.data, 4U), 0);
+    }
+    FsdSteerEventV1 evt = {0};
+    ASSERT_TRUE(fsd_steer_ring_pop(&ctx.steer_ring, &evt));
+    while (fsd_steer_ring_pop(&ctx.steer_ring, &evt)) {
+    }
+    ASSERT_EQ(evt.guard_reason, FSD_GUARD_AEB);
+  }
+}
+
+static void test_epas_50ms_stale_blocks_modification(void) {
+  const FsdHybridConfig cfg = fsd_config_default_m3();
+  FsdHybridContext ctx;
+  TestBusSim sim = {0};
+  fsd_hybrid_init(&ctx, &cfg);
+  sim_arm_to_passthrough_at_speed(&ctx, &sim, 25.0f);
+  FsdCanPacket out = {0};
+  int dest = -1;
+  sim_feed_healthy_cycle(&ctx, &sim, 25.0f, 0.0f, 1.8f, 1U, FSD_EAC_ACTIVE,
+                         FSD_AP_ACTIVE_FSD, 2U, 4U, 0U, FSD_GEAR_D, 1U, 0.0f, FSD_STEER_CTRL_FSD, true, &out, &dest);
+  ASSERT_EQ(ctx.state, HYBRID_STATE_COOP_ACTIVE);
+
+  /* 0x488 keeps arriving at 50 Hz but 0x370 stops: after > 50 ms, OEM frames pass unmodified */
+  bool saw_stale = false;
+  for (int i = 0; i < 4; i++) {
+    sim.now_us += 20000U;
+    FsdCanPacket p488 = make_0x488(1.0f, FSD_STEER_CTRL_FSD, true, 0U, sim.cnt_488++ & 0x0FU, sim.now_us);
+    const FsdCanPacket orig = p488;
+    dest = fsd_hybrid_process_rx_and_fwd(&ctx, &p488);
+    ASSERT_EQ(dest, FSD_BUS_PARTY);
+    FsdSteerEventV1 evt = {0};
+    while (fsd_steer_ring_pop(&ctx.steer_ring, &evt)) {
+    }
+    if (i >= 2) { /* 60 ms+ since last 0x370 */
+      ASSERT_EQ(memcmp(p488.data, orig.data, 4U), 0);
+      ASSERT_EQ(ctx.state, HYBRID_STATE_PASSTHROUGH);
+      ASSERT_EQ(evt.guard_reason, FSD_GUARD_RX_STALE);
+      saw_stale = true;
+    }
+  }
+  ASSERT_TRUE(saw_stale);
+}
+
+static void test_arming_requires_continuous_samples(void) {
+  const FsdHybridConfig cfg = fsd_config_default_m3();
+  FsdHybridContext ctx;
+  TestBusSim sim = {0};
+  fsd_hybrid_init(&ctx, &cfg);
+  sim_feed_0x221(&ctx, &sim, 3U);
+  sim_feed_0x221(&ctx, &sim, 3U);
+  /* One cycle of every message, then a long healthy wait without new samples */
+  sim_feed_healthy_cycle(&ctx, &sim, 20.0f, 0.0f, 0.0f, 0U, FSD_EAC_AVAILABLE,
+                         FSD_AP_AVAILABLE, 1U, 0U, 0U, FSD_GEAR_D, 1U, 0.0f, 0U, true, NULL, NULL);
+  fsd_hybrid_tick_10hz(&ctx, sim.now_us, true, 13800U);
+  ASSERT_EQ(ctx.state, HYBRID_STATE_ARMING_WAIT);
+  for (int i = 0; i < 6; i++) {
+    sim.now_us += 100000U;
+    sim_feed_0x221(&ctx, &sim, 3U);
+    fsd_hybrid_tick_10hz(&ctx, sim.now_us, true, 13800U);
+  }
+  ASSERT_EQ(ctx.state, HYBRID_STATE_ARMING_WAIT);
+  ASSERT_TRUE(!fsd_safety_arming_samples_ok(&ctx.safety));
+}
+
 int main(void) {
   test_can_timeout_drops_to_physical_bypass();
   test_speed_mismatch_triggers_fault_bypass();
   test_five_wrong_counters_triggers_fault_bypass();
   test_oem_ap_fault_epas_fault_and_ignition_cycle_recovery();
   test_corrupt_init_config_fails_safe();
+  test_corrupt_0x221_never_sets_ignition();
+  test_aeb_fault_and_sna_inhibit_coop();
+  test_epas_50ms_stale_blocks_modification();
+  test_arming_requires_continuous_samples();
   printf("test_fault_injection: PASS\n");
   return 0;
 }

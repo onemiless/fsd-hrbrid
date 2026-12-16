@@ -94,10 +94,109 @@ static void test_zero_backpressure_telemetry_and_no_heartbeat_dependence(void) {
   ASSERT_EQ(popped, (int)(FSD_TELEM_RING_CAP - 1U));
 }
 
+
+static void test_boot_and_ignition_loss_maintenance_fail_closed(void) {
+  const FsdHybridConfig cfg = fsd_config_default_m3();
+  FsdHybridContext ctx;
+  TestBusSim sim = {0};
+  fsd_hybrid_init(&ctx, &cfg);
+
+  /* Fresh boot with no CAN evidence at all: LOCKED */
+  ASSERT_EQ(fsd_hybrid_check_host_cmd(&ctx, FSD_HOST_CMD_SET_CONFIG_FLASH, 0U), FSD_HOST_ERR_LOCKED_DRIVING);
+  ASSERT_EQ(fsd_hybrid_check_host_cmd(&ctx, FSD_HOST_CMD_ENTER_DFU, 0U), FSD_HOST_ERR_LOCKED_DRIVING);
+
+  /* Driving at speed, then 0x221 drops out (ignition_drive times out): still LOCKED */
+  sim_arm_to_passthrough_at_speed(&ctx, &sim, 20.0f);
+  sim.now_us += 2500000U;
+  fsd_hybrid_tick_10hz(&ctx, sim.now_us, true, 13800U);
+  ASSERT_TRUE(!ctx.ignition_drive);
+  ASSERT_EQ(fsd_hybrid_check_host_cmd(&ctx, FSD_HOST_CMD_SET_CONFIG_FLASH, sim.now_us), FSD_HOST_ERR_LOCKED_DRIVING);
+
+  /* Standstill evidence alone (no fresh 0x221, gear D) is not enough */
+  for (int i = 0; i < 3; i++) {
+    sim.now_us += 20000U;
+    FsdCanPacket p155 = make_0x155(0.0f, true, true, sim.cnt_155++ & 0x0FU, sim.now_us);
+    (void)fsd_hybrid_process_rx_and_fwd(&ctx, &p155);
+    FsdCanPacket p257 = make_0x257(0.0f, false, sim.cnt_257++ & 0x0FU, sim.now_us);
+    (void)fsd_hybrid_process_rx_and_fwd(&ctx, &p257);
+  }
+  ASSERT_EQ(fsd_hybrid_check_host_cmd(&ctx, FSD_HOST_CMD_SET_CONFIG_FLASH, sim.now_us), FSD_HOST_ERR_LOCKED_DRIVING);
+
+  /* Validated fresh ignition-off + fresh standstill: unlocked */
+  sim_feed_0x221(&ctx, &sim, 0U);
+  sim_feed_0x221(&ctx, &sim, 0U);
+  ASSERT_EQ(fsd_hybrid_check_host_cmd(&ctx, FSD_HOST_CMD_SET_CONFIG_FLASH, sim.now_us), FSD_HOST_OK);
+
+  /* ESP_B goes stale -> LOCKED again */
+  ASSERT_EQ(fsd_hybrid_check_host_cmd(&ctx, FSD_HOST_CMD_SET_CONFIG_FLASH, sim.now_us + 300000U),
+            FSD_HOST_ERR_LOCKED_DRIVING);
+
+  /* Direct gate check: missing fields default to LOCKED */
+  const FsdHostGateContext empty = {0};
+  ASSERT_TRUE(!fsd_host_maintenance_unlocked(&empty));
+}
+
+static void test_steer_event_ring_per_0x488(void) {
+  const FsdHybridConfig cfg = fsd_config_default_m3();
+  FsdHybridContext ctx;
+  TestBusSim sim = {0};
+  fsd_hybrid_init(&ctx, &cfg);
+  sim_arm_to_passthrough_at_speed(&ctx, &sim, 25.0f);
+  FsdSteerEventV1 evt = {0};
+  while (fsd_steer_ring_pop(&ctx.steer_ring, &evt)) {
+    ASSERT_TRUE(fsd_steer_evt_verify(&evt));
+  }
+
+  FsdCanPacket out = {0};
+  int dest = -1;
+  const uint8_t cnt = sim.cnt_488 & 0x0FU;
+  sim_feed_healthy_cycle(&ctx, &sim, 25.0f, 1.5f, 1.8f, 1U, FSD_EAC_ACTIVE,
+                         FSD_AP_ACTIVE_FSD, 2U, 4U, 0U, FSD_GEAR_D, 1U, 2.0f, FSD_STEER_CTRL_FSD, true, &out, &dest);
+  ASSERT_TRUE(fsd_steer_ring_pop(&ctx.steer_ring, &evt));
+  ASSERT_TRUE(fsd_steer_evt_verify(&evt));
+  ASSERT_EQ(evt.magic, FSD_STEER_EVT_MAGIC);
+  ASSERT_EQ(evt.counter, cnt);
+  ASSERT_EQ(evt.state, HYBRID_STATE_COOP_ACTIVE);
+  ASSERT_EQ(evt.dest_bus, FSD_BUS_PARTY);
+  ASSERT_EQ(evt.modified, 1U);
+  ASSERT_EQ(evt.steer_proto, FSD_STEER_PROTO_THREE_BIT);
+  ASSERT_EQ(evt.ctrl_type, FSD_STEER_CTRL_FSD);
+  ASSERT_EQ(evt.orig_angle_01deg, 20);
+  ASSERT_EQ(evt.meas_angle_01deg, 15);
+  ASSERT_EQ(evt.driver_torque_cnm, 180);
+  ASSERT_EQ(evt.v_ego_cms, 2500U);
+  ASSERT_EQ(evt.ts_us, out.ts_us);
+
+  /* Tamper detection */
+  evt.out_angle_01deg++;
+  ASSERT_TRUE(!fsd_steer_evt_verify(&evt));
+
+  /* Non-blocking drop-on-full */
+  for (int i = 0; i < 100; i++) {
+    sim_feed_healthy_cycle(&ctx, &sim, 25.0f, 0.0f, 0.0f, 0U, FSD_EAC_ACTIVE,
+                           FSD_AP_ACTIVE_FSD, 2U, 4U, 0U, FSD_GEAR_D, 1U, 0.0f, FSD_STEER_CTRL_FSD, true, NULL, &dest);
+    ASSERT_EQ(dest, FSD_BUS_PARTY);
+  }
+  ASSERT_TRUE(ctx.steer_ring.overflow_cnt > 30U);
+  int popped = 0;
+  uint32_t prev_seq = 0U;
+  while (fsd_steer_ring_pop(&ctx.steer_ring, &evt)) {
+    ASSERT_TRUE(fsd_steer_evt_verify(&evt));
+    if (popped > 0) {
+      ASSERT_EQ(evt.seq, prev_seq + 1U);
+    }
+    prev_seq = evt.seq;
+    popped++;
+  }
+  ASSERT_EQ(popped, (int)(FSD_STEER_EVT_RING_CAP - 1U));
+}
+
 int main(void) {
   test_driving_read_only_host_lock();
   test_parked_maintenance_unlock_and_config_update();
   test_zero_backpressure_telemetry_and_no_heartbeat_dependence();
+  test_boot_and_ignition_loss_maintenance_fail_closed();
+  test_steer_event_ring_per_0x488();
   printf("test_host_isolation: PASS\n");
   return 0;
 }

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <math.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -111,6 +112,20 @@ static inline bool fsd_config_validate(const FsdHybridConfig *cfg) {
   }
   if ((cfg->enabled > 1U) || (cfg->force_steering_proto > FSD_PROTO_OVERRIDE_THREE_BIT)) {
     return false;
+  }
+  /* Reject NaN/Inf before any range comparison (NaN fails every comparison silently) */
+  const float scalars[] = {cfg->deadzone_nm, cfg->coop_max_torque_nm, cfg->disengage_torque_nm,
+                           cfg->coop_max_lat_accel_mps2, cfg->slew_gain_away_deg_s_nm,
+                           cfg->slew_gain_center_deg_s_nm, cfg->min_return_rate_deg_s, cfg->return_snap_deg};
+  for (uint32_t i = 0U; i < (uint32_t)(sizeof(scalars) / sizeof(scalars[0])); i++) {
+    if (!isfinite(scalars[i])) {
+      return false;
+    }
+  }
+  for (uint32_t i = 0U; i < FSD_OVERRIDE_CAP_POINTS; i++) {
+    if (!isfinite(cfg->override_cap_speeds_mps[i]) || !isfinite(cfg->override_cap_deg[i])) {
+      return false;
+    }
   }
   if ((cfg->deadzone_nm < 0.2f) || (cfg->deadzone_nm >= cfg->coop_max_torque_nm)) {
     return false;

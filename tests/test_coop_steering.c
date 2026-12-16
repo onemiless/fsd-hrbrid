@@ -68,11 +68,73 @@ static void test_standstill_no_nan_and_anti_windup(void) {
   ASSERT_NEAR(unwound, 2.5f, 0.001f);
 }
 
+
+static void test_nonfinite_config_and_verifier_rejected(void) {
+  const float bad_vals[3] = {NAN, INFINITY, -INFINITY};
+  for (int k = 0; k < 3; k++) {
+    FsdHybridConfig cfg = fsd_config_default_m3();
+    cfg.deadzone_nm = bad_vals[k];
+    fsd_config_seal(&cfg);
+    ASSERT_TRUE(!fsd_config_validate(&cfg));
+
+    cfg = fsd_config_default_m3();
+    cfg.min_return_rate_deg_s = bad_vals[k];
+    fsd_config_seal(&cfg);
+    ASSERT_TRUE(!fsd_config_validate(&cfg));
+
+    cfg = fsd_config_default_m3();
+    cfg.override_cap_deg[2] = bad_vals[k];
+    fsd_config_seal(&cfg);
+    ASSERT_TRUE(!fsd_config_validate(&cfg));
+
+    cfg = fsd_config_default_m3();
+    cfg.override_cap_speeds_mps[4] = bad_vals[k];
+    fsd_config_seal(&cfg);
+    ASSERT_TRUE(!fsd_config_validate(&cfg));
+
+    /* Verifiers reject NaN/Inf in any argument */
+    ASSERT_TRUE(!fsd_iso_verify_angle_deg(bad_vals[k], 0.0f, 20.0f));
+    ASSERT_TRUE(!fsd_iso_verify_angle_deg(0.0f, bad_vals[k], 20.0f));
+    ASSERT_TRUE(!fsd_iso_verify_angle_deg(0.0f, 0.0f, bad_vals[k]));
+    ASSERT_TRUE(!fsd_iso_verify_angle_01deg(0, 0, 20000U, bad_vals[k]));
+
+    /* Clamp never propagates NaN/Inf */
+    ASSERT_TRUE(isfinite(fsd_iso_clamp_angle_deg(bad_vals[k], 1.0f, 20.0f)));
+    ASSERT_NEAR(fsd_iso_clamp_angle_deg(bad_vals[k], 1.0f, 20.0f), 1.0f, 0.0001f);
+    ASSERT_TRUE(isfinite(fsd_iso_clamp_angle_deg(1.0f, 1.0f, bad_vals[k])));
+  }
+  ASSERT_TRUE(fsd_config_validate(&(FsdHybridConfig){0}) == false);
+  const FsdHybridConfig good = fsd_config_default_m3();
+  ASSERT_TRUE(fsd_config_validate(&good));
+}
+
+static void test_integer_iso_verifier_dt_scaling(void) {
+  float max_a = 0.0f;
+  float max_d = 0.0f;
+  fsd_iso_angle_bounds_deg(25.0f, &max_a, &max_d);
+  const int32_t a01 = (int32_t)(max_a * 10.0f) + 1;
+  const int32_t d01 = (int32_t)(max_d * 10.0f) + 1;
+
+  ASSERT_TRUE(fsd_iso_verify_angle_01deg(d01, 0, 20000U, 25.0f));
+  ASSERT_TRUE(!fsd_iso_verify_angle_01deg(d01 + 1, 0, 20000U, 25.0f));
+  ASSERT_TRUE(fsd_iso_verify_angle_01deg(a01, a01 - 1, 20000U, 25.0f));
+  ASSERT_TRUE(!fsd_iso_verify_angle_01deg(a01 + 1, a01, 20000U, 25.0f));
+  /* dt == 0 is always rejected */
+  ASSERT_TRUE(!fsd_iso_verify_angle_01deg(0, 0, 0U, 25.0f));
+  /* Stale gap never relaxes the single-step bound */
+  ASSERT_TRUE(!fsd_iso_verify_angle_01deg(d01 + 1, 0, 1000000U, 25.0f));
+  /* Early frame (10 ms) gets a proportionally tighter step */
+  ASSERT_TRUE(!fsd_iso_verify_angle_01deg(d01, 0, 10000U, 25.0f));
+  ASSERT_TRUE(fsd_iso_verify_angle_01deg((int32_t)(max_d * 5.0f), 0, 10000U, 25.0f));
+}
+
 int main(void) {
   test_deadzone_and_speed_caps();
   test_highway_coop_cap_and_smooth_return();
   test_same_direction_fsd_never_freezes_centering();
   test_standstill_no_nan_and_anti_windup();
+  test_nonfinite_config_and_verifier_rejected();
+  test_integer_iso_verifier_dt_scaling();
   printf("test_coop_steering: PASS\n");
   return 0;
 }

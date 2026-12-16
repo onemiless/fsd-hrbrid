@@ -99,9 +99,73 @@ static void test_epas_and_longitudinal_decoders(void) {
   ASSERT_TRUE(!uw.door_open);
 }
 
+
+static void test_unknown_proto_decode_and_nonfinite_encode(void) {
+  FsdSteeringControlMsg sc = {0};
+  /* 3-bit FSD (4) under UNKNOWN: legacy 2-bit read would alias to 2 (ANGLE_CONTROL in FSD14) */
+  FsdCanPacket p4 = make_0x488(1.0f, 4U, true, 0U, 1U, 1000U);
+  ASSERT_TRUE(fsd_decode_steering_control(&p4, FSD_STEER_PROTO_UNKNOWN, &sc));
+  ASSERT_EQ(sc.raw_ctrl_type, 4U);
+  ASSERT_TRUE(sc.logical_ctrl_type != FSD_STEER_CTRL_ANGLE_CONTROL);
+  for (uint8_t raw = 0U; raw < 8U; raw++) {
+    FsdCanPacket p = make_0x488(1.0f, raw, true, 0U, 1U, 1000U);
+    ASSERT_TRUE(fsd_decode_steering_control(&p, FSD_STEER_PROTO_UNKNOWN, &sc));
+    ASSERT_TRUE(sc.logical_ctrl_type != FSD_STEER_CTRL_ANGLE_CONTROL);
+  }
+  FsdCanPacket p3 = make_0x488(1.0f, 3U, true, 0U, 1U, 1000U);
+  ASSERT_TRUE(fsd_decode_steering_control(&p3, FSD_STEER_PROTO_UNKNOWN, &sc));
+  ASSERT_EQ(sc.logical_ctrl_type, FSD_STEER_CTRL_EMERGENCY_LANE_KEEP);
+  FsdCanPacket p0 = make_0x488(1.0f, 0U, true, 0U, 1U, 1000U);
+  ASSERT_TRUE(fsd_decode_steering_control(&p0, FSD_STEER_PROTO_UNKNOWN, &sc));
+  ASSERT_EQ(sc.logical_ctrl_type, FSD_STEER_CTRL_NONE);
+
+  /* NaN/Inf encode is rejected and leaves the payload untouched */
+  const FsdCanPacket before = p4;
+  ASSERT_TRUE(!fsd_encode_steering_angle_inplace(&p4, NAN));
+  ASSERT_TRUE(!fsd_encode_steering_angle_inplace(&p4, INFINITY));
+  ASSERT_TRUE(!fsd_encode_steering_angle_inplace(&p4, -INFINITY));
+  ASSERT_EQ(memcmp(p4.data, before.data, 8U), 0);
+  ASSERT_TRUE(!fsd_encode_steering_01deg_inplace(&p4, 20000));
+  ASSERT_EQ(memcmp(p4.data, before.data, 8U), 0);
+}
+
+static void test_units_pedal_and_speed_limit_decode(void) {
+  FsdCanPacket di = make_0x286(2U, 0U, 3U, 1000U);
+  FsdDiStateMsg ds = {0};
+  ASSERT_TRUE(fsd_decode_di_state(&di, &ds));
+  ASSERT_TRUE(!ds.speed_units_kph);
+  di.data[3] |= 0x01U;
+  ASSERT_TRUE(fsd_decode_di_state(&di, &ds));
+  ASSERT_TRUE(ds.speed_units_kph);
+  ASSERT_EQ(ds.autopark_state, 0U);
+
+  FsdCanPacket sys = make_0x118(FSD_GEAR_D, 2U, 1000U);
+  FsdDiSystemStatusMsg ss = {0};
+  sys.data[4] = 125U;
+  ASSERT_TRUE(fsd_decode_di_system_status(&sys, &ss));
+  ASSERT_TRUE(ss.accel_pedal_valid);
+  ASSERT_NEAR(ss.accel_pedal_pos_pct, 50.0f, 0.01f);
+  sys.data[4] = 255U;
+  ASSERT_TRUE(fsd_decode_di_system_status(&sys, &ss));
+  ASSERT_TRUE(!ss.accel_pedal_valid);
+  ASSERT_NEAR(ss.accel_pedal_pos_pct, 0.0f, 0.001f);
+
+  FsdCanPacket st = make_0x39b(FSD_AP_ACTIVE_FSD, 0U, 0U, 0U, 0U, 0U, 1U, 1000U);
+  FsdDasStatusMsg dst = {0};
+  const uint8_t raws[4] = {0U, 30U, 31U, 13U};
+  const uint8_t expect[4] = {0U, 0U, 0U, 65U};
+  for (int i = 0; i < 4; i++) {
+    st.data[1] = raws[i];
+    ASSERT_TRUE(fsd_decode_das_status(&st, &dst));
+    ASSERT_EQ(dst.fused_speed_limit_kph, expect[i]);
+  }
+}
+
 int main(void) {
   test_steering_protocols_and_inplace_encode();
   test_epas_and_longitudinal_decoders();
+  test_unknown_proto_decode_and_nonfinite_encode();
+  test_units_pedal_and_speed_limit_decode();
   printf("test_tesla_can: PASS\n");
   return 0;
 }

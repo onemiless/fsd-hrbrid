@@ -111,7 +111,15 @@ static void test_hw4_fsd_coop_active_return_and_hard_exits(void) {
                            FSD_AP_ACTIVE_FSD, 2U, 4U, 0U, FSD_GEAR_D, 1U, 2.0f, FSD_STEER_CTRL_FSD, true, &out, &dest);
     ASSERT_EQ(ctx.state, HYBRID_STATE_PASSTHROUGH);
     ASSERT_EQ(memcmp(out.data, expected.data, 4U), 0);
+    ASSERT_TRUE(ctx.disengage_reentry_latch);
   }
+  /* Re-entry latch: holding 1.6 Nm after a hard pull never re-engages until released */
+  sim_feed_healthy_cycle(&ctx, &sim, 25.0f, 2.0f, 1.6f, 1U, FSD_EAC_ACTIVE,
+                         FSD_AP_ACTIVE_FSD, 2U, 4U, 0U, FSD_GEAR_D, 1U, 2.0f, FSD_STEER_CTRL_FSD, true, &out, &dest);
+  ASSERT_EQ(ctx.state, HYBRID_STATE_PASSTHROUGH);
+  sim_feed_healthy_cycle(&ctx, &sim, 25.0f, 2.0f, 0.1f, 0U, FSD_EAC_ACTIVE,
+                         FSD_AP_ACTIVE_FSD, 2U, 4U, 0U, FSD_GEAR_D, 1U, 2.0f, FSD_STEER_CTRL_FSD, true, &out, &dest);
+  ASSERT_TRUE(!ctx.disengage_reentry_latch);
 
   /* 5. AEB active -> immediate unmodified passthrough */
   sim_feed_healthy_cycle(&ctx, &sim, 25.0f, 2.0f, 1.6f, 1U, FSD_EAC_ACTIVE,
@@ -204,12 +212,204 @@ static void test_high_g_oem_curve_passes_unmodified_without_fault(void) {
   ASSERT_EQ(memcmp(out.data, expected.data, 4U), 0);
 }
 
+
+static FsdSteerEventV1 last_steer_event(FsdHybridContext *ctx) {
+  FsdSteerEventV1 evt = {0};
+  FsdSteerEventV1 tmp = {0};
+  while (fsd_steer_ring_pop(&ctx->steer_ring, &tmp)) {
+    ASSERT_TRUE(fsd_steer_evt_verify(&tmp));
+    evt = tmp;
+  }
+  return evt;
+}
+
+static void test_unknown_proto_never_modifies(void) {
+  const FsdHybridConfig cfg = fsd_config_default_m3();
+  FsdHybridContext ctx;
+  TestBusSim sim = {0};
+  fsd_hybrid_init(&ctx, &cfg);
+  ASSERT_EQ(ctx.steer_proto, FSD_STEER_PROTO_UNKNOWN);
+
+  /* No 0x489/0x054 marker: arm, then OEM FSD (3-bit 4) and ELK (3) with driver torque */
+  sim.suppress_3bit_marker = true;
+  for (int i = 0; i < 40; i++) {
+    sim_feed_healthy_cycle(&ctx, &sim, 25.0f, 0.0f, 0.0f, 0U, FSD_EAC_AVAILABLE,
+                           FSD_AP_AVAILABLE, 1U, 0U, 0U, FSD_GEAR_D, 1U, 0.0f, 0U, true, NULL, NULL);
+    if ((i % 5) == 0) {
+      fsd_hybrid_tick_10hz(&ctx, sim.now_us, true, 13800U);
+    }
+  }
+  fsd_hybrid_tick_10hz(&ctx, sim.now_us, true, 13800U);
+  ASSERT_EQ(ctx.state, HYBRID_STATE_PASSTHROUGH);
+  ASSERT_EQ(ctx.steer_proto, FSD_STEER_PROTO_UNKNOWN);
+
+  const uint8_t raw_types[2] = {FSD_STEER_CTRL_FSD, FSD_STEER_CTRL_EMERGENCY_LANE_KEEP};
+  for (int k = 0; k < 2; k++) {
+    for (int i = 0; i < 10; i++) {
+      FsdCanPacket out = {0};
+      int dest = -1;
+      const uint8_t cnt = sim.cnt_488 & 0x0FU;
+      const FsdCanPacket expected = make_0x488(2.0f, raw_types[k], true, 0U, cnt, sim.now_us + 20000U);
+      sim_feed_healthy_cycle(&ctx, &sim, 25.0f, 2.0f, 1.8f, 1U, FSD_EAC_ACTIVE,
+                             FSD_AP_ACTIVE_FSD, 2U, 4U, 0U, FSD_GEAR_D, 1U, 2.0f, raw_types[k], true, &out, &dest);
+      ASSERT_EQ(dest, FSD_BUS_PARTY);
+      ASSERT_EQ(memcmp(out.data, expected.data, 4U), 0);
+      ASSERT_EQ(ctx.state, HYBRID_STATE_PASSTHROUGH);
+      ASSERT_TRUE(!ctx.last_0x488_modified);
+      ASSERT_TRUE(ctx.last_steer_ctrl.logical_ctrl_type != FSD_STEER_CTRL_ANGLE_CONTROL);
+      const FsdSteerEventV1 evt = last_steer_event(&ctx);
+      ASSERT_EQ(evt.guard_reason, FSD_GUARD_PROTO_UNKNOWN);
+      ASSERT_EQ(evt.modified, 0U);
+    }
+  }
+}
+
+static void test_first_frame_rate_reference_is_last_tx(void) {
+  const FsdHybridConfig cfg = fsd_config_default_m3();
+  FsdHybridContext ctx;
+  TestBusSim sim = {0};
+  fsd_hybrid_init(&ctx, &cfg);
+  sim_arm_to_passthrough_at_speed(&ctx, &sim, 25.0f);
+
+  FsdCanPacket out = {0};
+  int dest = -1;
+  /* OEM holds 0 deg below deadzone -> EPAS last received 0.0 */
+  sim_feed_healthy_cycle(&ctx, &sim, 25.0f, 0.0f, 0.2f, 0U, FSD_EAC_ACTIVE,
+                         FSD_AP_ACTIVE_FSD, 2U, 4U, 0U, FSD_GEAR_D, 1U, 0.0f, FSD_STEER_CTRL_FSD, true, &out, &dest);
+  ASSERT_EQ(ctx.state, HYBRID_STATE_PASSTHROUGH);
+  ASSERT_TRUE(ctx.last_tx_angle_valid);
+  ASSERT_EQ(ctx.last_tx_angle_01deg, 0);
+
+  /* OEM jumps to 3 deg exactly as the driver crosses the deadzone */
+  sim_feed_healthy_cycle(&ctx, &sim, 25.0f, 0.0f, 1.8f, 1U, FSD_EAC_ACTIVE,
+                         FSD_AP_ACTIVE_FSD, 2U, 4U, 0U, FSD_GEAR_D, 1U, 3.0f, FSD_STEER_CTRL_FSD, true, &out, &dest);
+  ASSERT_EQ(ctx.state, HYBRID_STATE_COOP_ACTIVE);
+  float max_a = 0.0f;
+  float max_d = 0.0f;
+  fsd_iso_angle_bounds_deg(25.0f, &max_a, &max_d);
+  FsdSteeringControlMsg sc = {0};
+  ASSERT_TRUE(fsd_decode_steering_control(&out, FSD_STEER_PROTO_THREE_BIT, &sc));
+  /* First modified frame is rate-limited relative to the previous transmitted 0.0, not the new 3.0 */
+  ASSERT_TRUE(fabsf(sc.angle_deg) <= (max_d + 0.1f));
+  ASSERT_EQ(ctx.last_tx_angle_01deg, sc.angle_can_01deg * -1);
+  const FsdSteerEventV1 evt = last_steer_event(&ctx);
+  ASSERT_EQ(evt.orig_angle_01deg, 30);
+  ASSERT_EQ(evt.out_angle_01deg, ctx.last_tx_angle_01deg);
+  ASSERT_EQ(evt.modified, 1U);
+  ASSERT_EQ(evt.guard_reason, FSD_GUARD_NONE);
+}
+
+static void test_high_g_proactive_withdrawal(void) {
+  const FsdHybridConfig cfg = fsd_config_default_m3();
+  FsdHybridContext ctx;
+  TestBusSim sim = {0};
+  fsd_hybrid_init(&ctx, &cfg);
+  sim_arm_to_passthrough_at_speed(&ctx, &sim, 25.0f);
+
+  float max_a = 0.0f;
+  float max_d = 0.0f;
+  fsd_iso_angle_bounds_deg(24.0f, &max_a, &max_d);
+
+  FsdCanPacket out = {0};
+  int dest = -1;
+  for (int i = 0; i < 20; i++) {
+    sim_feed_healthy_cycle(&ctx, &sim, 25.0f, 2.0f, 1.8f, 1U, FSD_EAC_ACTIVE,
+                           FSD_AP_ACTIVE_FSD, 2U, 4U, 0U, FSD_GEAR_D, 1U, 2.0f, FSD_STEER_CTRL_FSD, true, &out, &dest);
+  }
+  ASSERT_EQ(ctx.state, HYBRID_STATE_COOP_ACTIVE);
+  ASSERT_TRUE(ctx.coop.angle_override_deg > 1.0f);
+
+  /* OEM curve tightens to 88% of the ISO max: smooth withdrawal starts while still modifying */
+  const float oem = 0.88f * max_a;
+  sim_feed_healthy_cycle(&ctx, &sim, 25.0f, oem, 1.8f, 1U, FSD_EAC_ACTIVE,
+                         FSD_AP_ACTIVE_FSD, 2U, 4U, 0U, FSD_GEAR_D, 1U, oem, FSD_STEER_CTRL_FSD, true, &out, &dest);
+  ASSERT_EQ(ctx.state, HYBRID_STATE_COOP_RETURNING);
+  ASSERT_TRUE(ctx.force_return_latch);
+  ASSERT_EQ(last_steer_event(&ctx).guard_reason, FSD_GUARD_HIGH_G_WITHDRAW);
+  ASSERT_EQ(ctx.fault_mask, FSD_FAULT_NONE);
+
+  /* Withdrawal completes without fault, then latch holds PASSTHROUGH while torque is held */
+  for (int i = 0; i < 200 && ctx.state != HYBRID_STATE_PASSTHROUGH; i++) {
+    sim_feed_healthy_cycle(&ctx, &sim, 25.0f, oem, 1.8f, 1U, FSD_EAC_ACTIVE,
+                           FSD_AP_ACTIVE_FSD, 2U, 4U, 0U, FSD_GEAR_D, 1U, oem, FSD_STEER_CTRL_FSD, true, &out, &dest);
+    ASSERT_EQ(dest, FSD_BUS_PARTY);
+  }
+  ASSERT_EQ(ctx.state, HYBRID_STATE_PASSTHROUGH);
+  ASSERT_EQ(ctx.fault_mask, FSD_FAULT_NONE);
+  sim_feed_healthy_cycle(&ctx, &sim, 25.0f, oem, 1.8f, 1U, FSD_EAC_ACTIVE,
+                         FSD_AP_ACTIVE_FSD, 2U, 4U, 0U, FSD_GEAR_D, 1U, oem, FSD_STEER_CTRL_FSD, true, &out, &dest);
+  ASSERT_EQ(ctx.state, HYBRID_STATE_PASSTHROUGH);
+  ASSERT_TRUE(!ctx.last_0x488_modified);
+}
+
+static void test_brake_disengage_reentry_latch(void) {
+  const FsdHybridConfig cfg = fsd_config_default_m3();
+  FsdHybridContext ctx;
+  TestBusSim sim = {0};
+  fsd_hybrid_init(&ctx, &cfg);
+  sim_arm_to_passthrough_at_speed(&ctx, &sim, 25.0f);
+
+  FsdCanPacket out = {0};
+  int dest = -1;
+  sim_feed_healthy_cycle(&ctx, &sim, 25.0f, 0.0f, 1.8f, 1U, FSD_EAC_ACTIVE,
+                         FSD_AP_ACTIVE_FSD, 2U, 4U, 0U, FSD_GEAR_D, 1U, 0.0f, FSD_STEER_CTRL_FSD, true, &out, &dest);
+  ASSERT_EQ(ctx.state, HYBRID_STATE_COOP_ACTIVE);
+
+  /* Brake pressed -> immediate unmodified OEM, latch armed */
+  sim_feed_healthy_cycle(&ctx, &sim, 25.0f, 0.0f, 1.8f, 1U, FSD_EAC_ACTIVE,
+                         FSD_AP_ACTIVE_FSD, 2U, 4U, 0U, FSD_GEAR_D, 2U, 0.0f, FSD_STEER_CTRL_FSD, true, &out, &dest);
+  ASSERT_EQ(ctx.state, HYBRID_STATE_PASSTHROUGH);
+  ASSERT_TRUE(!ctx.last_0x488_modified);
+  ASSERT_TRUE(ctx.disengage_reentry_latch);
+  ASSERT_EQ(last_steer_event(&ctx).guard_reason, FSD_GUARD_BRAKE);
+
+  /* Brake released but torque still held -> no automatic re-entry */
+  for (int i = 0; i < 10; i++) {
+    sim_feed_healthy_cycle(&ctx, &sim, 25.0f, 0.0f, 1.8f, 1U, FSD_EAC_ACTIVE,
+                           FSD_AP_ACTIVE_FSD, 2U, 4U, 0U, FSD_GEAR_D, 1U, 0.0f, FSD_STEER_CTRL_FSD, true, &out, &dest);
+    ASSERT_EQ(ctx.state, HYBRID_STATE_PASSTHROUGH);
+    ASSERT_EQ(last_steer_event(&ctx).guard_reason, FSD_GUARD_REENTRY_LATCH);
+  }
+  /* Release into deadzone clears latch; a fresh push re-engages */
+  sim_feed_healthy_cycle(&ctx, &sim, 25.0f, 0.0f, 0.2f, 0U, FSD_EAC_ACTIVE,
+                         FSD_AP_ACTIVE_FSD, 2U, 4U, 0U, FSD_GEAR_D, 1U, 0.0f, FSD_STEER_CTRL_FSD, true, &out, &dest);
+  ASSERT_TRUE(!ctx.disengage_reentry_latch);
+  sim_feed_healthy_cycle(&ctx, &sim, 25.0f, 0.0f, 1.8f, 1U, FSD_EAC_ACTIVE,
+                         FSD_AP_ACTIVE_FSD, 2U, 4U, 0U, FSD_GEAR_D, 1U, 0.0f, FSD_STEER_CTRL_FSD, true, &out, &dest);
+  ASSERT_EQ(ctx.state, HYBRID_STATE_COOP_ACTIVE);
+}
+
+static void test_extended_frame_never_transformed(void) {
+  const FsdHybridConfig cfg = fsd_config_default_m3();
+  FsdHybridContext ctx;
+  TestBusSim sim = {0};
+  fsd_hybrid_init(&ctx, &cfg);
+  sim_arm_to_passthrough_at_speed(&ctx, &sim, 25.0f);
+  sim_feed_healthy_cycle(&ctx, &sim, 25.0f, 0.0f, 1.8f, 1U, FSD_EAC_ACTIVE,
+                         FSD_AP_ACTIVE_FSD, 2U, 4U, 0U, FSD_GEAR_D, 1U, 0.0f, FSD_STEER_CTRL_FSD, true, NULL, NULL);
+  ASSERT_EQ(ctx.state, HYBRID_STATE_COOP_ACTIVE);
+  (void)last_steer_event(&ctx);
+
+  FsdCanPacket ext = make_0x488(1.0f, FSD_STEER_CTRL_FSD, true, 0U, 3U, sim.now_us + 1000U);
+  ext.extended = 1U;
+  const FsdCanPacket before = ext;
+  ASSERT_EQ(fsd_hybrid_fwd_transform(&ctx, &ext), FSD_BUS_PARTY);
+  ASSERT_EQ(memcmp(ext.data, before.data, 8U), 0);
+  FsdSteerEventV1 evt = {0};
+  ASSERT_TRUE(!fsd_steer_ring_pop(&ctx.steer_ring, &evt));
+}
+
 int main(void) {
   test_deferred_relay_intercept_while_oem_active();
   test_m2_passthrough_mode_never_modifies_0x488();
   test_hw4_fsd_coop_active_return_and_hard_exits();
   test_intervention_timeout_ramps_smoothly_and_latches();
   test_high_g_oem_curve_passes_unmodified_without_fault();
+  test_unknown_proto_never_modifies();
+  test_first_frame_rate_reference_is_last_tx();
+  test_high_g_proactive_withdrawal();
+  test_brake_disengage_reentry_latch();
+  test_extended_frame_never_transformed();
   printf("test_hybrid_fsm: PASS\n");
   return 0;
 }

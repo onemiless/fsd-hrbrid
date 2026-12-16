@@ -29,6 +29,15 @@ static inline void fsd_coop_reset(FsdCoopState *st, float current_angle_deg) {
   st->intervention_start_us = 0U;
 }
 
+/*
+ * Cooperative entry: rate-limit relative to what EPAS actually received on the
+ * previous frame (tx_ref_deg), never the newly arrived OEM angle.
+ */
+static inline void fsd_coop_reset_with_tx_ref(FsdCoopState *st, float fsd_angle_deg, float tx_ref_deg) {
+  fsd_coop_reset(st, fsd_angle_deg);
+  st->out_angle_last_deg = tx_ref_deg;
+}
+
 static inline float fsd_coop_override_cap_deg(const FsdHybridConfig *cfg, float v_ego_mps) {
   if (v_ego_mps <= cfg->override_cap_speeds_mps[0]) {
     return cfg->override_cap_deg[0];

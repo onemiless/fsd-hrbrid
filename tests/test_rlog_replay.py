@@ -6,7 +6,10 @@ marker, valid rolling counters & checksums) and replays them through
 tools/rlog_replay.py against the real C core.
 """
 
+import contextlib
 import csv
+import ctypes
+import io
 import json
 import math
 import subprocess
@@ -14,6 +17,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 TOOL = ROOT / "tools" / "rlog_replay.py"
@@ -140,7 +144,7 @@ def encode(addr, cnt, sig):
     raise ValueError(hex(addr))
 
 
-def generate(duration_s, signals=highway):
+def generate(duration_s, signals=highway, t0=T0_US):
     events = []
     for addr, bus, period in SCHEDULE:
         offset = (addr * 37) % 1000  # deterministic phase stagger
@@ -150,7 +154,7 @@ def generate(duration_s, signals=highway):
     frames = []
     for t_us, bus, addr, i in events:
         cnt = i % COUNTER_MOD.get(addr, 16)
-        frames.append((T0_US + t_us, bus, addr, encode(addr, cnt, signals(t_us / 1e6))))
+        frames.append((t0 + t_us, bus, addr, encode(addr, cnt, signals(t_us / 1e6))))
     return frames
 
 
@@ -175,12 +179,68 @@ def run_tool(log, *args):
     return proc.returncode, json.loads(proc.stdout)
 
 
+class FaultLib:
+    """Proxy over the real core library that corrupts results, to prove each invariant fires."""
+
+    def __init__(self, lib, frame_hook=None, telem_hook=None):
+        self._lib = lib
+        self._frame_hook = frame_hook
+        self._telem_hook = telem_hook
+
+    def __getattr__(self, name):
+        return getattr(self._lib, name)
+
+    def fsd_ffi_process_frame(self, ctx, ts, bus, addr, n, buf, mod_ref):
+        dest = self._lib.fsd_ffi_process_frame(ctx, ts, bus, addr, n, buf, mod_ref)
+        if self._frame_hook is not None:
+            dest = self._frame_hook(ts, bus, addr, n, buf, mod_ref._obj.value != 0, dest)
+        return dest
+
+    def fsd_ffi_pop_telemetry(self, ctx, ref):
+        r = self._lib.fsd_ffi_pop_telemetry(ctx, ref)
+        if r and self._telem_hook is not None:
+            self._telem_hook(ref._obj)
+        return r
+
+
+def is_488(bus, addr, n):
+    return bus == 2 and addr == 0x488 and n == 4
+
+
+def nudge_488(buf, delta_01deg):
+    """Shift the 0x488 angle request and re-seal a valid checksum (a 'clean-looking' illegal edit)."""
+    d = bytearray(buf[:4])
+    raw = (((d[0] & 0x7F) << 8) | d[1]) - delta_01deg
+    d[0] = (d[0] & 0x80) | ((raw >> 8) & 0x7F)
+    d[1] = raw & 0xFF
+    d[3] = rlog_replay.tesla_checksum(0x488, d)
+    ctypes.memmove(buf, bytes(d), 4)
+
+
+def in_window(ts, start_s, end_s):
+    return T0_US + start_s * 1e6 <= ts < T0_US + end_s * 1e6
+
+
 class TestRlogReplay(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         rlog_replay.build_lib()
         cls._tmp = tempfile.TemporaryDirectory()
         cls.tmp = Path(cls._tmp.name)
+        cls.lib = rlog_replay.load_lib(rlog_replay.build_lib())
+
+    def run_faulty(self, log, args=(), frame_hook=None, telem_hook=None):
+        proxy = FaultLib(self.lib, frame_hook, telem_hook)
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(rlog_replay, "load_lib", lambda _path: proxy), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = rlog_replay.main([str(log), "--lib", "unused.so", *args])
+        return rc, json.loads(out.getvalue())
+
+    def assert_fails_with(self, rc, s, key):
+        self.assertEqual(rc, 1, s["violations"])
+        self.assertFalse(s["ok"])
+        self.assertIn(key, s["violations"])
 
     @classmethod
     def tearDownClass(cls):
@@ -284,9 +344,19 @@ class TestRlogReplay(unittest.TestCase):
     def test_5_out_csv_telemetry_export(self):
         log, out = self.tmp / "c5.csv", self.tmp / "c5_telem.csv"
         write_csv(log, generate(10.0))
+        steer_out = self.tmp / "c5_steer.csv"
         rc, s = run_tool(log, "--inject-torque-nm", "1.8", "--inject-start-s", "4.0",
-                         "--inject-end-s", "6.0", "--out-csv", str(out))
+                         "--inject-end-s", "6.0", "--out-csv", str(out), "--out-steer-csv", str(steer_out))
         self.assertEqual(rc, 0, s["violations"])
+        with open(steer_out, newline="") as f:
+            steer = list(csv.DictReader(f))
+        self.assertEqual(len(steer), s["steer_event_count"])
+        self.assertGreater(len(steer), 400)  # 50 Hz per forwarded 0x488 while relay intercepts
+        self.assertTrue(all(r["crc_ok"] == "1" for r in steer))
+        self.assertTrue({"guard_reason", "guard_name", "orig_angle_01deg", "out_angle_01deg", "override_01deg",
+                         "meas_angle_01deg", "driver_torque_cnm", "v_ego_cms", "dest_bus", "modified"} <= set(steer[0]))
+        self.assertTrue(any(r["modified"] == "1" and r["guard_name"] == "NONE" for r in steer))
+        self.assertEqual(s["steer_event_mismatch"], 0)
         with open(out, newline="") as f:
             rows = list(csv.DictReader(f))
         cols = set(rows[0])
@@ -306,6 +376,127 @@ class TestRlogReplay(unittest.TestCase):
         self.assertAlmostEqual(float(rows[-1]["v_ego_mps"]), 30.0, delta=0.1)
         self.assertAlmostEqual(float(rows[-1]["das_set_speed_kph"]), 110.0, delta=0.1)
         self.assertEqual(int(rows[-1]["das_autopilot_state"]), 6)
+
+
+    # ------------------------------------------------------------------ regression: wrap / corrupt input
+
+    def test_6_uint32_timestamp_wrap(self):
+        log = self.tmp / "c6.canlog"
+        rlog_replay.write_canlog(log, generate(5.0, t0=(1 << 32) - 2_000_000))  # wraps ~2 s in
+        rc, s = run_tool(log)
+        self.assertEqual(rc, 0, s["violations"])
+        self.assertEqual(s["ts_wraps"], 1)
+        self.assertAlmostEqual(s["duration_s"], 5.0, delta=0.01)
+        self.assertGreaterEqual(s["telemetry_count"], 48)
+        self.assertLessEqual(s["telemetry_count"], 52)
+        self.assertEqual(s["final_state"], "PASSTHROUGH")
+
+    def test_7_corrupt_0x370_never_injected(self):
+        frames = generate(10.0)
+        idx370 = [i for i, f in enumerate(frames) if f[2] == 0x370]
+        corrupt = {idx370[j] for j in (450, 451, 455)}  # t ~= 4.5 s, not right before a 10 Hz tick
+        frames = [(ts, b, a, bytes([d[0] ^ 0x01]) + d[1:] if i in corrupt else d)
+                  for i, (ts, b, a, d) in enumerate(frames)]
+        log, out = self.tmp / "c7.csv", self.tmp / "c7_telem.csv"
+        write_csv(log, frames)
+        rc, s = run_tool(log, "--inject-torque-nm", "1.8", "--inject-start-s", "4.0", "--inject-end-s", "7.0",
+                         "--out-csv", str(out))
+        self.assertEqual(rc, 0, s["violations"])
+        self.assertEqual(s["inject_skipped_bad_checksum"], 3)
+        self.assertEqual(s["non_x488_modified"], 0)  # corrupt frames forwarded still corrupt
+        with open(out, newline="") as f:
+            rows = list(csv.DictReader(f))
+        self.assertGreaterEqual(int(rows[-1]["rx_invalid_cnt"]), 3)
+        self.assertGreater(s["x488_modified"], 50)
+
+    # ------------------------------------------------------------------ negative: every invariant fires
+
+    def coop_log(self, name, signals=highway, duration=8.0):
+        log = self.tmp / name
+        write_csv(log, generate(duration, signals))
+        return log
+
+    def test_neg_1_bad_output_checksum(self):
+        def hook(ts, bus, addr, n, buf, mod, dest):
+            if is_488(bus, addr, n) and mod:
+                buf[3] ^= 0x01
+            return dest
+        rc, s = self.run_faulty(self.coop_log("n1.csv"), ["--inject-torque-nm", "1.8", "--inject-start-s", "3.0"],
+                                frame_hook=hook)
+        self.assert_fails_with(rc, s, "x488_modified_bad_checksum")
+
+    def test_neg_2_modified_during_aeb(self):
+        def scenario(t):
+            sig = highway(t)
+            if 3.0 <= t < 4.0:
+                sig["aeb"] = 1
+            return sig
+
+        def hook(ts, bus, addr, n, buf, mod, dest):
+            if is_488(bus, addr, n) and in_window(ts, 3.2, 3.8):
+                nudge_488(buf, 1)
+            return dest
+        rc, s = self.run_faulty(self.coop_log("n2.csv", scenario), frame_hook=hook)
+        self.assert_fails_with(rc, s, "guard_violations")
+        self.assertTrue(all("aeb" in g["guards"] for g in s["guard_violation_samples"]))
+
+    def test_neg_3_modified_during_elk(self):
+        def scenario(t):
+            sig = highway(t)
+            if 3.0 <= t < 4.0:
+                sig["ctrl"] = ELK_CTRL
+            return sig
+
+        def hook(ts, bus, addr, n, buf, mod, dest):
+            if is_488(bus, addr, n) and in_window(ts, 3.2, 3.8):
+                nudge_488(buf, 1)
+            return dest
+        rc, s = self.run_faulty(self.coop_log("n3.csv", scenario), frame_hook=hook)
+        self.assert_fails_with(rc, s, "guard_violations")
+        self.assertTrue(all("elk" in g["guards"] for g in s["guard_violation_samples"]))
+
+    def test_neg_4_passthrough_only_modified(self):
+        def hook(ts, bus, addr, n, buf, mod, dest):
+            if is_488(bus, addr, n) and in_window(ts, 4.0, 4.5):
+                nudge_488(buf, 1)
+            return dest
+        rc, s = self.run_faulty(self.coop_log("n4.csv"), ["--passthrough-only"], frame_hook=hook)
+        self.assert_fails_with(rc, s, "passthrough_only_modified_0x488")
+
+    def test_neg_5_modified_with_ctrl_none(self):
+        def hook(ts, bus, addr, n, buf, mod, dest):
+            if is_488(bus, addr, n) and in_window(ts, 1.0, 1.4):  # before FSD engages (ctrl 0)
+                nudge_488(buf, 1)
+            return dest
+        rc, s = self.run_faulty(self.coop_log("n5.csv"), frame_hook=hook)
+        self.assert_fails_with(rc, s, "guard_violations")
+        self.assertTrue(all("ctrl_none" in g["guards"] for g in s["guard_violation_samples"]))
+
+    def test_neg_6_iso_violation(self):
+        def hook(ts, bus, addr, n, buf, mod, dest):
+            if is_488(bus, addr, n) and mod and in_window(ts, 4.0, 4.1):
+                nudge_488(buf, 50)  # +5 deg single-frame jump on a coop frame
+            return dest
+        rc, s = self.run_faulty(self.coop_log("n6.csv"), ["--inject-torque-nm", "1.8", "--inject-start-s", "3.0"],
+                                frame_hook=hook)
+        self.assert_fails_with(rc, s, "iso_violations")
+        self.assertEqual(s["guard_violations"], 0)
+
+    def test_neg_7_unexpected_drop(self):
+        def hook(ts, bus, addr, n, buf, mod, dest):
+            if bus == 0 and addr == 0x257 and in_window(ts, 4.0, 4.1):
+                return -1  # silently dropped while relay intercepts
+            return dest
+        rc, s = self.run_faulty(self.coop_log("n7.csv"), frame_hook=hook)
+        self.assert_fails_with(rc, s, "unexpected_dest_bus")
+        self.assertTrue(all(x["addr"] == "0x257" and x["expected"] == 2 for x in s["unexpected_dest_samples"]))
+
+    def test_neg_8_nan_telemetry(self):
+        def thook(t):
+            t.fsd_angle_deg = math.nan
+        rc, s = self.run_faulty(self.coop_log("n8.csv", duration=3.0), telem_hook=thook)
+        self.assert_fails_with(rc, s, "telemetry_nonfinite")
+        self.assertIn("telemetry_crc_failures", s["violations"])
 
 
 if __name__ == "__main__":
