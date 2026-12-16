@@ -13,7 +13,7 @@ crash, restart or unplug never affects the Panda's CAN forwarding (see `docs/fir
 | `web_ui.py` | Offline dashboard: live view, session replay, lateral / longitudinal / ADAS plots, synchronized video |
 | `video_recorder.py` | Separate dashcam process: segmented MJPEG-in-AVI + `video_index.jsonl` on `CLOCK_MONOTONIC` |
 | `flash_panda.py` | Flashes a signed image through the stock bootstub softloader, with board and signature checks |
-| `scripts/` | `install_on_c3.sh`, `rollback_openpilot.sh`, `run_services.sh`, `panda_users.sh` (stop + prove no Panda holder) |
+| `scripts/` | `install_on_c3.sh`, `rollback_openpilot.sh`, `run_services.sh`, `panda_users.sh` (stop + prove no Panda holder), `trim_agnos.sh` (AGNOS service + `/data` trimming) |
 
 ## Data layout (`/data/fsd-hybrid`)
 
@@ -138,6 +138,37 @@ park, ignition off. Otherwise `0xD1` returns `LOCKED_DRIVING` and nothing is era
 ends, the tool waits for the same Panda's app and checks that `0xD6` starts with `--expect-version`
 (default `fsd-hybrid-`) and that `0xA2` is CRC-valid with the right hw_type. If the Panda is already
 in the bootstub, use `--skip-bootstub-enter`. The debug key works only with `ALLOW_DEBUG` bootstubs.
+
+## Trim AGNOS (services and old openpilot data)
+
+```sh
+bash /data/fsd-hybrid/host/scripts/trim_agnos.sh                 # dry run (default): targets, sizes, services
+sudo bash /data/fsd-hybrid/host/scripts/trim_agnos.sh --apply    # clean /data + /cache and trim services
+```
+
+The rootfs stays read-only: the script never remounts `/` and never writes `/etc` or `/usr`.
+Flags: `--dry-run` (default), `--apply`, `--services-only`, `--data-only`, `--keep-realdata` (keep
+`/data/media/0/realdata`), `--non-blocking`, `-h`. It prints `df -h`, the `AdbEnabled`/`SshEnabled`/
+`GithubSshKeys` params (read only), the state of `ssh`, `adbd`, `NetworkManager`, `wifi`,
+`power_drop_monitor`, `brightnessd`, `varwatch`, `comma` and `systemctl --failed` before and after.
+
+- **Services**: `magic` is stopped synchronously (3 s max); `power_monitor`, `lte`, `modem`, `bluetooth`,
+  `c3-ble-hci` and `apport*` are stopped with `--no-block`. After their stop jobs end (so
+  `c3-ble-hci`'s `ExecStopPost` powers Bluetooth off cleanly) they get `systemctl mask --runtime` (in
+  `/run`, gone at reboot) and `reset-failed`. `run_services.sh` runs
+  `trim_agnos.sh --apply --services-only --non-blocking` at every boot; `FSD_TRIM_AGNOS_SERVICES=0`
+  turns that off, and a reboot undoes every runtime mask.
+- **Data**: only an allowlist is removed: `media/0/{realdata,models,osm}`, the children of `local/tmp`
+  and `log`, `community`, old experiment dirs (`bench-*`, `bigmodeld-*`, `c3-dev-sp-npu-*`,
+  `dev-sp-npu-*`, `companion-*`, `route-advice-*`, `xlink-*`, `deploy-*`, `codex-install-*`,
+  `model-repair-*`), `openpilot`, `pythonpath`, `scons_cache`, `safe_staging`, `stats*` and
+  `/cache/starpilot`. Deleting `/data/openpilot` means `rollback_openpilot.sh` needs openpilot reinstalled.
+- **Never touched**: `/data/fsd-hybrid`, `continue.sh*`, `params` (never chowned or touched: the
+  param watchers would drop ADB/SSH), `etc`, `persist` (Wi-Fi firmware via `tftp_server`), `ssh`,
+  `misc`, `data`, `tmp`, `c3-ble`, `media/0/ut3g-factory-*` (hardware flash backup), `/cache/debug`,
+  `/cache/params`, and the services `ssh`, `adbd`, the param watchers, `NetworkManager`,
+  `wpa_supplicant`, `wifi`, `avahi*`, `power_drop_monitor`, `brightnessd`, `varwatch`, `comma`. A guard
+  also refuses any target whose path or symlink target lands in a protected path (exit code 3).
 
 ## Roll back to openpilot
 

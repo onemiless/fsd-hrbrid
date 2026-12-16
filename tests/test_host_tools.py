@@ -1429,5 +1429,203 @@ class TestScreenUi(unittest.TestCase):
     self.assertFalse(down2)
 
 
+
+# ------------------------------------------------------------------ AGNOS trimming (host/scripts)
+
+SCRIPTS = ROOT / "host" / "scripts"
+TRIM = SCRIPTS / "trim_agnos.sh"
+TRIM_PROTECTED_SERVICES = {f"{n}{s}" for n in ("ssh", "adbd", "NetworkManager", "wifi", "power_drop_monitor",
+                                                 "brightnessd", "varwatch", "comma", "wpa_supplicant")
+                           for s in ("", ".service")} | {
+  "avahi-daemon.service", "avahi-daemon.socket", "avahi-ssh-publish.service", "ssh-param-watcher.path",
+  "ssh-param-watcher.service", "adb-param-watcher.path", "adb-param-watcher.service"}
+TRIM_STOP = ["power_monitor.service", "lte.service", "modem.service", "bluetooth.service", "c3-ble-hci.service",
+             "apport.service", "apport-autoreport.path", "apport-autoreport.timer", "apport-forward.socket"]
+
+FAKE_SYSTEMCTL = """#!/bin/sh
+echo "systemctl $*" >> "$TRIM_LOG"
+if [ "$1" = is-active ]; then
+  if [ "$2" = c3-ble-hci.service ]; then
+    n=$(cat "$TRIM_LOG.n" 2>/dev/null || echo 0); n=$((n + 1)); echo "$n" > "$TRIM_LOG.n"
+    if [ "$n" -le 2 ]; then echo deactivating; exit 0; fi
+  fi
+  echo inactive; exit 3
+fi
+exit 0
+"""
+FAKE_SUDO = """#!/bin/sh
+echo "sudo $*" >> "$TRIM_LOG"
+[ "$1" = -n ] && shift
+[ "$1" = systemctl ] && exec "$@"
+exit 0
+"""
+FAKE_MOUNT = """#!/bin/sh
+echo "mount $*" >> "$TRIM_LOG"
+exit 1
+"""
+
+
+class TestTrimAgnos(unittest.TestCase):
+  def setUp(self):
+    self.tmp = tempfile.TemporaryDirectory()
+    self.addCleanup(self.tmp.cleanup)
+    t = Path(self.tmp.name)
+    self.data, self.cache, self.marker, self.log = t / "data", t / "cache", t / "AGNOS", t / "calls.log"
+    self.marker.write_text("")
+    shims = t / "bin"
+    shims.mkdir()
+    for name, body in (("systemctl", FAKE_SYSTEMCTL), ("sudo", FAKE_SUDO), ("mount", FAKE_MOUNT)):
+      (shims / name).write_text(body)
+      (shims / name).chmod(0o755)
+    self.env = dict(os.environ, PATH=f"{shims}:{os.environ['PATH']}", TRIM_LOG=str(self.log),
+                    FSD_DATA_ROOT=str(self.data), FSD_CACHE_ROOT=str(self.cache), FSD_AGNOS_MARKER=str(self.marker),
+                    FSD_SKIP_ROOT_CHECK="1", FSD_TRIM_WAIT_SEC="5")
+    self.leftovers = ["media/0/realdata/seg1/rlog", "media/0/models/model.bin", "media/0/osm/.keep",
+                      "local/tmp/c3-8f01870da-video/a.mp4", "local/tmp/app_zh-CH.mo", "local/tmp/.hidden",
+                      "log/swaglog.1", "community/crash.log", "bench-c3hud-20261128/x", "bigmodeld-restart-af8ceb7ed/x",
+                      "c3-dev-sp-npu-8be5712-backup.sQjHXs/x", "companion-017f-rollback.uBhQq4/x",
+                      "route-advice-f48cab305/x", "xlink-lane-shadow.MBhZg5/x", "deploy-d62bc17a5/x",
+                      "codex-install-13bec22/x", "model-repair-20261129/x", "dev-sp-npu-1/x", "openpilot/x",
+                      "scons_cache/x", "stats/x"]
+    self.protected = ["fsd-hybrid/host/x.py", "continue.sh", "continue.sh.openpilot.bak", "params/d/AdbEnabled",
+                      "params/d/SshEnabled", "params/d/GithubSshKeys", "params/d/GithubUsername", "etc/nm.conf",
+                      "persist/wifi.bin", "ssh/key", "misc/x", "data/x", "tmp/x", "c3-ble/power.py",
+                      "media/0/ut3g-factory-20261209/flash.bin"]
+    for rel in self.leftovers + self.protected:
+      f = self.data / rel
+      f.parent.mkdir(parents=True, exist_ok=True)
+      f.write_text("1" if rel.endswith(("Enabled",)) else "payload")
+    for rel in ("starpilot/x", "debug/x", "params/x"):
+      (self.cache / rel).parent.mkdir(parents=True, exist_ok=True)
+      (self.cache / rel).write_text("payload")
+
+  def run_trim(self, *args):
+    return subprocess.run(["bash", str(TRIM), *args], env=self.env, capture_output=True, text=True, timeout=60)
+
+  def calls(self):
+    return self.log.read_text().splitlines() if self.log.exists() else []
+
+  def assert_no_destructive_calls(self):
+    for line in self.calls():
+      self.assertFalse(line.startswith("mount"), line)
+      self.assertNotIn("remount", line)
+      if any(v in line.split() for v in ("stop", "mask", "reset-failed", "disable", "kill", "restart")):
+        self.assertFalse(TRIM_PROTECTED_SERVICES & set(line.split()), line)
+
+  def assert_protected_intact(self):
+    for rel in self.protected:
+      self.assertTrue((self.data / rel).is_file(), rel)
+    for rel in ("media/0", "local/tmp", "log"):
+      self.assertTrue((self.data / rel).is_dir(), rel)
+    self.assertTrue((self.cache / "debug/x").is_file())
+    self.assertTrue((self.cache / "params/x").is_file())
+
+  def test_bash_syntax(self):
+    for name in ("trim_agnos.sh", "run_services.sh", "install_on_c3.sh", "rollback_openpilot.sh"):
+      r = subprocess.run(["bash", "-n", str(SCRIPTS / name)], capture_output=True, text=True)
+      self.assertEqual(r.returncode, 0, f"{name}: {r.stderr}")
+    self.assertTrue(os.access(TRIM, os.X_OK))
+
+  def test_default_is_dry_run(self):
+    r = self.run_trim()
+    self.assertEqual(r.returncode, 0, r.stderr)
+    self.assertIn("would remove", r.stdout)
+    self.assertIn("total reclaimable", r.stdout)
+    for rel in self.leftovers + self.protected:
+      self.assertTrue((self.data / rel).exists(), rel)
+    self.assertTrue((self.cache / "starpilot/x").exists())
+    self.assertFalse([c for c in self.calls() if c.split()[1:2] in (["stop"], ["mask"], ["reset-failed"])])
+    self.assertFalse([c for c in self.calls() if c.startswith("sudo")])
+    self.assert_no_destructive_calls()
+
+  def test_apply_refused_without_agnos_marker(self):
+    self.marker.unlink()
+    r = self.run_trim("--apply", "--data-only")
+    self.assertNotEqual(r.returncode, 0)
+    self.assertTrue((self.data / "media/0/realdata/seg1/rlog").exists())
+
+  def test_apply_data_only_removes_leftovers_and_keeps_protected(self):
+    params = {n: os.stat(self.data / "params/d" / n) for n in ("AdbEnabled", "SshEnabled", "GithubSshKeys", "GithubUsername")}
+    r = self.run_trim("--apply", "--data-only")
+    self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+    for rel in self.leftovers:
+      self.assertFalse((self.data / rel).exists(), rel)
+    for rel in ("media/0/realdata", "media/0/models", "media/0/osm", "community", "bench-c3hud-20261128",
+                "codex-install-13bec22", "openpilot"):
+      self.assertFalse((self.data / rel).exists(), rel)
+    self.assertEqual(list((self.data / "local/tmp").iterdir()), [])
+    self.assertEqual(list((self.data / "log").iterdir()), [])
+    self.assertFalse((self.cache / "starpilot").exists())
+    self.assert_protected_intact()
+    for n, st in params.items():
+      now = os.stat(self.data / "params/d" / n)
+      self.assertEqual((now.st_ino, now.st_mtime_ns, now.st_ctime_ns, now.st_uid, now.st_mode),
+                       (st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_uid, st.st_mode), n)
+    self.assertIn("params AdbEnabled=1 OK", r.stdout)
+    self.assertFalse([c for c in self.calls() if c.split()[1:2] in (["stop"], ["mask"])])
+    self.assert_no_destructive_calls()
+
+  def test_keep_realdata(self):
+    r = self.run_trim("--apply", "--data-only", "--keep-realdata")
+    self.assertEqual(r.returncode, 0, r.stderr)
+    self.assertTrue((self.data / "media/0/realdata/seg1/rlog").exists())
+    self.assertFalse((self.data / "media/0/models").exists())
+    self.assert_protected_intact()
+
+  def test_guard_refuses_symlinks_into_protected_paths(self):
+    (self.data / "bench-evil").symlink_to(self.data / "fsd-hybrid")
+    (self.data / "log/swaglog.evil").symlink_to(self.data / "params")
+    (self.data / "local/tmp/factory").symlink_to(self.data / "media/0/ut3g-factory-20261209")
+    r = self.run_trim("--apply", "--data-only")
+    self.assertEqual(r.returncode, 3, r.stdout)
+    self.assertEqual(r.stdout.count("REFUSED"), 3, r.stdout)
+    for rel in ("bench-evil", "log/swaglog.evil", "local/tmp/factory"):
+      self.assertTrue((self.data / rel).is_symlink(), rel)
+    self.assertFalse((self.data / "bench-c3hud-20261128").exists())
+    self.assert_protected_intact()
+
+  def test_apply_services_only(self):
+    r = self.run_trim("--apply", "--services-only")
+    self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+    calls = self.calls()
+    self.assertIn("systemctl stop magic.service", calls)
+    for u in TRIM_STOP:
+      self.assertIn(f"systemctl stop --no-block {u}", calls)
+    for u in TRIM_STOP + ["magic.service"]:
+      self.assertIn(f"systemctl mask --runtime {u}", calls)
+      self.assertIn(f"systemctl reset-failed {u}", calls)
+    first = lambda s: calls.index(s)
+    self.assertLess(first("systemctl stop magic.service"), first("systemctl stop --no-block lte.service"))
+    ble_polls = [i for i, c in enumerate(calls) if c == "systemctl is-active c3-ble-hci.service"]
+    self.assertGreaterEqual(len(ble_polls), 3)  # waited through two 'deactivating' answers
+    self.assertLess(ble_polls[-1], first("systemctl mask --runtime c3-ble-hci.service"))
+    self.assertLess(first("systemctl mask --runtime c3-ble-hci.service"), first("systemctl reset-failed lte.service"))
+    self.assert_no_destructive_calls()
+    self.assertTrue((self.data / "media/0/realdata/seg1/rlog").exists())
+
+  def test_non_blocking_returns_before_mask(self):
+    out = Path(self.tmp.name) / "boot_trim.log"  # like run_services.sh: a file, not a pipe the child keeps open
+    start = time.monotonic()
+    with open(out, "w") as f:
+      rc = subprocess.run(["bash", str(TRIM), "--apply", "--services-only", "--non-blocking"], env=self.env,
+                          stdout=f, stderr=subprocess.STDOUT, timeout=60).returncode
+    self.assertEqual(rc, 0, out.read_text())
+    self.assertIn("systemctl stop magic.service", self.calls())
+    self.assertNotIn("systemctl mask --runtime c3-ble-hci.service", self.calls())
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline and "systemctl reset-failed apport-forward.socket" not in self.calls():
+      time.sleep(0.1)
+    self.assertIn("systemctl mask --runtime c3-ble-hci.service", self.calls())
+    self.assertLess(time.monotonic() - start, 10)
+    self.assert_no_destructive_calls()
+
+  def test_run_services_delegates_to_trim_agnos(self):
+    src = (SCRIPTS / "run_services.sh").read_text()
+    self.assertIn('trim_agnos.sh" --apply --services-only --non-blocking', src)
+    self.assertIn("FSD_TRIM_AGNOS_SERVICES:-1", src)
+    self.assertNotIn("systemctl stop", src)
+    self.assertIn("trap 'trap - TERM INT; kill 0; exit 0' TERM INT", src)
+    self.assertLess(src.index("trim_agnos.sh"), src.index("supervise monitor"))
+
 if __name__ == "__main__":
   unittest.main()

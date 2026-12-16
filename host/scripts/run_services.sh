@@ -48,20 +48,13 @@ supervise() {
 
 trap 'trap - TERM INT; kill 0; exit 0' TERM INT
 
-# On Comma 3/3X (AGNOS read-only rootfs), stop unneeded vendor services at runtime without mutating /:
-# - magic.service: stopped synchronously (bounded 3s) so screen_ui can open /dev/dri/card0 directly
-# - power_monitor/lte/modem/bluetooth/c3-ble-hci: stopped with --no-block so slow services (e.g. lte)
-#   can never delay startup of monitor_daemon, web_ui, video_recorder or screen_ui.
-# Kept intact: ssh, adbd, NetworkManager/wifi, avahi, power_drop_monitor (12V loss), brightnessd, varwatch.
-if [ "${FSD_TRIM_AGNOS_SERVICES:-1}" = "1" ] && [ -f /AGNOS ] && command -v systemctl >/dev/null 2>&1; then
-  {
-    echo "$(date -Is) [run_services] trimming unneeded AGNOS user-space services"
-    timeout 3 sudo -n systemctl stop magic.service 2>&1 || true
-    sudo -n chgrp gpu /dev/ion /dev/kgsl-3d0 2>/dev/null || true
-    sudo -n chmod 660 /dev/ion /dev/kgsl-3d0 2>/dev/null || true
-    sudo -n rm -f /tmp/drmfd.sock 2>/dev/null || true
-    sudo -n systemctl stop --no-block power_monitor.service lte.service modem.service c3-ble-hci.service bluetooth.service 2>&1 || true
-  } >> "${LOGS}/boot_trim.log" 2>&1
+# On Comma 3/3X (AGNOS read-only rootfs), trim unneeded vendor services at runtime without mutating /.
+# trim_agnos.sh holds the service lists (shared with manual runs): it stops magic.service synchronously
+# (bounded 3s, so screen_ui can open /dev/dri/card0) and returns; the --no-block stops, the wait for
+# c3-ble-hci's ExecStopPost, `mask --runtime` and reset-failed finish in the background, so nothing
+# delays monitor_daemon, web_ui, video_recorder or screen_ui. Set FSD_TRIM_AGNOS_SERVICES=0 to skip.
+if [ "${FSD_TRIM_AGNOS_SERVICES:-1}" = "1" ] && [ -f /AGNOS ]; then
+  bash "${ROOT}/host/scripts/trim_agnos.sh" --apply --services-only --non-blocking >> "${LOGS}/boot_trim.log" 2>&1 || true
 fi
 
 supervise monitor "${PY}" -m host.monitor_daemon --data-dir "${DATA}" --no-http --alive-ping ${FSD_MONITOR_ARGS:-} &
