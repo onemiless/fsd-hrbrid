@@ -438,9 +438,9 @@ def compute_layout(width, height):
   }
 
 
-def hit_rect(x, y, rect):
+def hit_rect(x, y, rect, pad=0):
   rx, ry, rw, rh = rect
-  return rx <= x <= (rx + rw) and ry <= y <= (ry + rh)
+  return (rx - pad) <= x <= (rx + rw + pad) and (ry - pad) <= y <= (ry + rh + pad)
 
 
 def pixel_shift_offset(now_mono_s, period_s=60.0, radius_px=6):
@@ -728,7 +728,13 @@ class RaylibDashboard:
 
 
 def _poll_tap(rl, prev_touch_down):
-  """Detect a single press event (returns (x, y) or None, plus updated touch-down bool)."""
+  """Poll AGNOS raylib input events and detect a single tap press (x, y) or None.
+
+  AGNOS's _raylib_cffi_comma backend does not call PollInputEvents() inside EndDrawing(), so
+  callers must explicitly invoke rl.poll_input_events() each frame before reading touch/mouse state.
+  """
+  if hasattr(rl, "poll_input_events"):
+    rl.poll_input_events()
   left_btn = getattr(getattr(rl, "MouseButton", rl), "MOUSE_BUTTON_LEFT", 0)
   if rl.is_mouse_button_pressed(left_btn):
     p = rl.get_mouse_position()
@@ -791,17 +797,19 @@ def run_screen_ui(data_dir, drm_sock=DRM_SOCK_PATH, fps=10, log=print):
         if power.sleeping:
           pct = power.wake()
           rl.set_target_fps(max(2, int(fps)))
-          log(f"screen_ui: woke OLED ({pct}%)")
-        elif hit_rect(tx, ty, dash.layout["page_btn"]):
+          log(f"screen_ui: woke OLED ({pct}%) at ({tx:.0f},{ty:.0f})")
+        elif hit_rect(tx, ty, dash.layout["page_btn"], pad=16):
           page = 1 - page
-          log(f"screen_ui: chart -> {'SPEED/ACCEL' if page == 1 else 'STEER/TORQUE'}")
-        elif hit_rect(tx, ty, dash.layout["dim_btn"]):
+          log(f"screen_ui: chart -> {'SPEED/ACCEL' if page == 1 else 'STEER/TORQUE'} at ({tx:.0f},{ty:.0f})")
+        elif hit_rect(tx, ty, dash.layout["dim_btn"], pad=16):
           pct = power.cycle_dim()
-          log(f"screen_ui: brightness -> {pct}%")
-        elif hit_rect(tx, ty, dash.layout["sleep_btn"]):
+          log(f"screen_ui: brightness -> {pct}% at ({tx:.0f},{ty:.0f})")
+        elif hit_rect(tx, ty, dash.layout["sleep_btn"], pad=16):
           power.sleep()
           rl.set_target_fps(4)
-          log("screen_ui: OLED sleep (tap to wake)")
+          log(f"screen_ui: OLED sleep (tap to wake) at ({tx:.0f},{ty:.0f})")
+        else:
+          log(f"screen_ui: tap ({tx:.0f},{ty:.0f})")
 
       if power.sleeping:
         dash.render_sleeping()

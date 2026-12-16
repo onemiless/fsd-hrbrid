@@ -1387,6 +1387,36 @@ class TestScreenUi(unittest.TestCase):
     self.assertLessEqual(abs(ox), 6)
     self.assertLessEqual(abs(oy), 6)
 
+  def test_poll_tap_calls_poll_input_events(self):
+    class FakePos:
+      def __init__(self, x, y):
+        self.x, self.y = x, y
+
+    class FakeRl:
+      MOUSE_BUTTON_LEFT = 0
+      def __init__(self):
+        self.polled = 0
+        self.pressed = True
+      def poll_input_events(self):
+        self.polled += 1
+      def is_mouse_button_pressed(self, _btn):
+        return self.pressed
+      def get_mouse_position(self):
+        return FakePos(1500.0, 60.0)
+      def get_touch_point_count(self):
+        return 0
+
+    rl = FakeRl()
+    tap, down = su._poll_tap(rl, False)
+    self.assertEqual(rl.polled, 1)
+    self.assertEqual(tap, (1500.0, 60.0))
+    self.assertTrue(down)
+    rl.pressed = False
+    tap2, down2 = su._poll_tap(rl, down)
+    self.assertEqual(rl.polled, 2)
+    self.assertIsNone(tap2)
+    self.assertFalse(down2)
+
 
 if __name__ == "__main__":
   unittest.main()
