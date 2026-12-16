@@ -110,11 +110,20 @@ done
 if ! [ -s "${PARAMS}/GithubSshKeys" ] && [ -s "${PARAM_BACKUP}/GithubSshKeys" ]; then
   cp -p "${PARAM_BACKUP}/GithubSshKeys" "${PARAMS}/GithubSshKeys"
 fi
+ensure_param_owner() {  # skip chown if already owned by RUN_USER: chown emits IN_ATTRIB -> AGNOS adb-param-watcher.path drops live ADB
+  local f="$1" cur
+  [ -f "${f}" ] || return 0
+  cur="$(stat -c '%U:%G' "${f}" 2>/dev/null || true)"
+  if [ "${cur}" != "${RUN_USER}:${RUN_USER}" ]; then
+    chown "${RUN_USER}:${RUN_USER}" "${f}"
+  fi
+}
 if [ "${HAVE_USER}" -eq 1 ]; then
   chown -R "${RUN_USER}:${RUN_USER}" "${PARAM_BACKUP}"
   [ -f "${PARAM_BACKUP}/GithubSshKeys" ] && chmod 600 "${PARAM_BACKUP}/GithubSshKeys"
-  chown "${RUN_USER}:${RUN_USER}" "${PARAMS}/AdbEnabled" "${PARAMS}/SshEnabled"
-  [ -f "${PARAMS}/GithubSshKeys" ] && chown "${RUN_USER}:${RUN_USER}" "${PARAMS}/GithubSshKeys"
+  ensure_param_owner "${PARAMS}/AdbEnabled"
+  ensure_param_owner "${PARAMS}/SshEnabled"
+  ensure_param_owner "${PARAMS}/GithubSshKeys"
 fi
 
 # ---- 3. openpilot continue.sh backup
