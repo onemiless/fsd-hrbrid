@@ -1,7 +1,9 @@
 """Small shared helpers for the host processes (stdlib only)."""
 
+import fcntl
 import json
 import os
+import re
 import shutil
 import time
 from pathlib import Path
@@ -11,6 +13,9 @@ VIDEO_SESSIONS_DIR = "video_sessions"
 ACTIVE_SESSION_FILE = "active_session"
 VIDEO_STATUS_FILE = "video_status.json"
 QUIET_S = 120.0  # a directory with a file written in the last QUIET_S seconds is still in use
+SESSION_RE = re.compile(r"^\d{8}_\d{6}(?:_\d+)?$")
+PRUNE_LOCK_FILE = ".prune.lock"
+ACTIVE_PREFIX = ".active_"  # <session>/.active_<writer>: held with flock(LOCK_SH) while writing
 
 
 def session_id_now(root=None):
@@ -51,44 +56,113 @@ def read_active_session(data_dir):
   except OSError:
     return None
   d = Path(data_dir) / SESSIONS_DIR / sid
-  return d if sid and "/" not in sid and d.is_dir() else None
+  return d if SESSION_RE.match(sid) and d.is_dir() and not d.is_symlink() else None
 
 
 def free_mb(path):
   return shutil.disk_usage(path).free / (1024 * 1024)
 
 
+class ActiveMarker:
+  """<session_dir>/.active_<writer>, flock(LOCK_SH)-held while a writer uses the directory. prune_oldest
+  never deletes a directory whose marker is still locked; a marker left by a crashed writer is not
+  locked any more, so it does not pin the directory forever."""
+
+  def __init__(self, d, writer):
+    self.path = Path(d) / f"{ACTIVE_PREFIX}{writer}"
+    self.f = open(self.path, "a")
+    try:
+      fcntl.flock(self.f, fcntl.LOCK_SH)
+    except BaseException:
+      self.f.close()
+      raise
+
+  def release(self):
+    if self.f is not None:
+      try:
+        self.path.unlink()
+      except OSError:
+        pass
+      self.f.close()  # drops the lock
+      self.f = None
+
+
+def is_active(d):
+  """True when a writer holds a .active_* marker lock in d."""
+  for m in Path(d).glob(f"{ACTIVE_PREFIX}*"):
+    if m.is_symlink() or not m.is_file():
+      continue
+    try:
+      with open(m) as f:
+        try:
+          fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+          return True
+    except OSError:
+      return True  # cannot tell: treat as in use
+  return False
+
+
 def _last_write(d):
   newest = d.stat().st_mtime
   for p in d.iterdir():
     try:
-      newest = max(newest, p.stat().st_mtime)
+      newest = max(newest, p.lstat().st_mtime)
     except OSError:
       pass
   return newest
 
 
+def session_dirs(data_dir, log=print):
+  """Real (non-symlink) session directories directly under sessions/ and video_sessions/, or None when
+  data_dir or a sessions root is a symlink (then nothing may be pruned)."""
+  data_dir = Path(data_dir)
+  if data_dir.is_symlink():
+    log(f"quota: {data_dir} is a symlink, refusing to prune")
+    return None
+  out = []
+  for sub in (SESSIONS_DIR, VIDEO_SESSIONS_DIR):
+    root = data_dir / sub
+    if root.is_symlink():
+      log(f"quota: {root} is a symlink, refusing to prune")
+      return None
+    if not root.is_dir():
+      continue
+    real_root = root.resolve()
+    for d in root.iterdir():
+      if (SESSION_RE.match(d.name) and not d.is_symlink() and d.is_dir()
+              and d.resolve().parent == real_root):
+        out.append(d)
+  return out
+
+
 def prune_oldest(data_dir, min_free_mb, keep=(), now=None, free_fn=free_mb, log=print):
   """Delete the oldest completed session directories (sessions/ and video_sessions/) until free
-  space >= min_free_mb. Never deletes a directory in `keep` or one written to in the last QUIET_S
-  seconds (in use by the monitor daemon or the video recorder). Returns the deleted paths."""
+  space >= min_free_mb. Only real YYYYMMDD_HHMMSS[_N] directories are candidates. Never deletes a
+  directory in `keep`, one with a locked .active_* marker (monitor or video recorder writing) or one
+  written to in the last QUIET_S seconds. Serialized across processes by <data_dir>/.prune.lock.
+  Returns the deleted paths."""
   data_dir = Path(data_dir)
   now = time.time() if now is None else now
-  keep = {Path(k).resolve() for k in keep if k}
   deleted = []
   if free_fn(data_dir) >= min_free_mb:
     return deleted
-  dirs = []
-  for sub in (SESSIONS_DIR, VIDEO_SESSIONS_DIR):
-    root = data_dir / sub
-    if root.is_dir():
-      dirs += [d for d in root.iterdir() if d.is_dir() and not d.is_symlink()]
-  for d in sorted(dirs, key=lambda p: p.name):  # session ids sort chronologically
-    if free_fn(data_dir) >= min_free_mb:
-      break
-    if d.resolve() in keep or now - _last_write(d) < QUIET_S:
-      continue
-    shutil.rmtree(d, ignore_errors=True)
-    deleted.append(d)
-    log(f"quota: pruned {d} (free < {min_free_mb} MB)")
+  if data_dir.is_symlink():
+    log(f"quota: {data_dir} is a symlink, refusing to prune")
+    return deleted
+  keep = {Path(k).resolve() for k in keep if k}
+  with open(data_dir / PRUNE_LOCK_FILE, "a") as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    dirs = session_dirs(data_dir, log)
+    for d in sorted(dirs or [], key=lambda p: p.name):  # session ids sort chronologically
+      if free_fn(data_dir) >= min_free_mb:
+        break
+      try:
+        if d.resolve() in keep or is_active(d) or now - _last_write(d) < QUIET_S:
+          continue
+      except OSError:
+        continue
+      shutil.rmtree(d, ignore_errors=True)
+      deleted.append(d)
+      log(f"quota: pruned {d} (free < {min_free_mb} MB)")
   return deleted

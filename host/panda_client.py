@@ -34,14 +34,37 @@ SPI_NACK = 0x5A
 SPI_ENDPOINT_INFO = 0xF0
 SPI_RESP_OVERHEAD = 11  # status u8, id u32, len u16, crc32 u32
 SPI_CAN_READ_MAX_LEN = 1024
+SUPPORTED_HW = (6, 9)   # 6 = Dos (C3, USB), 9 = Tres (C3X, SPI or USB)
+TRES_HW = 9
 
 
 class TransportError(IOError):
   """The Panda is absent, disconnected or did not answer. Callers reconnect."""
 
 
+class NoPanda(TransportError):
+  """No matching Panda is attached (the only case where auto discovery tries the next transport)."""
+
+
+class AmbiguousPanda(TransportError):
+  """More than one matching Panda is attached and no --uid picked one."""
+
+
 class BootstubOnly(PermissionError):
   """EP2 bulk OUT outside the bootstub softloader (never allowed)."""
+
+
+def choose(cands, uid=None, what="Panda"):
+  """cands: [(uid_hex, item)]. The item whose MCU UID (= USB serial) is uid, or the only candidate
+  when uid is None. Never guesses between several Pandas."""
+  if uid is not None:
+    cands = [c for c in cands if c[0].lower() == uid.lower()]
+  if not cands:
+    raise NoPanda(f"no {what}" + (f" with UID {uid}" if uid else ""))
+  if len(cands) > 1:
+    raise AmbiguousPanda(f"{len(cands)} {what}s attached (UIDs: {', '.join(c[0] or '?' for c in cands)}); "
+                         "pass --uid <UID> to pick one")
+  return cands[0][1]
 
 
 # ------------------------------------------------------------------ USB (libusb-1.0 via ctypes)
@@ -63,12 +86,19 @@ def _load_libusb():
     except OSError:
       continue
   else:
-    raise TransportError("libusb-1.0 not found (libusb-1.0.so.0 / libusb-1.0.dylib)")
+    raise NoPanda("libusb-1.0 not found (libusb-1.0.so.0 / libusb-1.0.dylib)")
   vp, c_int, u8p = ctypes.c_void_p, ctypes.c_int, ctypes.c_char_p
   sig = {
     "libusb_init": (c_int, [ctypes.POINTER(vp)]),
     "libusb_exit": (None, [vp]),
-    "libusb_open_device_with_vid_pid": (vp, [vp, ctypes.c_uint16, ctypes.c_uint16]),
+    "libusb_get_device_list": (ctypes.c_ssize_t, [vp, ctypes.POINTER(ctypes.POINTER(vp))]),
+    "libusb_free_device_list": (None, [ctypes.POINTER(vp), c_int]),
+    "libusb_get_device_descriptor": (c_int, [vp, u8p]),
+    "libusb_open": (c_int, [vp, ctypes.POINTER(vp)]),
+    "libusb_get_string_descriptor_ascii": (c_int, [vp, ctypes.c_uint8, u8p, c_int]),
+    "libusb_get_bus_number": (ctypes.c_uint8, [vp]),
+    "libusb_get_device_address": (ctypes.c_uint8, [vp]),
+    "libusb_get_port_number": (ctypes.c_uint8, [vp]),
     "libusb_close": (None, [vp]),
     "libusb_set_auto_detach_kernel_driver": (c_int, [vp, c_int]),
     "libusb_claim_interface": (c_int, [vp, c_int]),
@@ -83,44 +113,93 @@ def _load_libusb():
   return lib
 
 
+USB_DEVICE_DESC = struct.Struct("<BBHBBBBHHHBBBB")  # struct libusb_device_descriptor (18 B)
+
+
 class LibUsbTransport:
+  """One Panda on USB. Enumerates every VID 0x3801 device with an allowed PID and picks it by MCU UID
+  (the USB iSerialNumber string, which the app and the stock bootstub both build from UID_BASE)."""
+
   kind = "usb"
 
-  def __init__(self, pids=(APP_PID, BOOTSTUB_PID), timeout_ms=500):
+  def __init__(self, pids=(APP_PID, BOOTSTUB_PID), uid=None, timeout_ms=500):
     self.lib = _load_libusb()
     self.timeout_ms = timeout_ms
     self.ctx = ctypes.c_void_p()
     if self.lib.libusb_init(ctypes.byref(self.ctx)) != 0:
       raise TransportError("libusb_init failed")
     self.h = None
-    for pid in pids:
-      h = self.lib.libusb_open_device_with_vid_pid(self.ctx, VID, pid)
-      if h:
-        self.h, self.pid = h, pid
-        break
-    if not self.h:
-      self.lib.libusb_exit(self.ctx)
-      raise TransportError(f"no Panda on USB (VID {VID:#06x}, PID {' / '.join(f'{p:#06x}' for p in pids)})")
-    self.lib.libusb_set_auto_detach_kernel_driver(self.h, 1)
-    r = self.lib.libusb_claim_interface(self.h, 0)
-    if r < 0:
+    try:
+      self._open(pids, uid)
+      self.lib.libusb_set_auto_detach_kernel_driver(self.h, 1)
+      r = self.lib.libusb_claim_interface(self.h, 0)
+      if r < 0:
+        raise TransportError(f"libusb_claim_interface failed ({r}) on {self.location}; "
+                             "is another process using the Panda?")
+      self.claimed = True
+      hw = self.control_in(0xC1, 0, 0, 1)
+      if len(hw) != 1 or hw[0] not in SUPPORTED_HW:
+        raise TransportError(f"USB device {self.location} reports hw_type {hw.hex()}, not a Dos/Tres Panda")
+      self.hw_type = hw[0]
+    except BaseException:
       self.close()
-      raise TransportError(f"libusb_claim_interface failed ({r}); is another process using the Panda?")
+      raise
+
+  def _open(self, pids, uid):
+    lib = self.lib
+    lst = ctypes.POINTER(ctypes.c_void_p)()
+    n = lib.libusb_get_device_list(self.ctx, ctypes.byref(lst))
+    if n < 0:
+      raise TransportError(f"libusb_get_device_list failed ({n})")
+    cands = []  # (serial, (handle, pid, location))
+    try:
+      for i in range(n):
+        dev = ctypes.c_void_p(lst[i])
+        desc = ctypes.create_string_buffer(USB_DEVICE_DESC.size)
+        if lib.libusb_get_device_descriptor(dev, desc) != 0:
+          continue
+        f = USB_DEVICE_DESC.unpack(desc.raw)
+        vid, pid, iserial = f[7], f[8], f[12]
+        if vid != VID or pid not in pids:
+          continue
+        h = ctypes.c_void_p()
+        if lib.libusb_open(dev, ctypes.byref(h)) != 0 or not h.value:
+          continue
+        buf = ctypes.create_string_buffer(128)
+        r = lib.libusb_get_string_descriptor_ascii(h, iserial, buf, len(buf)) if iserial else -1
+        serial = buf.raw[:r].decode("ascii", "replace").strip().lower() if r > 0 else ""
+        loc = (f"bus {lib.libusb_get_bus_number(dev)} addr {lib.libusb_get_device_address(dev)} "
+               f"port {lib.libusb_get_port_number(dev)} PID {pid:#06x}")
+        cands.append((serial, (h.value, pid, loc)))
+    finally:
+      lib.libusb_free_device_list(lst, 1)
+    picked = None
+    try:
+      picked = choose(cands, uid, f"USB Panda (VID {VID:#06x}, PID {'/'.join(f'{p:#06x}' for p in pids)})")
+    finally:
+      for _, (h, _, _) in cands:
+        if picked is None or h != picked[0]:
+          lib.libusb_close(h)
+    self.h, self.pid, self.location = picked
+    serial = next(s for s, c in cands if c is picked)
+    self.uid = bytes.fromhex(serial) if len(serial) == 24 and all(c in "0123456789abcdef" for c in serial) else None
 
   @property
   def bootstub(self):
     return self.pid == BOOTSTUB_PID
 
-  def control_in(self, request, value=0, index=0, length=64):
+  def control_in(self, request, value=0, index=0, length=64, timeout_ms=None):
     buf = ctypes.create_string_buffer(max(length, 1))
-    r = self.lib.libusb_control_transfer(self.h, REQ_IN, request, value, index, buf, length, self.timeout_ms)
+    r = self.lib.libusb_control_transfer(self.h, REQ_IN, request, value, index, buf, length,
+                                         timeout_ms or self.timeout_ms)
     if r < 0:
       raise TransportError(f"USB control IN {request:#04x} failed ({r})")
     return buf.raw[:r]
 
-  def control_out(self, request, value=0, index=0, data=b""):
+  def control_out(self, request, value=0, index=0, data=b"", timeout_ms=None):
     buf = ctypes.create_string_buffer(bytes(data), max(len(data), 1))
-    r = self.lib.libusb_control_transfer(self.h, REQ_OUT, request, value, index, buf, len(data), self.timeout_ms)
+    r = self.lib.libusb_control_transfer(self.h, REQ_OUT, request, value, index, buf, len(data),
+                                         timeout_ms or self.timeout_ms)
     if r < 0:
       raise TransportError(f"USB control OUT {request:#04x} failed ({r})")
     return r
@@ -133,21 +212,24 @@ class LibUsbTransport:
       raise TransportError(f"USB EP1 bulk IN failed ({r})")
     return buf.raw[:got.value]
 
-  def bulk_out_ep2(self, data):
+  def bulk_out_ep2(self, data, timeout_ms=2000):
     if not self.bootstub:
       raise BootstubOnly("EP2 bulk OUT is only allowed in the bootstub softloader (PID 0xDDEE)")
     buf = ctypes.create_string_buffer(bytes(data), len(data))
     got = ctypes.c_int(0)
-    r = self.lib.libusb_bulk_transfer(self.h, EP2_OUT, buf, len(data), ctypes.byref(got), 2000)
+    r = self.lib.libusb_bulk_transfer(self.h, EP2_OUT, buf, len(data), ctypes.byref(got), timeout_ms)
     if r < 0 or got.value != len(data):
       raise TransportError(f"USB EP2 bulk OUT failed ({r}, {got.value}/{len(data)} B)")
 
   def close(self):
     if self.h:
-      self.lib.libusb_release_interface(self.h, 0)
+      if getattr(self, "claimed", False):
+        self.lib.libusb_release_interface(self.h, 0)
       self.lib.libusb_close(self.h)
       self.h = None
+    if self.ctx:
       self.lib.libusb_exit(self.ctx)
+      self.ctx = None
 
 
 # ------------------------------------------------------------------ SPI (spidev ioctl)
@@ -159,14 +241,25 @@ SPI_IOC_WR_MAX_SPEED_HZ = 0x40046B04
 
 
 class SpidevXfer:
-  """One full-duplex spidev transfer per call (Linux only)."""
+  """One full-duplex spidev transfer per call (Linux only). Holds an exclusive flock on the spidev
+  node for its whole lifetime, so no other process can interleave frames with ours (a request and
+  its response are separate transfers)."""
 
   def __init__(self, path=SPI_DEV, speed_hz=30_000_000):
     self.fd = os.open(path, os.O_RDWR)
-    self.speed_hz = speed_hz
-    fcntl.ioctl(self.fd, SPI_IOC_WR_MODE, struct.pack("B", 0))
-    fcntl.ioctl(self.fd, SPI_IOC_WR_BITS_PER_WORD, struct.pack("B", 8))
-    fcntl.ioctl(self.fd, SPI_IOC_WR_MAX_SPEED_HZ, struct.pack("<I", speed_hz))
+    try:
+      try:
+        fcntl.flock(self.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+      except BlockingIOError:
+        raise TransportError(f"{path} is in use by another process") from None
+      self.speed_hz = speed_hz
+      fcntl.ioctl(self.fd, SPI_IOC_WR_MODE, struct.pack("B", 0))
+      fcntl.ioctl(self.fd, SPI_IOC_WR_BITS_PER_WORD, struct.pack("B", 8))
+      fcntl.ioctl(self.fd, SPI_IOC_WR_MAX_SPEED_HZ, struct.pack("<I", speed_hz))
+    except BaseException:
+      os.close(self.fd)
+      self.fd = None
+      raise
 
   def __call__(self, tx):
     n = len(tx)
@@ -174,15 +267,13 @@ class SpidevXfer:
     rxb = ctypes.create_string_buffer(n)
     msg = struct.pack("<QQIIHBBBBBB", ctypes.addressof(txb), ctypes.addressof(rxb), n, self.speed_hz,
                       0, 8, 0, 0, 0, 0, 0)
-    fcntl.flock(self.fd, fcntl.LOCK_EX)
-    try:
-      fcntl.ioctl(self.fd, SPI_IOC_MESSAGE_1, msg)
-    finally:
-      fcntl.flock(self.fd, fcntl.LOCK_UN)
+    fcntl.ioctl(self.fd, SPI_IOC_MESSAGE_1, msg)
     return rxb.raw
 
   def close(self):
-    os.close(self.fd)
+    if self.fd is not None:
+      os.close(self.fd)  # also drops the flock
+      self.fd = None
 
 
 class SpiTransport:
@@ -196,9 +287,13 @@ class SpiTransport:
     self.timeout_s = timeout_s
     self.retry_sleep_s = retry_sleep_s
     self.retries = 0
-    info = self._transact(SPI_ENDPOINT_INFO, b"", 14)
-    if len(info) < 14:
-      raise TransportError("SPI info endpoint returned a short reply")
+    try:
+      info = self._transact(SPI_ENDPOINT_INFO, b"", 14)
+      if len(info) < 14:
+        raise TransportError("SPI info endpoint returned a short reply")
+    except BaseException:
+      self.close()
+      raise
     self.uid, self.hw_type = info[:12], info[12]
     self.pid = 0xDD00 | info[13]
 
@@ -206,12 +301,12 @@ class SpiTransport:
   def bootstub(self):
     return self.pid == BOOTSTUB_PID
 
-  def _transact(self, endpoint, data, max_rx):
+  def _transact(self, endpoint, data, max_rx, timeout_ms=None):
     rx_len = max_rx + SPI_RESP_OVERHEAD
     pkt_id = random.getrandbits(32)  # fresh per request, kept for its retries (reply cache key)
     hdr = struct.pack("<BIHH", endpoint, pkt_id, len(data), rx_len) + bytes(data)
     req = hdr + struct.pack("<I", crc32(hdr))
-    deadline = time.monotonic() + self.timeout_s
+    deadline = time.monotonic() + (timeout_ms / 1000 if timeout_ms else self.timeout_s)
     while True:
       # 1) send the request until the Panda shows it was ready to take one
       if self.xfer(req)[0] == SPI_SLAVE_READY:
@@ -228,16 +323,16 @@ class SpiTransport:
         raise TransportError(f"SPI endpoint {endpoint:#04x}: no valid response")
       time.sleep(self.retry_sleep_s)
 
-  def control_in(self, request, value=0, index=0, length=64):
-    return self._transact(0x00, struct.pack("<BHHH", request, value, index, length), length)
+  def control_in(self, request, value=0, index=0, length=64, timeout_ms=None):
+    return self._transact(0x00, struct.pack("<BHHH", request, value, index, length), length, timeout_ms)
 
   def bulk_in(self, length=SPI_CAN_READ_MAX_LEN, timeout_ms=None):
     return self._transact(0x01, b"", min(length, SPI_CAN_READ_MAX_LEN))
 
-  def bulk_out_ep2(self, data):
+  def bulk_out_ep2(self, data, timeout_ms=2000):
     if not self.bootstub:
       raise BootstubOnly("SPI endpoint 2 OUT is only allowed in the bootstub softloader")
-    self._transact(0x02, data, 0)
+    self._transact(0x02, data, 0, timeout_ms)
 
   def close(self):
     close = getattr(self.xfer, "close", None)
@@ -251,12 +346,16 @@ class MockPanda:
   """In-memory Panda (app firmware + bootstub softloader) shared across MockTransport connections."""
 
   SECTORS = {6: 12, 9: 8}  # sectors the bootstub's flash_erase_sector accepts (F4 / H7)
+  APP_BASE = {6: 0x08004000, 9: 0x08020000}
 
-  def __init__(self, hw_type=6, version=b"fsd-hybrid-m2a", stock=False):
+  def __init__(self, hw_type=6, version=b"fsd-hybrid-m2a", stock=False, uid=None):
     self.hw_type = hw_type
     self.version = version
+    self.version_after_flash = b"fsd-hybrid-m2a"
     self.stock = stock            # stock Comma Panda firmware: 0xD1 reboots at once, no gate byte
-    self.uid = bytes(range(1, 13))
+    self.uid = uid or bytes(range(1, 13))
+    self.prog_ptr = 0             # flasher.h prog_ptr (NULL until 0xB1)
+    self.timeouts = []            # (mode, request, timeout_ms) as the host asked for them
     self.micros = 0
     self.connected = True
     self.mode = "app"
@@ -281,16 +380,18 @@ class MockPanda:
 
   def control(self, t, req, value, index):
     self.requests.append((self.mode, req, value, index))
-    if self.mode == "bootstub":
+    if self.mode == "bootstub":  # flasher.h: prog_ptr is copied into resp[8:12] before the switch
       resp = bytearray(12)
-      resp[2], resp[3] = req, (~req) & 0xFF
+      resp[0], resp[2], resp[3] = 0xFF, req, (~req) & 0xFF
       resp[4:8] = b"\xde\xad\xd0\x0d"
+      struct.pack_into("<I", resp, 8, self.prog_ptr)
       if req == 0xB0:
         resp[1] = 0xFF
       elif req == 0xB1:
         if self.flash_locked:
           self.flash_locked = False
           resp[1] = 0xFF
+        self.prog_ptr = self.APP_BASE[self.hw_type]
         self.flash = bytearray()
       elif req == 0xB2:
         if 0 < value < self.SECTORS[self.hw_type] and not self.flash_locked:
@@ -298,8 +399,10 @@ class MockPanda:
           resp[1] = 0xFF
       elif req == 0xC1:
         return bytes([self.hw_type])
+      elif req == 0xC3:
+        return self.uid
       elif req == 0xD8:
-        self.version = b"fsd-hybrid-m2a"
+        self.version = self.version_after_flash
         self._reboot("app")
         raise TransportError("device reset")
       return bytes(resp)
@@ -354,12 +457,21 @@ class MockTransport:
 
   def __init__(self, panda):
     if not panda.connected:
-      raise TransportError("mock Panda unplugged")
+      raise NoPanda("mock Panda unplugged")
     panda.pending_disconnect = False
     self.p = panda
     self.pid = BOOTSTUB_PID if panda.mode == "bootstub" else APP_PID
+    self.uid = panda.uid   # what the USB iSerialNumber / SPI info endpoint reports
+    self.hw_type = panda.hw_type
     self.staged = None
     self.closed = False
+
+  @classmethod
+  def open_one(cls, pandas, pids, uid=None):
+    """Same selection rule as LibUsbTransport over several mock Pandas on one bus."""
+    present = [(p.uid.hex(), p) for p in pandas
+               if p.connected and (BOOTSTUB_PID if p.mode == "bootstub" else APP_PID) in pids]
+    return cls(choose(present, uid, "mock Panda"))
 
   @property
   def bootstub(self):
@@ -369,8 +481,9 @@ class MockTransport:
     if self.closed or not self.p.connected or self.p.pending_disconnect:
       raise TransportError("mock Panda disconnected")
 
-  def control_in(self, request, value=0, index=0, length=64):
+  def control_in(self, request, value=0, index=0, length=64, timeout_ms=None):
     self._check()
+    self.p.timeouts.append((self.p.mode, request, timeout_ms))
     return self.p.control(self, request, value, index)[:length]
 
   def bulk_in(self, length=4096, timeout_ms=None):
@@ -379,11 +492,13 @@ class MockTransport:
     del self.p.mirror[:length]
     return out
 
-  def bulk_out_ep2(self, data):
+  def bulk_out_ep2(self, data, timeout_ms=2000):
     self._check()
     if not self.bootstub:
       raise BootstubOnly("EP2 bulk OUT is only allowed in the bootstub softloader")
+    self.p.timeouts.append((self.p.mode, "ep2", timeout_ms))
     self.p.flash += data
+    self.p.prog_ptr += len(data)
 
   def close(self):
     self.closed = True
@@ -391,21 +506,44 @@ class MockTransport:
 
 # ------------------------------------------------------------------ transport selection
 
-def open_transport(kind="auto", pids=(APP_PID, BOOTSTUB_PID)):
-  """Open a Panda link. auto: SPI when /dev/spidev0.0 exists (Tres), otherwise USB."""
+def _open_spi(pids, uid, hw_types):
+  if not os.path.exists(SPI_DEV):
+    raise NoPanda(f"{SPI_DEV} not present")
+  try:
+    t = SpiTransport()
+  except TransportError:
+    raise
+  except OSError as e:
+    raise TransportError(f"SPI open failed: {e}") from e
+  err = None
+  if t.hw_type not in hw_types:
+    err = NoPanda(f"SPI device reports hw_type {t.hw_type}, not {'/'.join(map(str, hw_types))}")
+  elif t.pid not in pids:
+    err = TransportError(f"SPI Panda PID {t.pid:#06x} not in {[hex(p) for p in pids]}")
+  elif uid is not None and t.uid.hex() != uid.lower():
+    err = NoPanda(f"SPI Panda UID {t.uid.hex()} is not {uid}")
+  if err:
+    t.close()
+    raise err
+  return t
+
+
+def open_transport(kind="auto", pids=(APP_PID, BOOTSTUB_PID), uid=None):
+  """Open one Panda link (uid: MCU UID hex = USB serial, required when several Pandas are attached).
+  auto: USB first (C3 Dos is USB-only, and a C3 also has /dev/spidev0.0, so that node proves
+  nothing); SPI only when no USB Panda is attached and the SPI device answers as a Tres (hw_type 9)."""
   if kind == "auto":
-    kind = "spi" if os.path.exists(SPI_DEV) else "usb"
-  if kind == "usb":
-    return LibUsbTransport(pids=pids)
-  if kind == "spi":
     try:
-      t = SpiTransport()
-    except OSError as e:
-      raise TransportError(f"SPI open failed: {e}") from e
-    if t.pid not in pids:
-      t.close()
-      raise TransportError(f"SPI Panda PID {t.pid:#06x} not in {[hex(p) for p in pids]}")
-    return t
+      return LibUsbTransport(pids=pids, uid=uid)
+    except NoPanda as usb_err:  # busy / ambiguous / non-Dos-Tres USB device: raised, never SPI
+      try:
+        return _open_spi(pids, uid, (TRES_HW,))
+      except NoPanda as spi_err:
+        raise NoPanda(f"no Panda found: USB: {usb_err}; SPI: {spi_err}") from None
+  if kind == "usb":
+    return LibUsbTransport(pids=pids, uid=uid)
+  if kind == "spi":
+    return _open_spi(pids, uid, SUPPORTED_HW)
   raise ValueError(f"unknown transport {kind!r}")
 
 

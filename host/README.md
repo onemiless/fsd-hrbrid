@@ -13,7 +13,7 @@ crash, restart or unplug never affects the Panda's CAN forwarding (see `docs/fir
 | `web_ui.py` | Offline dashboard: live view, session replay, lateral / longitudinal / ADAS plots, synchronized video |
 | `video_recorder.py` | Separate dashcam process: segmented MJPEG-in-AVI + `video_index.jsonl` on `CLOCK_MONOTONIC` |
 | `flash_panda.py` | Flashes a signed image through the stock bootstub softloader, with board and signature checks |
-| `scripts/` | `install_on_c3.sh`, `rollback_openpilot.sh`, `run_services.sh` |
+| `scripts/` | `install_on_c3.sh`, `rollback_openpilot.sh`, `run_services.sh`, `panda_users.sh` (stop + prove no Panda holder) |
 
 ## Data layout (`/data/fsd-hybrid`)
 
@@ -34,7 +34,11 @@ video_status.json             recorder state
 
 All `mono_ns` values (CSV rows, video segments and frames) use `CLOCK_MONOTONIC`, so plots, video
 and `can.canlog` (`ts_us` = monotonic µs mod 2³²) line up without wall-clock trust. When free space
-drops below `--min-free-mb` (default 1024), the oldest finished sessions are deleted first.
+drops below `--min-free-mb` (default 1024), the oldest finished sessions are deleted first. Pruning
+only touches real `YYYYMMDD_HHMMSS[_N]` directories (never symlinks, never a symlinked data dir),
+is serialized by `.prune.lock`, and skips any session whose `.active_monitor` / `.active_video`
+marker is still locked by a running writer. The video recorder re-checks free space while it
+records and cuts a segment at `--max-segment-mb` (default 128).
 
 ## Install on the device
 
@@ -44,23 +48,39 @@ ssh comma@<device-ip>
 cd /data/fsd-hybrid-src && bash host/scripts/install_on_c3.sh
 ```
 
-The installer:
-1. copies `host/` and `firmware/tools/` to `/data/fsd-hybrid`;
+The installer re-executes itself as root (`adb shell` is already root) and:
+1. creates `/data/fsd-hybrid/{sessions,video_sessions,logs,params_backup,firmware}`, copies `host/`,
+   `firmware/tools/` and any `firmware/build/*.bin.signed` into it, `chown -R comma:comma` it (the
+   services run as `User=comma`) and checks it is writable **as comma**;
 2. backs up `/data/continue.sh` once to `/data/continue.sh.openpilot.bak`;
-3. snapshots `AdbEnabled`, `SshEnabled`, `GithubSshKeys`, `GithubUsername` from `/data/params/d/`. The
-   new `/data/continue.sh` restores them at every boot if they are missing. `/usr/comma/comma.sh`
-   needs `/data/continue.sh`, and losing these params locks SSH/ADB out;
-4. installs a `/data/continue.sh` that execs `host/scripts/run_services.sh`, which supervises
-   `monitor_daemon` (`--alive-ping`, for bootkick), `web_ui` and `video_recorder`. Each restarts on
-   its own;
-5. stops the openpilot tmux session and restarts `comma.service` (skip with `--no-restart`).
+3. backs up `AdbEnabled`, `SshEnabled`, `GithubSshKeys`, `GithubUsername` from `/data/params/d/`
+   into `params_backup/`. Only valid values are saved (`1` for the two flags, non-empty for the
+   others), so a re-install never overwrites a good backup with a bad value;
+4. refuses to continue unless `AdbEnabled` = `1`, `SshEnabled` = `1`, `GithubSshKeys` is non-empty
+   and the openpilot backup exists. Then it installs a `/data/continue.sh` that forces `AdbEnabled`
+   and `SshEnabled` to `1` and restores `GithubSshKeys` at every boot, and execs
+   `host/scripts/run_services.sh`. That script supervises `monitor_daemon` (`--alive-ping`, for
+   bootkick), `web_ui` and `video_recorder`; each restarts on its own;
+5. stops `comma.service`, the comma user's `tmux` session and every Panda user (the openpilot Panda
+   daemon, `boardd`, `manager.py`, `launch_openpilot`, `launch_chffrplus`, the fsd-hybrid services),
+   waits until no process holds the Panda's USB node, then starts `comma.service`.
+
+Options: `--no-restart` installs only (openpilot runs until the next boot). `--no-start` does steps
+1–5 except the final start: `comma.service` stays **stopped**, for flashing (below).
 
 ## Dashboard
 
 ```sh
-adb forward tcp:8088 tcp:8088     # or use http://<device-ip>:8088/ on the same network
+adb forward tcp:8088 tcp:8088
 open http://localhost:8088/
 ```
+
+The web UI binds `127.0.0.1` by default. To serve the LAN, set `FSD_HTTP_HOST=0.0.0.0` for
+`run_services.sh` (or pass `--host 0.0.0.0`); it has no authentication. It serves at most 16
+requests at once (503 beyond that), with a 10 s socket timeout and at most 5000 points per series.
+When the monitor is disconnected or its snapshot is older than 3 s, `/api/live` returns
+`connected: false, stale: true, status: null` and the page greys out and shows
+`DISCONNECTED / STALE`.
 
 **Live** shows the last 60 s, the status bar (state, hw_type, steer protocol, faults, relay, voltage,
 uptime, CAN rx/fwd rates, host rejections, recorder state), the ADAS signal table and a CAN summary.
@@ -87,23 +107,37 @@ browsers cannot play AVI in `<video>`. VLC and ffmpeg play the files directly.
 
 ## Flash the Panda
 
-Stop anything else that uses the Panda first (the installer already stopped openpilot).
+Flashing needs the Panda to itself. Run it in the exclusive window that `--no-start` leaves:
 
 ```sh
+cd /data/fsd-hybrid-src && bash host/scripts/install_on_c3.sh --no-start   # stop everything, prove no holder
 cd /data/fsd-hybrid
+ls firmware/build/*.bin.signed                    # staged by the installer from the source checkout
 python3 -m host.flash_panda firmware/build/fsd_hybrid_dos_f4.bin.signed --dry-run   # checks only
 python3 -m host.flash_panda firmware/build/fsd_hybrid_dos_f4.bin.signed             # C3  (Dos, USB)
-python3 -m host.flash_panda firmware/build/fsd_hybrid_tres_h7.bin.signed --transport spi  # C3X (Tres)
+python3 -m host.flash_panda firmware/build/fsd_hybrid_tres_h7.bin.signed            # C3X (Tres, SPI)
+sudo systemctl start comma
 ```
 
-The flasher checks the signed image offline (length, `VERS` ≥ 2, `Reset_Handler` inside the app,
-RSA-1024/SHA-1 against `--pub`, default `firmware/tools/certs/debug.pub`). It refuses an image built
-for the other board (Dos base `0x08004000` = hw_type 6, Tres `0x08020000` = hw_type 9). It only
-erases sectors 1..6 (never the bootstub sector 0 or provisioning). The fsd-hybrid firmware enters
-the bootloader only when maintenance is unlocked: park, ignition off. Otherwise `0xD1` returns
-`LOCKED_DRIVING` and nothing is erased. When flashing ends, the tool waits for the app and checks
-`0xD6` and a CRC-valid `0xA2` status. If the Panda is already in the bootstub, use
-`--skip-bootstub-enter`. The debug key works only with `ALLOW_DEBUG` bootstubs.
+Signed images are staged only when the source checkout has `firmware/build/*.bin.signed` (build
+them with `make -C firmware` on the PC, or copy them by hand into `/data/fsd-hybrid/firmware/build/`).
+
+`--transport auto` (default) tries USB first and uses SPI only when no USB Panda is attached and
+`/dev/spidev0.0` answers as a Tres (hw_type 9). A comma 3 has `/dev/spidev0.0` too, but its Dos
+Panda is USB-only. With more than one Panda attached the flasher refuses to guess: pass
+`--uid <24 hex>` (the MCU UID, which is also the USB serial). It records the target's UID before
+`0xD1` and reconnects only to the bootstub (and later the app) with that UID and hw_type.
+
+The flasher checks the signed image offline (length, multiple of 4, `VERS` ≥ 2, `Reset_Handler`
+inside the app, RSA-1024/SHA-1 against `--pub`, default `firmware/tools/certs/debug.pub`). It refuses
+an image built for the other board (Dos base `0x08004000` = hw_type 6, Tres `0x08020000` = hw_type 9).
+It only erases sectors 1..6 (never the bootstub sector 0 or provisioning), checks every 12-byte
+flasher reply and that the unlock moved `prog_ptr` to the app base. Erase gets a 5 s timeout, unlock
+and each write 2 s. The fsd-hybrid firmware enters the bootloader only when maintenance is unlocked:
+park, ignition off. Otherwise `0xD1` returns `LOCKED_DRIVING` and nothing is erased. When flashing
+ends, the tool waits for the same Panda's app and checks that `0xD6` starts with `--expect-version`
+(default `fsd-hybrid-`) and that `0xA2` is CRC-valid with the right hw_type. If the Panda is already
+in the bootstub, use `--skip-bootstub-enter`. The debug key works only with `ALLOW_DEBUG` bootstubs.
 
 ## Roll back to openpilot
 
@@ -111,5 +145,5 @@ the bootloader only when maintenance is unlocked: park, ignition off. Otherwise 
 bash /data/fsd-hybrid/host/scripts/rollback_openpilot.sh
 ```
 
-The script stops the services, restores `/data/continue.sh.openpilot.bak` and restarts
-`comma.service`. Recorded sessions stay in `/data/fsd-hybrid`.
+The script stops `comma.service`, the comma user's `tmux` session and every Panda user, restores
+`/data/continue.sh.openpilot.bak` and starts `comma.service` (`--no-restart` leaves it stopped). Recorded sessions stay in `/data/fsd-hybrid`.

@@ -1,19 +1,20 @@
 """Zero-dependency local dashboard + live/replay plotter for fsd-hybrid sessions (Python 3 stdlib only).
 
-  python3 -m host.web_ui [--data-dir /data/fsd-hybrid] [--host 0.0.0.0] [--port 8088]
+  python3 -m host.web_ui [--data-dir /data/fsd-hybrid] [--host 127.0.0.1] [--port 8088]
 
 Serves one self-contained HTML page (no CDN, fonts or packages; works offline) and a JSON API:
   GET /api/live                           latest status, recent telemetry/steer events, video status
   GET /api/meta                           enum tables
   GET /api/sessions                       recorded sessions
-  GET /api/sessions/<id>/telemetry        ?max_points=N (default 20000, stride-downsampled)
+  GET /api/sessions/<id>/telemetry        ?max_points=N (1..5000, default 5000, stride-downsampled)
   GET /api/sessions/<id>/steer_events     ?max_points=N
   GET /api/sessions/<id>/status           2 Hz FsdFwStatusV1 snapshots (status.jsonl) ?max_points=N
   GET /api/sessions/<id>/video_index      segment index (CLOCK_MONOTONIC)
   GET /api/sessions/<id>/video/<file>     HTTP Range streaming; ?at_mono_ns=T returns the JPEG frame of
                                           an MJPEG-in-AVI segment closest at or before T
   GET /api/live_frame                     latest frame of the segment being recorded
-From a PC: `adb forward tcp:8088 tcp:8088`, then open http://localhost:8088/.
+Binds 127.0.0.1 by default. From a PC: `adb forward tcp:8088 tcp:8088`, then open
+http://localhost:8088/ (or pass --host 0.0.0.0 to serve the LAN).
 """
 
 import argparse
@@ -26,6 +27,7 @@ import re
 import struct
 import sys
 import threading
+import time
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -34,11 +36,15 @@ from urllib.parse import parse_qs, unquote, urlsplit
 from host import common, protocol
 from host.video_recorder import iter_avi_frames
 
-SESSION_RE = re.compile(r"^\d{8}_\d{6}(_\d{1,4})?$")
+SESSION_RE = common.SESSION_RE
 FILE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
 CONTENT_TYPES = {".avi": "video/x-msvideo", ".mp4": "video/mp4", ".mkv": "video/x-matroska",
                  ".mjpeg": "video/x-motion-jpeg", ".webm": "video/webm"}
 STREAM_CHUNK = 256 * 1024
+MAX_POINTS = 5000
+MAX_WORKERS = 16
+REQUEST_TIMEOUT_S = 10.0
+LIVE_STALE_S = 3.0  # live_state.json older than this = monitor stopped or hung
 
 
 def _sanitize(o):
@@ -69,33 +75,68 @@ def _num(s):
     return v if math.isfinite(v) else None
 
 
-def read_csv_columns(path, max_points=20000):
-  """CSV -> {"columns": {name: [values]}, "rows": n_total, "stride": k}."""
+def _count_lines(path):
+  with open(path, "rb") as f:
+    return sum(chunk.count(b"\n") for chunk in iter(lambda: f.read(1 << 20), b""))
+
+
+def _stride(total, max_points):
+  return max(1, math.ceil(total / max(1, max_points)))
+
+
+def read_csv_columns(path, max_points=MAX_POINTS, total=None):
+  """CSV -> {"columns": {name: [values]}, "rows": n_total, "stride": k}. Streams the file twice (count,
+  then every k-th row), so memory is bounded by max_points, not by the recording length."""
+  if total is None:
+    total = max(0, _count_lines(path) - 1)
+  stride = _stride(total, max_points)
   with open(path, newline="") as f:
-    rows = list(csv.reader(f))
-  if not rows:
-    return {"columns": {}, "rows": 0, "stride": 1}
-  header, body = rows[0], rows[1:]
-  stride = max(1, math.ceil(len(body) / max(1, max_points)))
-  picked = body[::stride]
-  cols = {name: [_num(r[i]) if i < len(r) else None for r in picked] for i, name in enumerate(header)}
-  return {"columns": cols, "rows": len(body), "stride": stride}
+    rd = csv.reader(f)
+    header = next(rd, None)
+    if header is None:
+      return {"columns": {}, "rows": 0, "stride": 1}
+    cols = {name: [] for name in header}
+    n = rows = 0
+    for i, r in enumerate(rd):
+      rows = i + 1
+      if i % stride or n >= max_points:
+        continue
+      n += 1
+      for j, name in enumerate(header):
+        cols[name].append(_num(r[j]) if j < len(r) else None)
+  return {"columns": cols, "rows": max(rows, total), "stride": stride}
 
 
-def read_jsonl(path, max_points=20000):
+def read_jsonl(path, max_points=MAX_POINTS):
   try:
+    stride = _stride(_count_lines(path), max_points)
+    out = []
     with open(path) as f:
-      lines = f.readlines()
+      for i, line in enumerate(f):
+        if i % stride or len(out) >= max_points:
+          continue
+        try:
+          out.append(json.loads(line))
+        except ValueError:
+          pass  # a torn last line of a live session
+    return out
   except OSError:
     return []
-  stride = max(1, math.ceil(len(lines) / max(1, max_points)))
-  out = []
-  for line in lines[::stride]:
-    try:
-      out.append(json.loads(line))
-    except ValueError:
-      pass  # a torn last line of a live session
-  return out
+
+
+def fresh_live(state, now_wall_s):
+  """A live state the UI may show as healthy only if the monitor wrote it recently and is connected.
+  Anything else comes back connected=false, stale=true, status=null."""
+  state = dict(state or {})
+  ts = state.get("snapshot_wall_s")
+  stale = not isinstance(ts, (int, float)) or abs(now_wall_s - ts) > LIVE_STALE_S
+  if stale or not state.get("connected"):
+    state.update(status=None, stale=stale, connected=False if stale else bool(state.get("connected")))
+    if stale:
+      state.update(telemetry=[], steer_events=[], can_summary=None)
+  else:
+    state["stale"] = False
+  return state
 
 
 class FrameCache:
@@ -154,9 +195,9 @@ class Dashboard:
       return 0
     key = (str(path), st.st_size, st.st_mtime_ns)
     if key not in self.count_cache:
-      with open(path, "rb") as f:
-        n = sum(chunk.count(b"\n") for chunk in iter(lambda: f.read(1 << 20), b""))
-      self.count_cache[key] = max(0, n - 1)
+      if len(self.count_cache) > 256:
+        self.count_cache.clear()
+      self.count_cache[key] = max(0, _count_lines(path) - 1)
     return self.count_cache[key]
 
   def video_index(self, d):
@@ -209,9 +250,8 @@ class Dashboard:
     if self.live_fn is not None:
       state = self.live_fn()
     else:
-      state = common.read_json(common.live_state_path(self.data_dir), None) or {"connected": False,
-                                                                                "stale": True}
-    state = dict(state)
+      state = common.read_json(common.live_state_path(self.data_dir), None)
+    state = fresh_live(state, time.time())
     state["video"] = common.read_json(self.data_dir / common.VIDEO_STATUS_FILE, None)
     return state
 
@@ -249,6 +289,7 @@ class Dashboard:
 class Handler(BaseHTTPRequestHandler):
   server_version = "fsd-hybrid-webui/1"
   dash = None  # set by make_server
+  timeout = REQUEST_TIMEOUT_S  # per-request socket timeout (slow / idle clients cannot pin a worker)
 
   def log_message(self, fmt, *args):
     pass
@@ -312,12 +353,15 @@ class Handler(BaseHTTPRequestHandler):
     if d is None:
       return self._err(404, "no such session")
     what = parts[3]
-    max_points = int(q.get("max_points", ["20000"])[0] or 20000)
+    try:
+      max_points = max(1, min(MAX_POINTS, int(q.get("max_points", [str(MAX_POINTS)])[0] or MAX_POINTS)))
+    except ValueError:
+      return self._err(400, "bad max_points")
     if what in ("telemetry", "steer_events") and len(parts) == 4:
       path = d / f"{what}.csv"
       if not path.exists():
         return self._json({"columns": {}, "rows": 0, "stride": 1})
-      return self._json(read_csv_columns(path, max_points))
+      return self._json(read_csv_columns(path, max_points, dash._count_rows(path)))
     if what == "status" and len(parts) == 4:
       return self._json(read_jsonl(d / "status.jsonl", max_points))
     if what == "video_index" and len(parts) == 4:
@@ -373,17 +417,47 @@ class Handler(BaseHTTPRequestHandler):
         left -= len(chunk)
 
 
-def make_server(data_dir, host="0.0.0.0", port=8088, live_fn=None):
+class BoundedHTTPServer(ThreadingHTTPServer):
+  """ThreadingHTTPServer with at most max_workers request threads; extra connections get a 503."""
+
+  daemon_threads = True
+
+  def __init__(self, addr, handler, max_workers=MAX_WORKERS):
+    super().__init__(addr, handler)
+    self.slots = threading.BoundedSemaphore(max_workers)
+
+  def process_request(self, request, client_address):
+    if not self.slots.acquire(blocking=False):
+      try:
+        request.settimeout(1.0)
+        request.sendall(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nRetry-After: 1\r\n"
+                        b"Connection: close\r\n\r\n")
+      except OSError:
+        pass
+      self.shutdown_request(request)
+      return
+    try:
+      super().process_request(request, client_address)
+    except BaseException:
+      self.slots.release()
+      raise
+
+  def process_request_thread(self, request, client_address):
+    try:
+      super().process_request_thread(request, client_address)
+    finally:
+      self.slots.release()
+
+
+def make_server(data_dir, host="127.0.0.1", port=8088, live_fn=None, max_workers=MAX_WORKERS):
   handler = type("BoundHandler", (Handler,), {"dash": Dashboard(data_dir, live_fn)})
-  srv = ThreadingHTTPServer((host, port), handler)
-  srv.daemon_threads = True
-  return srv
+  return BoundedHTTPServer((host, port), handler, max_workers)
 
 
 def main(argv=None):
   ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
   ap.add_argument("--data-dir", default="/data/fsd-hybrid")
-  ap.add_argument("--host", default="0.0.0.0")
+  ap.add_argument("--host", default="127.0.0.1", help="bind address (0.0.0.0 = every interface)")
   ap.add_argument("--port", type=int, default=8088)
   args = ap.parse_args(argv)
   Path(args.data_dir).mkdir(parents=True, exist_ok=True)
@@ -428,6 +502,7 @@ table{border-collapse:collapse;width:100%;font-size:12px;font-variant-numeric:ta
 td,th{padding:2px 6px;border-bottom:1px solid #262626;text-align:left}th{color:var(--muted);font-weight:500}
 .muted{color:var(--muted)}#hint{color:var(--muted);font-size:12px}
 #ctl{display:flex;gap:8px;align-items:center;margin-top:6px}#ctl input{flex:1}
+body.stale main{opacity:.4;filter:grayscale(1)}
 </style></head><body>
 <header><h1>fsd-hybrid monitor</h1>
 <button id="mLive" class="on">Live</button><button id="mReplay">Session replay</button>
@@ -541,7 +616,7 @@ function fx(v){return v==null?"-":(+v).toFixed(1)}
 function bits(m,t){if(m==null)return"";const tb=ENUMS[t]||{};return Object.keys(tb).filter(b=>m&(1<<b)).map(b=>tb[b]).join(", ")}
 function esc(s){return String(s).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]))}
 function badge(k,v,cls){return`<span class="b ${cls||""}"><span class="k">${k}</span>${esc(v)}</span>`}
-function renderBar(st,extra,ps){const b=[];if(!st){$("bar").innerHTML=(S.mode==="live"?badge("Panda","disconnected","warn"):"")+(extra||"");return}
+function renderBar(st,extra,ps){const b=[];if(!st){$("bar").innerHTML=(S.mode==="live"?badge("Panda","DISCONNECTED / STALE","crit"):"")+(extra||"");return}
  const sc={0:"warn",1:"warn",2:"good",3:"good",4:"good",5:"crit"}[st.state];b.push(badge("State",name("state",st.state),sc));
  b.push(badge("HW",name("hw_type",st.hw_type)));b.push(badge("Steer proto",name("steer_proto",st.steer_proto)));
  const f=bits(st.fault_mask,"fault_bits");b.push(badge("Faults",f||"none",f?"crit":"good"));
@@ -573,34 +648,46 @@ $("scrub").oninput=e=>{if(!S.bounds)return;setCursor(S.bounds[0]+(S.bounds[1]-S.
 function updateScrub(){const b=S.bounds;if(S.mode!=="replay"||!b||S.cursor==null){$("tlab").textContent="-";return}$("scrub").value=Math.round((S.cursor-b[0])/(b[1]-b[0])*1000);$("tlab").textContent=fmtT(S.cursor-S.t0)}
 
 // ---------- live / replay
-async function getJSON(u){const r=await fetch(u);if(!r.ok)throw new Error(`${u}: ${r.status}`);return r.json()}
+// One live poll timer, one AbortController and a generation token: a mode or session switch aborts the
+// in-flight fetches and any late reply of an older generation is dropped.
+let pollTimer=null,ctrl=null,GEN=0;
+function newGen(){clearTimeout(pollTimer);pollTimer=null;if(ctrl)ctrl.abort();ctrl=new AbortController();return ++GEN}
+async function getJSON(u){const r=await fetch(u,{signal:ctrl&&ctrl.signal,cache:"no-store"});if(!r.ok)throw new Error(`${u}: ${r.status}`);return r.json()}
+function aborted(e){return e&&e.name==="AbortError"}
+function showStale(L){S.liveT=[];S.liveS=[];S.tc=S.sc=null;S.prevSt=S.barPrev=null;document.body.classList.add("stale");
+ $("sig").innerHTML='<tr><td class="muted">DISCONNECTED / STALE: no live Panda data</td></tr>';$("can").innerHTML="";
+ renderBar(null,videoBadge(L&&L.video));drawAll()}
 function merge(buf,rows,keep){const last=buf.length?buf[buf.length-1].mono_ns:-1;for(const r of rows||[])if(r.mono_ns>last)buf.push(r);
  const cut=(buf.length?buf[buf.length-1].mono_ns:0)-keep*1e9;while(buf.length&&buf[0].mono_ns<cut)buf.shift()}
-async function pollLive(){if(S.mode!=="live")return;try{const L=await getJSON("/api/live");if(S.mode!=="live")return;
+async function pollLive(g){if(S.mode!=="live"||g!==GEN)return;try{const L=await getJSON("/api/live");if(S.mode!=="live"||g!==GEN)return;
+  if(!L.connected||L.stale||!L.status){showStale(L);liveVideo(L.video);return}
+  document.body.classList.remove("stale");
   merge(S.liveT,L.telemetry,60);merge(S.liveS,L.steer_events,60);S.tc=rowsToCols(S.liveT);derive(S.tc);S.sc=rowsToCols(S.liveS);derive(S.sc);
   S.liveNow=L.mono_ns/1e9;S.t0=S.liveNow;S.cursor=null;if(S.follow!==false)fitView();
-  if(L.status){if(!S.prevSt||L.status.mono_ns!==S.prevSt.mono_ns){S.barPrev=S.prevSt;S.prevSt=L.status}renderBar(L.status,videoBadge(L.video),S.barPrev)}else renderBar(null,videoBadge(L.video)+badge("Link",L.connected?"connected":"waiting for Panda","warn"));
-  liveVideo(L.video);liveCan(L.can_summary);drawAll()}catch(e){renderBar(null,badge("Web API",e.message,"crit"))}
- setTimeout(pollLive,1000)}
+  if(!S.prevSt||L.status.mono_ns!==S.prevSt.mono_ns){S.barPrev=S.prevSt;S.prevSt=L.status}renderBar(L.status,videoBadge(L.video),S.barPrev);
+  liveVideo(L.video);liveCan(L.can_summary);drawAll()}catch(e){if(aborted(e)||g!==GEN)return;showStale(null);renderBar(null,badge("Web API",e.message,"crit"))}
+ finally{if(g===GEN&&S.mode==="live"){clearTimeout(pollTimer);pollTimer=setTimeout(()=>pollLive(g),1000)}}}
 function liveVideo(v){const img=$("vimg");$("vvid").hidden=true;
  if(v&&v.status==="recording"){img.hidden=false;vWant="/api/live_frame?_="+Date.now();pump();$("vmsg").textContent=`${v.backend} ${v.device||""} → ${v.file||""}`}
  else{img.hidden=true;$("vmsg").textContent=v?`Recorder: ${v.status}${v.detail?"\n"+v.detail:""}${v.nodes&&v.nodes.length?"\nV4L2 nodes: "+v.nodes.map(n=>`${n.node} (${n.name})`).join(", "):""}`:"Video recorder is not running."}}
 function liveCan(cs){if(!cs){$("can").innerHTML="";return}const m=(cs.messages||[]).slice().sort((a,b)=>b.hz-a.hz).slice(0,40);
  $("can").innerHTML="<tr><th>Bus</th><th>Addr</th><th>Hz</th><th>Count</th><th>Data</th></tr>"+m.map(r=>`<tr><td>${r.bus}</td><td>0x${r.addr.toString(16).toUpperCase()}</td><td>${r.hz}</td><td>${r.count}</td><td>${r.data}</td></tr>`).join("")}
-async function loadSessions(){const list=await getJSON("/api/sessions");const sel=$("sess");
+async function loadSessions(g){const list=await getJSON("/api/sessions");if(g!==GEN)return;const sel=$("sess");
  sel.innerHTML=list.length?list.map(s=>`<option value="${s.id}">${s.id}${s.active?" (recording)":""} · ${s.kind} · ${s.duration_s?s.duration_s.toFixed(0)+"s":"?"} · ${s.telemetry_rows} telem · ${s.video_clips} clips</option>`).join(""):"<option value=''>no sessions</option>";
  S.sessions=list;if(list.length)openSession(list[0].id)}
-async function openSession(id){if(!id)return;S.session=id;const meta=(S.sessions||[]).find(s=>s.id===id)||{};
- const[t,s,v,st]=await Promise.all([getJSON(`/api/sessions/${id}/telemetry`),getJSON(`/api/sessions/${id}/steer_events?max_points=60000`),getJSON(`/api/sessions/${id}/video_index`),getJSON(`/api/sessions/${id}/status`)]);
+async function openSession(id){if(!id)return;const g=newGen();S.session=id;const meta=(S.sessions||[]).find(s=>s.id===id)||{};
+ let t,s,v,st;try{[t,s,v,st]=await Promise.all([getJSON(`/api/sessions/${id}/telemetry`),getJSON(`/api/sessions/${id}/steer_events?max_points=5000`),getJSON(`/api/sessions/${id}/video_index`),getJSON(`/api/sessions/${id}/status`)])}
+ catch(e){if(!aborted(e)&&g===GEN)renderBar(null,badge("Web API",e.message,"crit"));return}
+ if(g!==GEN||S.mode!=="replay"||S.session!==id)return;
  S.stRows=st;
  S.tc=t.columns;derive(S.tc);S.sc=s.columns;derive(S.sc);S.vidx=v;S.t0=(meta.start_mono_ns||0)/1e9;
  S.bounds=meta.start_mono_ns&&meta.end_mono_ns?[meta.start_mono_ns/1e9,meta.end_mono_ns/1e9]:null;fitView();if(!S.bounds)S.bounds=S.view.slice();
  S.cursor=S.bounds[0];
  S.sessBadges=badge("Session",id)+badge("Firmware",meta.fw_version||"-")+badge("Telemetry rows",t.rows)+badge("Steer events",s.rows)+badge("Video clips",v.length);
  drawAll();showVideo()}
-function setMode(m){S.mode=m;S.playing=false;$("play").textContent="Play";$("mLive").classList.toggle("on",m==="live");$("mReplay").classList.toggle("on",m==="replay");
+function setMode(m){const g=newGen();document.body.classList.remove("stale");S.mode=m;S.playing=false;$("play").textContent="Play";$("mLive").classList.toggle("on",m==="live");$("mReplay").classList.toggle("on",m==="replay");
  $("sess").hidden=m!=="replay";$("cancard").hidden=m!=="live";$("ctl").style.display=m==="replay"?"flex":"none";S.follow=true;S.tc=S.sc=null;S.vidx=[];
- if(m==="live"){S.liveT=[];S.liveS=[];pollLive()}else loadSessions().catch(e=>renderBar(null,badge("Web API",e.message,"crit")))}
+ if(m==="live"){S.liveT=[];S.liveS=[];pollLive(g)}else loadSessions(g).catch(e=>{if(!aborted(e)&&g===GEN)renderBar(null,badge("Web API",e.message,"crit"))})}
 $("mLive").onclick=()=>setMode("live");$("mReplay").onclick=()=>setMode("replay");$("sess").onchange=e=>openSession(e.target.value);
 addEventListener("resize",drawAll);
 (async()=>{try{ENUMS=(await getJSON("/api/meta")).enums}catch(e){}CH=CHARTS.map(c=>new Chart(c));CH.push(new Chart({title:"Detected ADAS / vehicle state (lanes)",lanes:true}));setMode(location.hash==="#replay"?"replay":"live")})();

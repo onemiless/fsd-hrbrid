@@ -1,7 +1,7 @@
 """Headless read-only Panda monitor + session logger for the C3/C3X 845 (Python 3 stdlib only).
 
-  python3 -m host.monitor_daemon [--data-dir /data/fsd-hybrid] [--transport auto|usb|spi]
-      [--port 8088 | --no-http] [--min-free-mb 1024] [--alive-ping]
+  python3 -m host.monitor_daemon [--data-dir /data/fsd-hybrid] [--transport auto|usb|spi] [--uid UID]
+      [--host 127.0.0.1] [--port 8088 | --no-http] [--min-free-mb 1024] [--alive-ping]
 
 Per Panda connection it records <data-dir>/sessions/<YYYYMMDD_HHMMSS>/:
   can.canlog          FSDCANL1 + "<IBHB8s" records (ts_us = CLOCK_MONOTONIC us mod 2^32), replayable
@@ -61,6 +61,7 @@ class SessionWriter:
     self.id = common.session_id_now(root)
     self.dir = root / self.id
     self.dir.mkdir()
+    self.active = common.ActiveMarker(self.dir, "monitor")  # pins the directory against pruning
     mono, wall = now
     self.meta = dict(meta, id=self.id, start_mono_ns=mono, start_wall_ns=wall, end_mono_ns=mono,
                      end_wall_ns=wall, counts={"can": 0, "can_skipped": 0, "telemetry": 0, "steer_events": 0,
@@ -109,9 +110,12 @@ class SessionWriter:
     self.write_meta()
 
   def close(self, now):
-    self.flush(now)
-    for f in (self.can, self._tf, self._sf, self.status):
-      f.close()
+    try:
+      self.flush(now)
+      for f in (self.can, self._tf, self._sf, self.status):
+        f.close()
+    finally:
+      self.active.release()
     active = self.data_dir / common.ACTIVE_SESSION_FILE
     try:
       if active.read_text().strip() == self.id:
@@ -131,6 +135,7 @@ class LiveState:
     self.status = None
     self.info = {}
     self.connected = False
+    self.disconnected_at_mono_ns = None
     self.session = None
     self.errors = {"protocol": 0, "transport": 0, "can_checksum": 0}
     self.can = {}       # (bus, addr) -> [count, last_mono_ns, data_hex, hz]
@@ -152,24 +157,37 @@ class LiveState:
     e[1] = mono_ns
     e[2] = f.data.hex()
 
+  def mark_disconnected(self, mono_ns):
+    """Drop every live value of the lost link, so nothing stale can look healthy. Call with lock held."""
+    self.connected = False
+    self.disconnected_at_mono_ns = mono_ns
+    self.session = None
+    self.status = None
+    self.telemetry.clear()
+    self.steer.clear()
+    self.can = {}
+    self.can_total = [0, 0, 0]
+
   def snapshot(self, telem_n=None, steer_n=None):
     with self.lock:
       telem = list(self.telemetry)[-telem_n:] if telem_n else list(self.telemetry)
       steer = list(self.steer)[-steer_n:] if steer_n else list(self.steer)
       can = [{"bus": b, "addr": a, "count": e[0], "hz": round(e[3], 1), "data": e[2]}
              for (b, a), e in sorted(self.can.items())]
-      return {"connected": self.connected, "info": dict(self.info), "session": self.session,
-              "status": self.status, "telemetry": telem, "steer_events": steer, "errors": dict(self.errors),
-              "can_summary": {"rx_total": list(self.can_total), "messages": can}, "mono_ns": time.monotonic_ns(),
-              "wall_ns": time.time_ns()}
+      mono, wall = time.monotonic_ns(), time.time_ns()
+      return {"connected": self.connected, "stale": False, "info": dict(self.info), "session": self.session,
+              "status": self.status if self.connected else None, "telemetry": telem, "steer_events": steer,
+              "errors": dict(self.errors), "can_summary": {"rx_total": list(self.can_total), "messages": can},
+              "disconnected_at_mono_ns": self.disconnected_at_mono_ns, "mono_ns": mono, "wall_ns": wall,
+              "snapshot_mono_ns": mono, "snapshot_wall_s": wall / 1e9}
 
 
 class MonitorDaemon:
   def __init__(self, data_dir, transport="auto", open_fn=None, min_free_mb=1024, alive_ping=False,
-               clock_fn=clock, log=print):
+               clock_fn=clock, log=print, uid=None):
     self.data_dir = Path(data_dir)
     self.data_dir.mkdir(parents=True, exist_ok=True)
-    self.open_fn = open_fn or (lambda: pc.open_transport(transport, (pc.APP_PID,)))
+    self.open_fn = open_fn or (lambda: pc.open_transport(transport, (pc.APP_PID,), uid))
     self.min_free_mb = min_free_mb
     self.alive_ping = alive_ping
     self.clock = clock_fn
@@ -200,6 +218,7 @@ class MonitorDaemon:
         self.log(f"monitor: cannot start session: {e}")
     with self.live.lock:
       self.live.info, self.live.connected = info, True
+      self.live.disconnected_at_mono_ns = None
       self.live.session = self.session.id if self.session else None
     self.next = {"quota": now[0] / 1e9 + QUOTA_PERIOD_S}  # connect() just checked it
     self.bad_records = 0
@@ -219,8 +238,7 @@ class MonitorDaemon:
         pass
       self.client = None
     with self.live.lock:
-      self.live.connected = False
-      self.live.session = None
+      self.live.mark_disconnected(time.monotonic_ns())
 
   def _quota_ok(self):
     keep = [self.session.dir] if self.session else []
@@ -378,15 +396,16 @@ def main(argv=None):
   ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
   ap.add_argument("--data-dir", default="/data/fsd-hybrid")
   ap.add_argument("--transport", choices=["auto", "usb", "spi"], default="auto")
-  ap.add_argument("--host", default="0.0.0.0")
+  ap.add_argument("--host", default="127.0.0.1", help="web UI bind address (0.0.0.0 = every interface)")
   ap.add_argument("--port", type=int, default=8088)
   ap.add_argument("--no-http", action="store_true", help="do not embed the web UI (run host.web_ui separately)")
   ap.add_argument("--min-free-mb", type=float, default=1024)
   ap.add_argument("--alive-ping", action="store_true", help="send 0xF3 at 1 Hz (C3 bootkick only)")
+  ap.add_argument("--uid", help="MCU UID (USB serial) of the Panda to monitor when several are attached")
   args = ap.parse_args(argv)
 
   daemon = MonitorDaemon(args.data_dir, args.transport, min_free_mb=args.min_free_mb, alive_ping=args.alive_ping,
-                         log=lambda m: print(m, flush=True))
+                         log=lambda m: print(m, flush=True), uid=args.uid)
   stop = threading.Event()
   for sig in (signal.SIGINT, signal.SIGTERM):
     signal.signal(sig, lambda *_: stop.set())

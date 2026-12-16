@@ -1,7 +1,7 @@
 """Independent segmented dashcam recorder for the C3/C3X 845 (Python 3 stdlib only).
 
   python3 -m host.video_recorder [--data-dir /data/fsd-hybrid] [--segment-s 60]
-      [--backend auto|v4l2|ffmpeg|synthetic] [--device auto] [--min-free-mb 1024]
+      [--backend auto|v4l2|ffmpeg|synthetic] [--device auto] [--min-free-mb 1024] [--max-segment-mb 128]
 
 Runs in its own process, with no dependency on the monitor daemon or the Panda. Each segment is
 written into the monitor's active session directory (<data-dir>/active_session) when there is one,
@@ -18,6 +18,9 @@ Backends:
   auto       ffmpeg or v4l2 when a UVC capture node exists. The C3's own cameras are Qualcomm CSI
              (cam-req-mgr), which are not plain V4L2 capture nodes: without a UVC camera the
              recorder stays up in standby and reports status "no_uvc_camera_csi_detected".
+Disk: a segment starts only with >= --min-free-mb free (after pruning old sessions); free space is
+re-checked every RESERVE_CHECK_FRAMES frames / ~1 s while recording, and a segment is cut at
+--max-segment-mb.
 Status: <data-dir>/video_status.json.
 """
 
@@ -40,6 +43,7 @@ from host import common
 
 SKIP_NODE_NAMES = ("cam-req-mgr", "cam_sync", "sde_rotator", "venus", "vidc", "qcom", "msm_vidc", "cam-cpas")
 STANDBY_RESCAN_S = 30.0
+RESERVE_CHECK_FRAMES = 10
 
 # ------------------------------------------------------------------ MJPEG-in-AVI writer
 
@@ -262,15 +266,22 @@ def scan_video_nodes(sysfs="/sys/class/video4linux", dev="/dev", cap_fn=querycap
 class V4l2Capture:
   def __init__(self, path, width, height, fps, nbufs=4):
     self.path = path
+    self.maps = []
     self.fd = os.open(path, os.O_RDWR | os.O_NONBLOCK)
+    try:
+      self._setup(width, height, fps, nbufs)
+    except BaseException:
+      self.close()
+      raise
+
+  def _setup(self, width, height, fps, nbufs):
     fmt = bytearray(208)
     struct.pack_into("<I", fmt, 0, V4L2_BUF_TYPE_VIDEO_CAPTURE)
     struct.pack_into("<IIII", fmt, 8, width, height, V4L2_PIX_FMT_MJPEG, 1)  # field = NONE
     fcntl.ioctl(self.fd, VIDIOC_S_FMT, fmt)
     self.width, self.height, pixfmt = struct.unpack_from("<III", fmt, 8)
     if pixfmt != V4L2_PIX_FMT_MJPEG:
-      os.close(self.fd)
-      raise OSError(f"{path}: camera does not offer MJPEG")
+      raise OSError(f"{self.path}: camera does not offer MJPEG")
     parm = bytearray(204)
     struct.pack_into("<I", parm, 0, V4L2_BUF_TYPE_VIDEO_CAPTURE)
     struct.pack_into("<II", parm, 12, 1, int(fps))
@@ -282,13 +293,14 @@ class V4l2Capture:
       self.fps = float(fps)
     req = bytearray(struct.pack("<III8x", nbufs, V4L2_BUF_TYPE_VIDEO_CAPTURE, V4L2_MEMORY_MMAP))
     fcntl.ioctl(self.fd, VIDIOC_REQBUFS, req)
-    self.maps = []
     for i in range(struct.unpack_from("<I", req, 0)[0]):
       b = bytearray(struct.pack(BUF_FMT, i, V4L2_BUF_TYPE_VIDEO_CAPTURE, 0, 0, 0, 0, 0, b"", 0, V4L2_MEMORY_MMAP,
                                 0, 0, 0))
       fcntl.ioctl(self.fd, VIDIOC_QUERYBUF, b)
       f = struct.unpack(BUF_FMT, b)
-      self.maps.append(mmap.mmap(self.fd, f[11], mmap.MAP_SHARED, mmap.PROT_READ, offset=f[10] & 0xFFFFFFFF))
+      # V4L2 streaming I/O: map PROT_READ | PROT_WRITE, MAP_SHARED (some drivers refuse read-only maps)
+      self.maps.append(mmap.mmap(self.fd, f[11], mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE,
+                                 offset=f[10] & 0xFFFFFFFF))
       fcntl.ioctl(self.fd, VIDIOC_QBUF, b)
     fcntl.ioctl(self.fd, VIDIOC_STREAMON, struct.pack("<I", V4L2_BUF_TYPE_VIDEO_CAPTURE))
 
@@ -309,13 +321,17 @@ class V4l2Capture:
     return data, mono
 
   def close(self):
+    if self.fd is None:
+      return
     try:
       fcntl.ioctl(self.fd, VIDIOC_STREAMOFF, struct.pack("<I", V4L2_BUF_TYPE_VIDEO_CAPTURE))
     except OSError:
       pass
     for m in self.maps:
       m.close()
+    self.maps = []
     os.close(self.fd)
+    self.fd = None
 
 
 class SyntheticCapture:
@@ -342,12 +358,15 @@ class SyntheticCapture:
 
 class VideoRecorder:
   def __init__(self, data_dir, segment_s=60.0, backend="auto", device="auto", min_free_mb=1024, width=1280,
-               height=720, fps=30, log=print, scan_fn=scan_video_nodes):
+               height=720, fps=30, log=print, scan_fn=scan_video_nodes, max_segment_mb=128.0,
+               free_fn=common.free_mb):
     self.data_dir = Path(data_dir)
     self.data_dir.mkdir(parents=True, exist_ok=True)
     self.segment_s = segment_s
     self.backend, self.device = backend, device
     self.min_free_mb = min_free_mb
+    self.max_segment_bytes = int(max_segment_mb * 1024 * 1024)
+    self.free_fn = free_fn
     self.width, self.height, self.fps = width, height, fps
     self.log = log
     self.scan_fn = scan_fn
@@ -391,12 +410,22 @@ class VideoRecorder:
     return self.backend, dev, nodes
 
   def _quota(self, keep):
+    """Prune old sessions if needed; True only with >= min_free_mb free afterwards."""
     try:
-      common.prune_oldest(self.data_dir, self.min_free_mb, keep=keep, log=self.log)
-      return common.free_mb(self.data_dir) >= self.min_free_mb / 4
+      common.prune_oldest(self.data_dir, self.min_free_mb, keep=keep, free_fn=self.free_fn, log=self.log)
+      return self.free_fn(self.data_dir) >= self.min_free_mb
     except OSError as e:
       self.log(f"video: quota check failed: {e}")
       return False
+
+  def _reserve_ok(self, d):
+    """Mid-segment check: cheap free-space read, pruning only when below the reserve."""
+    try:
+      if self.free_fn(self.data_dir) >= self.min_free_mb:
+        return True
+    except OSError:
+      pass
+    return self._quota([d])
 
   def _append_index(self, d, entry):
     with open(d / "video_index.jsonl", "a") as f:
@@ -408,28 +437,40 @@ class VideoRecorder:
       self.set_status("disk_full", device=device)
       stop.wait(10)
       return
-    name = f"video_{time.strftime('%Y%m%d_%H%M%S')}_{self.segments:05d}.avi"
-    self.set_status("recording", device=device, session_dir=str(d), file=name)
-    w = AviWriter(d / name, cap.width, cap.height, cap.fps, ts_path=d / f"{name}.ts")
-    start_wall = time.time_ns()
-    first = last = None
-    t_end = time.monotonic() + self.segment_s
+    marker = common.ActiveMarker(d, "video")
     try:
-      while not stop.is_set() and time.monotonic() < t_end and w.f.tell() < 900 * 1024 * 1024:
-        jpeg, mono = cap.read()
-        first = mono if first is None else first
-        last = mono
-        w.add(jpeg, mono)
-        if len(w.index) % 10 == 0:
-          w.flush()
+      name = f"video_{time.strftime('%Y%m%d_%H%M%S')}_{self.segments:05d}.avi"
+      self.set_status("recording", device=device, session_dir=str(d), file=name)
+      w = AviWriter(d / name, cap.width, cap.height, cap.fps, ts_path=d / f"{name}.ts")
+      start_wall = time.time_ns()
+      first = last = None
+      disk_full = False
+      t_end = time.monotonic() + self.segment_s
+      try:
+        while not stop.is_set() and time.monotonic() < t_end and w.f.tell() < self.max_segment_bytes:
+          jpeg, mono = cap.read()
+          first = mono if first is None else first
+          last = mono
+          w.add(jpeg, mono)
+          if len(w.index) % RESERVE_CHECK_FRAMES == 0:
+            w.flush()
+            if not self._reserve_ok(d):
+              disk_full = True
+              break
+      finally:
+        size = w.close()
+      if first is not None:
+        self.segments += 1
+        self._append_index(d, {"file": name, "start_mono_ns": first, "end_mono_ns": last,
+                               "start_wall_ns": start_wall, "backend": backend, "device": device,
+                               "width": cap.width, "height": cap.height, "fps": cap.fps, "frames": len(w.index),
+                               "bytes": size, "ts_file": f"{name}.ts"})
     finally:
-      size = w.close()
-    if first is None:
-      return
-    self.segments += 1
-    self._append_index(d, {"file": name, "start_mono_ns": first, "end_mono_ns": last, "start_wall_ns": start_wall,
-                           "backend": backend, "device": device, "width": cap.width, "height": cap.height,
-                           "fps": cap.fps, "frames": len(w.index), "bytes": size, "ts_file": f"{name}.ts"})
+      marker.release()
+    if disk_full:
+      self.log(f"video: free space below {self.min_free_mb} MB, segment {name} cut")
+      self.set_status("disk_full", device=device)
+      stop.wait(10)
 
   def ffmpeg_segment(self, device, stop):
     d = self.target_dir()
@@ -437,27 +478,51 @@ class VideoRecorder:
       self.set_status("disk_full", device=device)
       stop.wait(10)
       return
-    name = f"video_{time.strftime('%Y%m%d_%H%M%S')}_{self.segments:05d}.avi"
-    self.set_status("recording", device=device, session_dir=str(d), file=name)
-    cmd = ["ffmpeg", "-nostdin", "-loglevel", "error", "-f", "v4l2", "-input_format", "mjpeg",
-           "-video_size", f"{self.width}x{self.height}", "-framerate", str(self.fps), "-i", device,
-           "-t", str(self.segment_s), "-c:v", "copy", "-y", str(d / name)]
-    start_mono, start_wall = time.monotonic_ns(), time.time_ns()
-    proc = subprocess.Popen(cmd)
-    while proc.poll() is None:
-      if stop.wait(0.2):
-        proc.terminate()
-    end_mono = time.monotonic_ns()
-    path = d / name
-    if proc.returncode not in (0, -signal.SIGTERM, 255) or not path.exists():
-      raise OSError(f"ffmpeg exited {proc.returncode}")
-    with open(path, "rb") as f:
-      frames = sum(1 for _ in iter_avi_frames(f))
-    self.segments += 1
-    # shortcut: ffmpeg start/end are process times (~0.1-0.5 s open latency), frames assumed evenly spaced
-    self._append_index(d, {"file": name, "start_mono_ns": start_mono, "end_mono_ns": end_mono,
-                           "start_wall_ns": start_wall, "backend": "ffmpeg", "device": device, "width": self.width,
-                           "height": self.height, "fps": self.fps, "frames": frames, "bytes": path.stat().st_size})
+    marker = common.ActiveMarker(d, "video")
+    try:
+      name = f"video_{time.strftime('%Y%m%d_%H%M%S')}_{self.segments:05d}.avi"
+      self.set_status("recording", device=device, session_dir=str(d), file=name)
+      path = d / name
+      cmd = ["ffmpeg", "-nostdin", "-loglevel", "error", "-f", "v4l2", "-input_format", "mjpeg",
+             "-video_size", f"{self.width}x{self.height}", "-framerate", str(self.fps), "-i", device,
+             "-t", str(self.segment_s), "-fs", str(self.max_segment_bytes), "-c:v", "copy", "-y", str(path)]
+      start_mono, start_wall = time.monotonic_ns(), time.time_ns()
+      proc = subprocess.Popen(cmd)
+      disk_full = False
+      next_check = time.monotonic() + 1.0
+      while proc.poll() is None:
+        if stop.wait(0.2):
+          proc.terminate()
+        elif time.monotonic() >= next_check:
+          next_check = time.monotonic() + 1.0
+          try:
+            too_big = path.stat().st_size >= self.max_segment_bytes
+          except OSError:
+            too_big = False
+          if not self._reserve_ok(d):
+            disk_full = True
+          if disk_full or too_big:
+            proc.terminate()
+            try:
+              proc.wait(5)
+            except subprocess.TimeoutExpired:
+              proc.kill()
+      end_mono = time.monotonic_ns()
+      if proc.returncode not in (0, -signal.SIGTERM, 255) or not path.exists():
+        raise OSError(f"ffmpeg exited {proc.returncode}")
+      with open(path, "rb") as f:
+        frames = sum(1 for _ in iter_avi_frames(f))
+      self.segments += 1
+      # shortcut: ffmpeg start/end are process times (~0.1-0.5 s open latency), frames assumed evenly spaced
+      self._append_index(d, {"file": name, "start_mono_ns": start_mono, "end_mono_ns": end_mono,
+                             "start_wall_ns": start_wall, "backend": "ffmpeg", "device": device,
+                             "width": self.width, "height": self.height, "fps": self.fps, "frames": frames,
+                             "bytes": path.stat().st_size})
+    finally:
+      marker.release()
+    if disk_full:
+      self.set_status("disk_full", device=device)
+      stop.wait(10)
 
   def run(self, stop, max_segments=None):
     while not stop.is_set() and (max_segments is None or self.segments < max_segments):
@@ -495,6 +560,7 @@ def main(argv=None):
   ap.add_argument("--backend", choices=["auto", "v4l2", "ffmpeg", "synthetic"], default="auto")
   ap.add_argument("--device", default="auto", help="/dev/videoN or auto")
   ap.add_argument("--min-free-mb", type=float, default=1024)
+  ap.add_argument("--max-segment-mb", type=float, default=128, help="hard size cap of one segment")
   ap.add_argument("--width", type=int, default=1280)
   ap.add_argument("--height", type=int, default=720)
   ap.add_argument("--fps", type=float, default=30)
@@ -504,7 +570,7 @@ def main(argv=None):
   for sig in (signal.SIGINT, signal.SIGTERM):
     signal.signal(sig, lambda *_: stop.set())
   rec = VideoRecorder(args.data_dir, args.segment_s, args.backend, args.device, args.min_free_mb, args.width,
-                      args.height, args.fps, log=lambda m: print(m, flush=True))
+                      args.height, args.fps, log=lambda m: print(m, flush=True), max_segment_mb=args.max_segment_mb)
   rec.run(stop, args.max_segments)
   return 0
 

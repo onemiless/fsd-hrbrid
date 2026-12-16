@@ -5,9 +5,11 @@ web UI, video recorder and the zero-dependency rule. Run: python3 -m unittest te
 import ast
 import base64
 import ctypes
+import fcntl
 import hashlib
 import http.client
 import importlib.util
+import inspect
 import json
 import os
 import random
@@ -16,9 +18,11 @@ import subprocess
 import sys
 import tempfile
 import threading
+import socket
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
@@ -266,11 +270,107 @@ class TestSpi(unittest.TestCase):
     self.assertEqual(struct.unpack_from("<I", seen[0], 9)[0], crc32(seen[0][:9]))
     self.assertTrue(all(s == seen[0] for s in seen if len(s) == 13))  # same id for every retry
 
+  def test_init_failure_closes_transport_and_fd(self):
+    closed = []
+
+    class Xfer:
+      def __call__(self, tx):
+        return bytes(len(tx))  # never ready
+
+      def close(self):
+        closed.append(True)
+
+    with self.assertRaises(pc.TransportError):
+      pc.SpiTransport(xfer=Xfer(), timeout_s=0.01, retry_sleep_s=0)
+    self.assertEqual(closed, [True])
+    fds = []
+    real_open = os.open
+
+    def rec_open(path, flags, *a):
+      fd = real_open(os.devnull, os.O_RDWR)  # flock works, the spidev ioctls fail with ENOTTY
+      fds.append(fd)
+      return fd
+
+    with mock.patch.object(pc.os, "open", rec_open):
+      with self.assertRaises(OSError):
+        pc.SpidevXfer("/dev/spidev-test")
+    self.assertEqual(len(fds), 1)
+    with self.assertRaises(OSError):
+      os.fstat(fds[0])  # closed on the failure path
+
+  def test_spidev_exclusive_lock(self):
+    with tempfile.NamedTemporaryFile() as f:
+      held = os.open(f.name, os.O_RDWR)
+      try:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        with self.assertRaisesRegex(pc.TransportError, "in use"):
+          pc.SpidevXfer(f.name)
+      finally:
+        os.close(held)
+
   def test_client_has_no_can_tx(self):
     names = [n for n in dir(pc.PandaMonitorClient) if not n.startswith("__")]
     for bad in ("send", "write", "can_send", "tx", "safety", "relay", "bootloader", "reset_mcu", "config_write"):
       self.assertFalse([n for n in names if bad in n.lower() and n not in ("reset_mirror", "send_alive_ping")], bad)
     self.assertFalse(any("bulk_out" in n or "control_out" in n for n in names))
+
+
+class _FakeLink:
+  def __init__(self, kind, hw_type, pid=pc.APP_PID, uid=b"\x01" * 12):
+    self.kind, self.hw_type, self.pid, self.uid = kind, hw_type, pid, uid
+    self.closed = False
+
+  def close(self):
+    self.closed = True
+
+
+class TestAutoDiscovery(unittest.TestCase):
+  def test_auto_prefers_usb_dos_over_present_spidev(self):
+    spi = mock.Mock(side_effect=AssertionError("SPI must not be probed when a USB Panda exists"))
+    with mock.patch.object(pc.os.path, "exists", return_value=True), \
+         mock.patch.object(pc, "LibUsbTransport", return_value=_FakeLink("usb", 6)) as usb, \
+         mock.patch.object(pc, "SpiTransport", spi):
+      t = pc.open_transport("auto", (pc.APP_PID,))
+    self.assertEqual((t.kind, t.hw_type), ("usb", 6))
+    usb.assert_called_once()
+    spi.assert_not_called()
+
+  def test_auto_falls_back_to_spi_only_for_tres(self):
+    no_usb = mock.Mock(side_effect=pc.NoPanda("none"))
+    with mock.patch.object(pc.os.path, "exists", return_value=True), \
+         mock.patch.object(pc, "LibUsbTransport", no_usb), \
+         mock.patch.object(pc, "SpiTransport", return_value=_FakeLink("spi", 9)):
+      self.assertEqual(pc.open_transport("auto", (pc.APP_PID,)).kind, "spi")
+    bad = _FakeLink("spi", 6)  # SPI answering as a non-Tres board is not accepted
+    with mock.patch.object(pc.os.path, "exists", return_value=True), \
+         mock.patch.object(pc, "LibUsbTransport", no_usb), \
+         mock.patch.object(pc, "SpiTransport", return_value=bad):
+      with self.assertRaises(pc.NoPanda):
+        pc.open_transport("auto", (pc.APP_PID,))
+    self.assertTrue(bad.closed)
+    with mock.patch.object(pc.os.path, "exists", return_value=False), \
+         mock.patch.object(pc, "LibUsbTransport", no_usb):
+      with self.assertRaises(pc.NoPanda):
+        pc.open_transport("auto", (pc.APP_PID,))
+
+  def test_auto_never_falls_back_when_usb_is_busy_or_ambiguous(self):
+    for err in (pc.AmbiguousPanda("2 Pandas"), pc.TransportError("claim failed")):
+      spi = mock.Mock()
+      with mock.patch.object(pc.os.path, "exists", return_value=True), \
+           mock.patch.object(pc, "LibUsbTransport", mock.Mock(side_effect=err)), \
+           mock.patch.object(pc, "SpiTransport", spi):
+        with self.assertRaises(type(err)):
+          pc.open_transport("auto", (pc.APP_PID,))
+      spi.assert_not_called()
+
+  def test_choose(self):
+    c = [("aa" * 12, 1), ("bb" * 12, 2)]
+    with self.assertRaisesRegex(pc.AmbiguousPanda, "aaaa.*bbbb"):
+      pc.choose(c)
+    self.assertEqual(pc.choose(c, "BB" * 12), 2)
+    with self.assertRaises(pc.NoPanda):
+      pc.choose(c, "cc" * 12)
+    self.assertEqual(pc.choose(c[:1]), 1)
 
 
 # ------------------------------------------------------------------ 4. flasher
@@ -293,15 +393,8 @@ def sign_image(base, body_len=3000, version=2, seed=1):
   return x + pow(int.from_bytes(em, "big"), d, n).to_bytes(128, "big")
 
 
-def opener(panda, opened=None):
-  def open_fn(pids):
-    t = pc.MockTransport(panda)
-    if t.pid not in pids:
-      raise pc.TransportError("wrong mode")
-    if opened is not None:
-      opened.append(t.pid)
-    return t
-  return open_fn
+def opener(*pandas):
+  return lambda pids, uid=None: pc.MockTransport.open_one(pandas, pids, uid)
 
 
 class TestFlash(unittest.TestCase):
@@ -372,9 +465,10 @@ class TestFlash(unittest.TestCase):
       self.assertIn(("app", 0xD1), seq)
       i = seq.index(("bootstub", 0xB1))
       self.assertEqual(seq[i - 1], ("bootstub", 0xB0))
-      self.assertEqual(seq[i + 1], ("bootstub", 0xB2))
+      self.assertEqual(seq[i + 1:i + 3], [("bootstub", 0xB0), ("bootstub", 0xB2)])  # prog_ptr check, erase
       self.assertIn(("bootstub", 0xD8), seq)
       self.assertEqual(seq[-2:], [("app", 0xD6), ("app", 0xA2)])
+      self.assertEqual(p.prog_ptr, fp.BOARDS[hw]["base"] + len(img))
       self.assertIn("flashed OK", logs[-1])
 
   def test_locked_and_stock_and_bootstub_paths(self):
@@ -391,6 +485,105 @@ class TestFlash(unittest.TestCase):
     p = pc.MockPanda(6)
     self.assertEqual(self.run_flash(self.dos, p, dry_run=True)[0], 0)
     self.assertEqual(p.flash, bytearray())
+
+  def test_timeouts_for_unlock_erase_and_write(self):
+    p = pc.MockPanda(6)
+    self.run_flash(self.dos, p)
+    by_req = {}
+    for mode, req, to in p.timeouts:
+      by_req.setdefault((mode, req), set()).add(to)
+    self.assertEqual(by_req[("bootstub", 0xB1)], {fp.UNLOCK_TIMEOUT_MS})
+    self.assertEqual(by_req[("bootstub", 0xB2)], {5000})
+    self.assertEqual(by_req[("bootstub", "ep2")], {2000})
+    self.assertEqual(by_req[("app", 0xA2)], {None})  # ordinary reads keep the 500 ms default
+
+  def test_refuses_ambiguous_dual_panda(self):
+    a, b = pc.MockPanda(6, uid=b"\xaa" * 12), pc.MockPanda(6, uid=b"\xbb" * 12)
+    with self.assertRaisesRegex(pc.AmbiguousPanda, "aaaa.*bbbb"):
+      fp.flash(self.dos, opener(a, b), log=lambda m: None, wait_s=1.0)
+    self.assertEqual((a.requests, b.requests), ([], []))
+
+  def test_pinned_uid_never_erases_the_other_panda(self):
+    target, decoy = pc.MockPanda(6, uid=b"\xaa" * 12), pc.MockPanda(6, uid=b"\xbb" * 12)
+    decoy.mode = "bootstub"  # a second Panda already sitting in its bootstub
+    rc = fp.flash(self.dos, opener(target, decoy), log=lambda m: None, wait_s=1.0, uid=target.uid.hex())
+    self.assertEqual(rc, 0)
+    self.assertEqual((target.erased, bytes(target.flash)), ([1], self.dos))
+    self.assertEqual((decoy.erased, decoy.flash, decoy.requests), ([], bytearray(), []))
+    # the target vanishes after 0xD1 while the decoy bootstub stays: time out, never flash the decoy
+    target, decoy = pc.MockPanda(6, uid=b"\xaa" * 12), pc.MockPanda(6, uid=b"\xbb" * 12)
+    decoy.mode = "bootstub"
+    real = target.control
+
+    def vanish(t, req, value, index):
+      r = real(t, req, value, index)
+      if req == 0xD1:
+        target.connected = False
+      return r
+
+    target.control = vanish
+    with self.assertRaisesRegex(fp.FlashError, "re-enumerate as the bootstub"):
+      fp.flash(self.dos, opener(target, decoy), log=lambda m: None, wait_s=0.3, uid=target.uid.hex())
+    self.assertEqual((decoy.erased, decoy.requests), ([], []))
+
+  def test_reconnect_identity_mismatch_refused(self):
+    p = pc.MockPanda(6, uid=b"\xaa" * 12)
+
+    def lying_open(pids, uid=None):
+      t = pc.MockTransport.open_one([p], pids, uid)
+      if t.bootstub:
+        t.uid = b"\xcc" * 12  # serial says another board: 0xC3 cross-check must refuse
+      return t
+
+    with self.assertRaisesRegex(fp.FlashError, "UID"):
+      fp.flash(self.dos, lying_open, log=lambda m: None, wait_s=0.5)
+    self.assertEqual(p.erased, [])
+
+  def test_d1_error_reply_refuses_without_waiting(self):
+    p = pc.MockPanda(6)
+    p.maint_unlocked = False
+    t0 = time.monotonic()
+    with self.assertRaisesRegex(fp.FlashError, "0xD1 refused"):
+      fp.flash(self.dos, opener(p), log=lambda m: None, wait_s=5.0)
+    self.assertLess(time.monotonic() - t0, 2.0)
+    self.assertEqual(p.mode, "app")
+
+  def test_strict_replies_alignment_and_version(self):
+    with self.assertRaisesRegex(fp.FlashError, "multiple of 4"):
+      with mock.patch.object(fp, "validate_image", return_value=6):
+        fp.flash(self.dos + b"\x00", opener(pc.MockPanda(6)), log=lambda m: None)
+    p = pc.MockPanda(6)
+    p.version_after_flash = b"incorrect"
+    with self.assertRaisesRegex(fp.FlashError, "version 'incorrect'"):
+      self.run_flash(self.dos, p)
+    p = pc.MockPanda(6)
+    p.version_after_flash = b"incorrect"
+    self.assertEqual(self.run_flash(self.dos, p, expect_version="incorrect")[0], 0)
+    p = pc.MockPanda(6)
+    real = p.control
+
+    def bad_erase(t, req, value, index):
+      r = real(t, req, value, index)
+      if p.mode == "bootstub" and req == 0xB2:
+        r = bytes([0x00]) + r[1:]  # resp[0] must be 0xFF
+      return r
+
+    p.control = bad_erase
+    with self.assertRaisesRegex(fp.FlashError, "malformed flasher reply"):
+      self.run_flash(self.dos, p)
+    p = pc.MockPanda(6)
+    real2 = p.control
+
+    def bad_unlock(t, req, value, index):
+      r = real2(t, req, value, index)
+      if req == 0xB1:
+        p.prog_ptr = 0x08000000  # unlock did not move prog_ptr to the app base
+      return r
+
+    p.control = bad_unlock
+    with self.assertRaisesRegex(fp.FlashError, "prog_ptr"):
+      self.run_flash(self.dos, p)
+    self.assertEqual(p.erased, [])
 
   def test_ep2_refused_outside_bootstub(self):
     with self.assertRaises(pc.BootstubOnly):
@@ -546,6 +739,85 @@ class TestMonitorDaemon(unittest.TestCase):
     self.assertTrue((root / "20250101_000000").exists())
     self.assertEqual(common.prune_oldest(self.dir, 300, free_fn=free_fn), [])  # enough space now
 
+  def _old_dir(self, path):
+    path.mkdir(parents=True)
+    (path / "f").write_bytes(b"x")
+    old = time.time() - 3600
+    os.utime(path / "f", (old, old))
+    os.utime(path, (old, old))
+    return path
+
+  def test_prune_rejects_symlinks_and_non_sessions(self):
+    outside = self._old_dir(self.dir / "outside" / "20200101_000000")
+    root = self.dir / "data"
+    (root / "sessions").mkdir(parents=True)
+    (root / "sessions" / "20200101_000001").symlink_to(outside, target_is_directory=True)
+    keep_me = [self._old_dir(root / "sessions" / n) for n in ("notes", "20200101_00000", "x20200101_000000")]
+    real = self._old_dir(root / "sessions" / "20200101_000002_3")
+    deleted = common.prune_oldest(root, 1, free_fn=lambda _: 0, log=lambda m: None)
+    self.assertEqual(deleted, [real])
+    self.assertTrue(outside.exists() and all(k.exists() for k in keep_me))
+    # a symlinked sessions root or data dir is never pruned at all
+    link_root = self.dir / "data2"
+    link_root.mkdir()
+    self._old_dir(self.dir / "elsewhere" / "20200101_000000")
+    (link_root / "sessions").symlink_to(self.dir / "elsewhere", target_is_directory=True)
+    self.assertEqual(common.prune_oldest(link_root, 1, free_fn=lambda _: 0, log=lambda m: None), [])
+    (self.dir / "data3").symlink_to(self.dir / "data2", target_is_directory=True)
+    self.assertEqual(common.prune_oldest(self.dir / "data3", 1, free_fn=lambda _: 0, log=lambda m: None), [])
+    self.assertTrue((self.dir / "elsewhere" / "20200101_000000").exists())
+
+  def test_prune_skips_active_writers(self):
+    mon = self._old_dir(self.dir / "sessions" / "20200101_000000")
+    vid = self._old_dir(self.dir / "video_sessions" / "20200101_000001")
+    stale = self._old_dir(self.dir / "video_sessions" / "20200101_000002")
+    m1, m2 = common.ActiveMarker(mon, "monitor"), common.ActiveMarker(vid, "video")
+    (stale / ".active_video").write_text("")  # left by a crashed writer: not locked
+    old = time.time() - 3600
+    for f in (mon / ".active_monitor", vid / ".active_video", stale / ".active_video", mon, vid, stale):
+      os.utime(f, (old, old))  # quiet for QUIET_S: only the marker locks can protect them
+    try:
+      deleted = common.prune_oldest(self.dir, 1, free_fn=lambda _: 0, log=lambda m: None)
+      self.assertEqual(deleted, [stale])
+      self.assertTrue(mon.exists() and vid.exists())
+    finally:
+      m1.release()
+      m2.release()
+    later = time.time() + 2 * common.QUIET_S  # releasing a marker touches the dir: quiet period first
+    self.assertEqual(common.prune_oldest(self.dir, 1, now=later, free_fn=lambda _: 0, log=lambda m: None),
+                     [mon, vid])
+    self.assertTrue((self.dir / ".prune.lock").exists())
+
+  def test_session_writer_holds_active_marker(self):
+    p = pc.MockPanda(6)
+    d = md.MonitorDaemon(self.dir, open_fn=lambda: pc.MockTransport(p), min_free_mb=0, log=lambda m: None)
+    d.connect()
+    sdir = d.session.dir
+    self.assertTrue(common.is_active(sdir))
+    d.disconnect()
+    self.assertFalse(common.is_active(sdir))
+    self.assertFalse((sdir / ".active_monitor").exists())
+
+  def test_disconnect_clears_live_status(self):
+    p = pc.MockPanda(6)
+    feed_panda(p)
+    d = md.MonitorDaemon(self.dir, open_fn=lambda: pc.MockTransport(p), min_free_mb=0, clock_fn=FakeClock(),
+                         log=lambda m: None)
+    d.connect()
+    d.step()
+    snap = d.live.snapshot()
+    self.assertTrue(snap["connected"] and snap["status"] and snap["telemetry"])
+    self.assertIn("snapshot_mono_ns", snap)
+    self.assertAlmostEqual(snap["snapshot_wall_s"], time.time(), delta=5)
+    d.disconnect()
+    snap = d.live.snapshot()
+    self.assertEqual((snap["connected"], snap["status"], snap["telemetry"], snap["can_summary"]["messages"]),
+                     (False, None, [], []))
+    self.assertIsNotNone(snap["disconnected_at_mono_ns"])
+    d.write_live()
+    live = json.loads(common.live_state_path(self.dir).read_text())
+    self.assertEqual((live["connected"], live["status"]), (False, None))
+
 
 def _wait(cond, timeout=3.0):
   deadline = time.monotonic() + timeout
@@ -637,6 +909,54 @@ class TestVideoRecorder(unittest.TestCase):
     self.assertEqual([n["node"] for n in nodes if n["capture"]], ["/dev/video3"])
     rec = vr.VideoRecorder(self.dir, backend="v4l2", scan_fn=lambda: nodes, log=lambda m: None)
     self.assertEqual(rec.resolve()[:2], ("v4l2", "/dev/video3"))
+
+  def test_reserve_enforced_mid_capture(self):
+    calls = {"n": 0}
+
+    def free_fn(_):
+      calls["n"] += 1
+      return 1000 if calls["n"] <= 3 else 10  # disk fills up while recording
+
+    rec = vr.VideoRecorder(self.dir, segment_s=30, backend="synthetic", min_free_mb=100, log=lambda m: None,
+                           free_fn=free_fn)
+    t0 = time.monotonic()
+    rec.record_segment(vr.SyntheticCapture(fps=500), "synthetic", "synthetic", _Stopper())
+    self.assertLess(time.monotonic() - t0, 10)
+    self.assertEqual(rec.status["status"], "disk_full")
+    (vdir,) = list((self.dir / "video_sessions").iterdir())
+    (e,) = [json.loads(line) for line in (vdir / "video_index.jsonl").read_text().splitlines()]
+    self.assertLessEqual(e["frames"], 3 * vr.RESERVE_CHECK_FRAMES)  # cut at a reserve check, file closed cleanly
+    self.assertFalse(common.is_active(vdir))
+    # never starts below the reserve
+    rec2 = vr.VideoRecorder(self.dir, segment_s=30, backend="synthetic", min_free_mb=100, log=lambda m: None,
+                            free_fn=lambda _: 99)
+    rec2.record_segment(vr.SyntheticCapture(fps=500), "synthetic", "synthetic", _Stopper())
+    self.assertEqual((rec2.status["status"], rec2.segments), ("disk_full", 0))
+
+  def test_segment_size_cap(self):
+    rec = vr.VideoRecorder(self.dir, segment_s=30, backend="synthetic", min_free_mb=0, log=lambda m: None,
+                           max_segment_mb=0.05)
+    t0 = time.monotonic()
+    rec.record_segment(vr.SyntheticCapture(fps=500), "synthetic", "synthetic", threading.Event())
+    self.assertLess(time.monotonic() - t0, 10)
+    (vdir,) = list((self.dir / "video_sessions").iterdir())
+    (e,) = [json.loads(line) for line in (vdir / "video_index.jsonl").read_text().splitlines()]
+    self.assertLess(e["bytes"], 0.05 * 1024 * 1024 + 64 * 1024)
+
+  def test_v4l2_failure_closes_fd(self):
+    fds = []
+    real_open = os.open
+
+    def rec_open(path, flags, *a):
+      fd = real_open(os.devnull, os.O_RDWR)
+      fds.append(fd)
+      return fd
+
+    with mock.patch.object(vr.os, "open", rec_open):
+      with self.assertRaises(OSError):
+        vr.V4l2Capture("/dev/video-test", 640, 480, 30)
+    with self.assertRaises(OSError):
+      os.fstat(fds[0])
 
   def test_disk_pruning_and_full(self):
     old_dir = self.dir / "video_sessions" / "20200101_000000"
@@ -741,6 +1061,70 @@ class TestWebUi(unittest.TestCase):
     self.assertEqual((code, h["Content-Type"], jpeg[:2]), (200, "image/jpeg", b"\xff\xd8"))
     ts = struct.unpack("<2Q", (self.dir / "sessions" / self.sid / f"{idx[0]['file']}.ts").read_bytes()[:16])
     self.assertNotEqual(jpeg, self.get(f"{url}?at_mono_ns={ts[1]}")[2])  # a different frame
+
+  def test_max_points_clamped_and_streamed(self):
+    path = self.dir / "big.csv"
+    with open(path, "w") as f:
+      f.write("a,b\n")
+      for i in range(20000):
+        f.write(f"{i},{i * 2}\n")
+    r = web_ui.read_csv_columns(path, web_ui.MAX_POINTS)
+    self.assertEqual((r["rows"], len(r["columns"]["a"]), r["stride"]), (20000, 5000, 4))
+    self.assertEqual(r["columns"]["b"][:2], [0, 8])
+    t = json.loads(self.get(f"/api/sessions/{self.sid}/telemetry?max_points=999999")[2])
+    self.assertEqual(len(t["columns"]["seq"]), 8)
+    self.assertEqual(len(json.loads(self.get(f"/api/sessions/{self.sid}/telemetry?max_points=0")[2])
+                         ["columns"]["seq"]), 1)
+    self.assertEqual(self.get(f"/api/sessions/{self.sid}/telemetry?max_points=abc")[0], 400)
+
+  def test_stale_and_disconnected_live(self):
+    now = time.time()
+    fresh = {"connected": True, "status": {"state": 2}, "snapshot_wall_s": now, "telemetry": [1]}
+    self.assertEqual(web_ui.fresh_live(fresh, now)["status"], {"state": 2})
+    for state in (dict(fresh, snapshot_wall_s=now - 10), dict(fresh, snapshot_wall_s=None), None):
+      out = web_ui.fresh_live(state, now)
+      self.assertEqual((out["connected"], out["stale"], out["status"], out["telemetry"]), (False, True, None, []))
+    out = web_ui.fresh_live(dict(fresh, connected=False), now)
+    self.assertEqual((out["connected"], out["stale"], out["status"]), (False, False, None))
+    with tempfile.TemporaryDirectory() as tmp:
+      common.atomic_write_json(Path(tmp) / "live_state.json", dict(fresh, snapshot_wall_s=now - 60))
+      live = web_ui.Dashboard(tmp).live()
+      self.assertEqual((live["connected"], live["stale"], live["status"]), (False, True, None))
+    html = web_ui.INDEX_HTML
+    for needle in ("DISCONNECTED / STALE", "AbortController", "clearTimeout(pollTimer)", "g!==GEN"):
+      self.assertIn(needle, html)
+
+  def test_bounded_workers_and_loopback_default(self):
+    srv = web_ui.make_server(self.dir, "127.0.0.1", 0, max_workers=1)
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+      hog = socket.create_connection(("127.0.0.1", port))  # sends nothing: holds the only worker
+      time.sleep(0.2)
+      c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+      c.request("GET", "/api/meta")
+      self.assertEqual(c.getresponse().status, 503)
+      c.close()
+      hog.close()
+      self.assertTrue(_wait(lambda: self._status(port) == 200, 5))
+    finally:
+      srv.shutdown()
+      srv.server_close()
+    self.assertEqual(web_ui.Handler.timeout, 10.0)
+    self.assertEqual(inspect.signature(web_ui.make_server).parameters["host"].default, "127.0.0.1")
+    for mod in (web_ui, md):
+      self.assertIn('ap.add_argument("--host", default="127.0.0.1"', Path(mod.__file__).read_text())
+
+  @staticmethod
+  def _status(port):
+    try:
+      c = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
+      c.request("GET", "/api/meta")
+      code = c.getresponse().status
+      c.close()
+      return code
+    except OSError:
+      return None
 
   def test_path_traversal_rejected(self):
     for path in ("/api/sessions/../../etc/passwd/telemetry", "/api/sessions/..%2F..%2Fetc/telemetry",

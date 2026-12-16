@@ -8,11 +8,17 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 DATA="${FSD_DATA_DIR:-/data/fsd-hybrid}"
 LOGS="${DATA}/logs"
 PORT="${FSD_HTTP_PORT:-8088}"
+HOST="${FSD_HTTP_HOST:-127.0.0.1}"  # loopback: use `adb forward tcp:8088 tcp:8088`; 0.0.0.0 serves the LAN
 MAX_LOG_BYTES=$((5 * 1024 * 1024))
 PY=/usr/bin/python3
 [ -x "${PY}" ] || PY="$(command -v python3)"
 
-mkdir -p "${LOGS}"
+# install_on_c3.sh creates ${DATA} owned by comma; if something left it root-owned, still run (logs to /tmp)
+if ! mkdir -p "${LOGS}" 2>/dev/null || [ ! -w "${LOGS}" ] || [ ! -w "${DATA}" ]; then
+  echo "run_services: ${LOGS} or ${DATA} not writable by $(id -un); fix with: sudo chown -R comma:comma ${DATA}" >&2
+  LOGS="/tmp/fsd-hybrid-logs"
+  mkdir -p "${LOGS}"
+fi
 export PYTHONPATH="${ROOT}" PYTHONUNBUFFERED=1
 # Keep the 2 Hz live snapshot on tmpfs (no eMMC wear) when available
 if [ -z "${FSD_LIVE_STATE:-}" ] && [ -d /dev/shm ] && [ -w /dev/shm ]; then
@@ -43,7 +49,7 @@ supervise() {
 trap 'trap - TERM INT; kill 0; exit 0' TERM INT
 
 supervise monitor "${PY}" -m host.monitor_daemon --data-dir "${DATA}" --no-http --alive-ping ${FSD_MONITOR_ARGS:-} &
-supervise web_ui "${PY}" -m host.web_ui --data-dir "${DATA}" --port "${PORT}" &
+supervise web_ui "${PY}" -m host.web_ui --data-dir "${DATA}" --host "${HOST}" --port "${PORT}" &
 supervise video "${PY}" -m host.video_recorder --data-dir "${DATA}" ${FSD_VIDEO_ARGS:-} &
 
 while true; do
