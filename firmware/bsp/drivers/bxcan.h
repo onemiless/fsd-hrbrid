@@ -88,9 +88,11 @@ void process_can(uint8_t can_number) {
       // fsd-hybrid: every TX is an internal forward, so no generic TX receipt is mirrored
       // (the bridge mirrors a receipt only for frames it modified).
       if ((CANx->TSR & CAN_TSR_RQCP0) == CAN_TSR_RQCP0) {
-        // clear interrupt
-        // careful, this can also be cleared by requesting a transmission
-        CANx->TSR |= CAN_TSR_RQCP0;
+        if ((CANx->TSR & CAN_TSR_TXOK0) == CAN_TSR_TXOK0) {
+          fsd_bsp_can_tx_done_hook(bus_number);
+        }
+        // clear interrupt (direct W1C write for mailbox 0 only)
+        CANx->TSR = CAN_TSR_RQCP0;
       }
 
       if (can_pop(can_queues[bus_number], &to_send)) {
@@ -167,10 +169,22 @@ static void CAN3_TX_IRQ_Handler(void) { process_can(2); }
 static void CAN3_RX0_IRQ_Handler(void) { can_rx(2); }
 static void CAN3_SCE_IRQ_Handler(void) { can_sce(2); }
 
-void can_abort_hw_tx(uint8_t can_number) {
+bool can_abort_hw_tx(uint8_t can_number) {
   CAN_TypeDef *CANx = CANIF_FROM_CAN_NUM(can_number);
+  const uint32_t all_empty = CAN_TSR_TME0 | CAN_TSR_TME1 | CAN_TSR_TME2;
+  if ((CANx->TSR & all_empty) == all_empty) {
+    return true;
+  }
   // ABRQx are set-only; direct write leaves the rc_w1 status flags (RQCP/TXOK/ALST/TERR) alone
   CANx->TSR = CAN_TSR_ABRQ0 | CAN_TSR_ABRQ1 | CAN_TSR_ABRQ2;
+  // Bounded wait (~2 ms) confirming all three TX mailboxes released
+  for (uint32_t i = 0U; i < 200U; i++) {
+    if ((CANx->TSR & all_empty) == all_empty) {
+      return true;
+    }
+    delay(100);
+  }
+  return false;
 }
 
 bool can_init(uint8_t can_number) {

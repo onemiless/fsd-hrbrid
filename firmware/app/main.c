@@ -65,7 +65,12 @@ static bool hal_can_tx(const CANPacket_t *pkt, uint8_t bus) {
 }
 
 static void hal_can_abort_tx(void) {
-  can_abort_all_tx();
+  if (!can_abort_all_tx()) {
+    /* A controller did not confirm TX clear within the bounded wait: force incremental re-init */
+    g_can_ready = false;
+    g_can_reinit_pending = true;
+    g_can_reinit_next = 0U;
+  }
 }
 
 static bool hal_can_mirror(const CANPacket_t *pkt) {
@@ -144,6 +149,10 @@ static const FsdFwHal fw_hal = {
 
 void fsd_bsp_can_rx_hook(const CANPacket_t *pkt) {
   fsd_fw_on_can_rx(&g_fw, pkt, microsecond_timer_get());
+}
+
+void fsd_bsp_can_tx_done_hook(uint8_t bus_number) {
+  fsd_fw_on_can_tx_done(&g_fw, bus_number);
 }
 
 int comms_control_handler(ControlPacket_t *req, uint8_t *resp, uint8_t transport) {

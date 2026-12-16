@@ -64,7 +64,9 @@ typedef enum {
   FSD_GUARD_HIGH_G_WITHDRAW = 17U,/* Near ISO limit: smooth forced return */
   FSD_GUARD_NO_TX_REF = 18U,
   FSD_GUARD_LIMITER_FAULT = 19U,
-  FSD_GUARD_FORCE_RETURN = 20U    /* Intervention timeout latch */
+  FSD_GUARD_FORCE_RETURN = 20U,   /* Intervention timeout latch */
+  FSD_GUARD_FWD_TX_FAILED = 21U,  /* Forward TX enqueue failed -> dropped + FAULT_BYPASS */
+  FSD_GUARD_FWD_TX_ABORTED = 22U  /* In-flight forward TX canceled on relay drop */
 } FsdGuardReason;
 
 /*

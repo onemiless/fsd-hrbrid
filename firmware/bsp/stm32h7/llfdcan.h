@@ -6,31 +6,34 @@
 const uint32_t speeds[SPEEDS_ARRAY_SIZE] = {100U, 200U, 500U, 1000U, 1250U, 2500U, 5000U, 10000U};
 const uint32_t data_speeds[DATA_SPEEDS_ARRAY_SIZE] = {100U, 200U, 500U, 1000U, 1250U, 2500U, 5000U, 10000U, 20000U, 50000U};
 
-static bool fdcan_request_init(FDCAN_GlobalTypeDef *FDCANx) {
-  bool ret = true;
-  // Exit from sleep mode
+static bool fdcan_request_init_timeout(FDCAN_GlobalTypeDef *FDCANx, uint32_t max_ms) {
+  // Exit from sleep mode (bounded so a wedged clock cannot stall IWDG)
+  uint32_t timeout_counter = 0U;
   FDCANx->CCCR &= ~(FDCAN_CCCR_CSR);
-  while ((FDCANx->CCCR & FDCAN_CCCR_CSA) == FDCAN_CCCR_CSA);
+  while ((FDCANx->CCCR & FDCAN_CCCR_CSA) == FDCAN_CCCR_CSA) {
+    delay(10000);
+    timeout_counter++;
+    if (timeout_counter >= max_ms) {
+      return false;
+    }
+  }
 
   // Request init
-  uint32_t timeout_counter = 0U;
+  timeout_counter = 0U;
   FDCANx->CCCR |= FDCAN_CCCR_INIT;
   while ((FDCANx->CCCR & FDCAN_CCCR_INIT) == 0U) {
     // Delay for about 1ms
     delay(10000);
     timeout_counter++;
 
-    if (timeout_counter >= CAN_INIT_TIMEOUT_MS){
-      ret = false;
-      break;
+    if (timeout_counter >= max_ms) {
+      return false;
     }
   }
-  return ret;
+  return true;
 }
 
-static bool fdcan_exit_init(FDCAN_GlobalTypeDef *FDCANx) {
-  bool ret = true;
-
+static bool fdcan_exit_init_timeout(FDCAN_GlobalTypeDef *FDCANx, uint32_t max_ms) {
   FDCANx->CCCR &= ~(FDCAN_CCCR_INIT);
   uint32_t timeout_counter = 0U;
   while ((FDCANx->CCCR & FDCAN_CCCR_INIT) != 0U) {
@@ -38,12 +41,19 @@ static bool fdcan_exit_init(FDCAN_GlobalTypeDef *FDCANx) {
     delay(10000);
     timeout_counter++;
 
-    if (timeout_counter >= CAN_INIT_TIMEOUT_MS) {
-      ret = false;
-      break;
+    if (timeout_counter >= max_ms) {
+      return false;
     }
   }
-  return ret;
+  return true;
+}
+
+static bool fdcan_request_init(FDCAN_GlobalTypeDef *FDCANx) {
+  return fdcan_request_init_timeout(FDCANx, CAN_INIT_TIMEOUT_MS);
+}
+
+static bool fdcan_exit_init(FDCAN_GlobalTypeDef *FDCANx) {
+  return fdcan_exit_init_timeout(FDCANx, CAN_INIT_TIMEOUT_MS);
 }
 
 bool llcan_set_speed(FDCAN_GlobalTypeDef *FDCANx, uint32_t speed, uint32_t data_speed, bool non_iso, bool loopback, bool silent) {

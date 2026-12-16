@@ -166,10 +166,16 @@ typedef struct {
 
   uint32_t rx_overflow_cnt;
   uint32_t tx_overflow_cnt;
+  uint32_t tx_aborted_cnt;        /* Relay drops that canceled queued / in-mailbox TX */
   uint32_t can_rx_cnt[FSD_FW_BUS_CNT];
   uint32_t can_fwd_cnt[FSD_FW_BUS_CNT];
+  uint32_t can_tx_done_cnt[FSD_FW_BUS_CNT]; /* Hardware TX wire completions (bxCAN TXOK / FDCAN TFE) */
   uint32_t rx_rtr_cnt;            /* Remote frames: forwarded opaque, never decoded */
   uint32_t rx_bad_dlc_cnt;        /* Classic frames with DLC > 8: dropped */
+  bool x488_tx_inflight;          /* Queued 0x488 awaiting hardware TX completion */
+  FsdCanPacket x488_last_queued;
+  int32_t x488_last_orig_01deg;
+  uint8_t x488_last_ctrl_type;
 
   uint8_t pending_maint_req;      /* 0xD1 / 0xD8 accepted, executed by the next tick if still unlocked */
   uint8_t pending_dfu_mode;
@@ -214,6 +220,24 @@ static inline void fsd_fw_drop_relay(FsdFw *fw) {
   fw->relay_settled = false;
   fw->hal.set_relay(false);
   fw->hal.can_abort_tx();
+  fw->tx_aborted_cnt++;
+  if (fw->x488_tx_inflight) {
+    /* A queued 0x488 may have been canceled before reaching the wire: clear TX ref + record abort */
+    fw->x488_tx_inflight = false;
+    fw->ctx.last_tx_angle_valid = false;
+    fsd_hybrid_emit_steer_event(&fw->ctx, &fw->x488_last_queued, fw->x488_last_orig_01deg, FSD_BUS_DROP,
+                                false, fw->x488_last_ctrl_type, FSD_GUARD_FWD_TX_ABORTED);
+  }
+}
+
+/* Hardware TX completion hook: distinguishes confirmed wire TX from software enqueue */
+static inline void fsd_fw_on_can_tx_done(FsdFw *fw, uint8_t bus) {
+  if (bus < FSD_FW_BUS_CNT) {
+    fw->can_tx_done_cnt[bus]++;
+  }
+  if (bus == FSD_BUS_PARTY) {
+    fw->x488_tx_inflight = false;
+  }
 }
 
 /* Release the hardware relay the moment the FSM stops wanting it (never engages here) */
@@ -263,6 +287,9 @@ static inline void fsd_fw_on_can_rx(FsdFw *fw, const CANPacket_t *rx, uint32_t n
   CANPacket_t tx = *rx;
   bool modified = false;
   int dest = FSD_BUS_DROP;
+  bool is_x488 = false;
+  FsdCanPacket x488_pkt = {0};
+  int32_t x488_orig_01deg = 0;
 
   if ((rx->fd == 0U) && !rtr) {
     FsdCanPacket pkt = {0};
@@ -272,6 +299,11 @@ static inline void fsd_fw_on_can_rx(FsdFw *fw, const CANPacket_t *rx, uint32_t n
     pkt.extended = (uint8_t)rx->extended;
     pkt.ts_us = now_us;
     memcpy(pkt.data, rx->data, len);
+    is_x488 = (rx->extended == 0U) && (bus == FSD_BUS_AP_PARTY) &&
+              (rx->addr == FSD_CAN_ID_DAS_STEERING_CTRL) && (len == 4U);
+    if (is_x488) {
+      x488_orig_01deg = fsd_steering_phys_01deg(&pkt);
+    }
 
     /* Split relay: the OEM 0x488 must only ever appear on the AP side (our own TX is not received) */
     if (fw->relay_engaged && (rx->extended == 0U) && (bus == FSD_BUS_PARTY) &&
@@ -282,6 +314,9 @@ static inline void fsd_fw_on_can_rx(FsdFw *fw, const CANPacket_t *rx, uint32_t n
     dest = fsd_hybrid_process_rx_and_fwd(&fw->ctx, &pkt);
     memcpy(tx.data, pkt.data, len);
     modified = memcmp(tx.data, rx->data, len) != 0;
+    if (is_x488) {
+      x488_pkt = pkt;
+    }
   } else if (fsd_hybrid_want_relay_intercept(&fw->ctx)) {
     dest = (bus == FSD_BUS_PARTY)    ? (int)FSD_BUS_AP_PARTY
          : (bus == FSD_BUS_AP_PARTY) ? (int)FSD_BUS_PARTY
@@ -302,12 +337,23 @@ static inline void fsd_fw_on_can_rx(FsdFw *fw, const CANPacket_t *rx, uint32_t n
       if (bus < FSD_FW_BUS_CNT) {
         fw->can_fwd_cnt[bus]++;
       }
+      if (is_x488 && ((uint8_t)dest == FSD_BUS_PARTY)) {
+        fw->x488_tx_inflight = true;
+        fw->x488_last_queued = x488_pkt;
+        fw->x488_last_orig_01deg = x488_orig_01deg;
+        fw->x488_last_ctrl_type = fw->ctx.last_steer_ctrl.logical_ctrl_type;
+      }
     } else {
       fw->tx_overflow_cnt++;
       fw->ctx.last_tx_angle_valid = false;
       fsd_hybrid_enter_fault(&fw->ctx, FSD_FAULT_FWD_TX_FAILURE);
       fw->relay_isr_drop_cnt++;
       fsd_fw_drop_relay(fw);
+      if (is_x488) {
+        /* Emit explicit drop record so offline logs never mistake the pre-enqueue event for delivery */
+        fsd_hybrid_emit_steer_event(&fw->ctx, &x488_pkt, x488_orig_01deg, FSD_BUS_DROP, false,
+                                    fw->ctx.last_steer_ctrl.logical_ctrl_type, FSD_GUARD_FWD_TX_FAILED);
+      }
       dest = FSD_BUS_DROP;
     }
   } else {
@@ -315,6 +361,7 @@ static inline void fsd_fw_on_can_rx(FsdFw *fw, const CANPacket_t *rx, uint32_t n
   }
 
   fsd_fw_mirror(fw, rx);
+  /* Queued-for-TX mirror for modified frames (hardware wire completion tracked in can_tx_done_cnt) */
   if ((dest >= 0) && modified) {
     CANPacket_t receipt = tx;
     receipt.returned = 1U;

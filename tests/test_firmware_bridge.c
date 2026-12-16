@@ -772,6 +772,13 @@ static void test_forward_enqueue_failure_latches_bypass(void) {
   /* Only the raw RX frame is mirrored: zero modified-TX receipts for an unsent frame */
   ASSERT_EQ(hw.mirror_cnt - mirrors_before, 1U);
   ASSERT_EQ(hw.mirror_log[(hw.mirror_cnt - 1U) % MIRROR_LOG_CAP].returned, 0U);
+  /* Last steering event must explicitly record the enqueue drop (dest_bus == -1, FWD_TX_FAILED) */
+  FsdSteerEventV1 last_evt = {0};
+  while (fsd_steer_ring_pop(&fw.ctx.steer_ring, &last_evt)) {
+  }
+  ASSERT_EQ(last_evt.dest_bus, FSD_BUS_DROP);
+  ASSERT_EQ(last_evt.modified, 0U);
+  ASSERT_EQ(last_evt.guard_reason, FSD_GUARD_FWD_TX_FAILED);
 
   /* Latched: queue recovery does not re-arm while driving */
   hw.tx_fail = false;
@@ -780,6 +787,31 @@ static void test_forward_enqueue_failure_latches_bypass(void) {
   ASSERT_EQ(fw.ctx.state, HYBRID_STATE_FAULT_BYPASS);
   ASSERT_TRUE(!hw.relay);
   ASSERT_EQ(hw.tx_cnt, tx_before);
+
+  /* Also verify post-enqueue relay abort distinguishes in-flight abort from completed TX */
+  fw_reset(&fw, FSD_FW_HW_TYPE_TRES);
+  memset(&sim, 0, sizeof(sim));
+  fw_arm(&fw, &sim, 20.0f);
+  (void)fw_cycle(&fw, &sim, &CYC_IDLE_DRIVE);
+  ASSERT_TRUE(fw.x488_tx_inflight);
+  fsd_fw_on_can_tx_done(&fw, FSD_BUS_PARTY);
+  ASSERT_TRUE(!fw.x488_tx_inflight);
+  ASSERT_EQ(fw.can_tx_done_cnt[FSD_BUS_PARTY], 1U);
+
+  /* Queue another 0x488 without completing TX, then trigger an ISR fault -> FWD_TX_ABORTED */
+  (void)fw_cycle(&fw, &sim, &CYC_IDLE_DRIVE);
+  ASSERT_TRUE(fw.x488_tx_inflight);
+  while (fsd_steer_ring_pop(&fw.ctx.steer_ring, &last_evt)) {
+  }
+  sim.now_us += 20000U;
+  const FsdCanPacket epas_fault = make_0x370(0.0f, 0.0f, 0U, FSD_EAC_FAULT, 0U, false, true,
+                                             sim.cnt_370++ & 0x0FU, sim.now_us);
+  fw_rx(&fw, &epas_fault);
+  ASSERT_TRUE(!fw.x488_tx_inflight);
+  ASSERT_TRUE(!fw.ctx.last_tx_angle_valid);
+  ASSERT_TRUE(fsd_steer_ring_pop(&fw.ctx.steer_ring, &last_evt));
+  ASSERT_EQ(last_evt.dest_bus, FSD_BUS_DROP);
+  ASSERT_EQ(last_evt.guard_reason, FSD_GUARD_FWD_TX_ABORTED);
 }
 
 /* 8. Deferred 0xD1 / 0xD8 re-check the gate on the tick and cancel if driving evidence arrived */

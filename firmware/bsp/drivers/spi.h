@@ -39,7 +39,9 @@ static uint8_t spi_buf_ready[1];
 // ISR latency budget (all IRQs share one NVIC priority, so this delays CAN and the 10 Hz tick):
 // per CS edge at most one CRC32 over <= SPI_BUF_SIZE (4 KiB) request bytes, one endpoint
 // handler, and one CRC32 over the response. The CAN mirror read copies at most
-// SPI_CAN_READ_MAX_LEN bytes (<= 73 packets) per request; the host simply reads again.
+// SPI_CAN_READ_MAX_LEN bytes AND at most COMMS_CAN_READ_MAX_PKTS (64) packets per request
+// (even for 0-DLC 6-byte frames); the host simply reads again. Worst-case CAN ISR latency
+// under sustained SPI/USB load must still be measured on target hardware before M3.
 #define SPI_CAN_READ_MAX_LEN 1024U
 #define SPI_SLAVE_READY 0x3CU
 #define SPI_ACK 0xC3U

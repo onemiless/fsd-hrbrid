@@ -61,7 +61,9 @@ handler does not run again (no second telemetry pop, no second `0xD1` / `0xD8`).
 new request and keep it for its retries. A transfer with a bad CRC is dropped and counted.
 
 **Bounds.** `rx_len` must be ≥ 11 and ≤ 4096. One CAN mirror read (`0x01`) returns at most
-1024 data bytes, even if `rx_len` allows more; read again for the rest.
+1024 data bytes **and** at most 64 packets (`COMMS_CAN_READ_MAX_PKTS`, bounding even 0-DLC
+6-byte frames), even if `rx_len` allows more; read again for the rest. Worst-case CAN ISR
+latency under sustained SPI/USB traffic must be measured on target hardware before M3.
 
 USB and SPI keep separate per-transport state: the CAN mirror partial-record buffer (§3)
 and the `0xA0` telemetry staging buffer. Using both links at once never splices records.
@@ -91,8 +93,14 @@ bytes 6..  : payload, len = dlc_to_len[DLC] = {0..8,12,16,20,24,32,48,64}
 - Every received frame (bus 0, 1, 2) is mirrored as received (`returned = 0`), before
   any modification.
 - A frame that the firmware **modified** before forwarding (cooperative 0x488, M3+
-  only) is mirrored a second time as a TX receipt: `returned = 1`, `bus` = destination
-  bus, payload = the exact bytes sent. Unmodified forwards produce no receipt.
+  only) is mirrored a second time upon successful TX **enqueue** (`returned = 1`, `bus` =
+  destination bus, payload = exact bytes queued). This is a **queued-for-TX** record, not a
+  hardware wire-ACK confirmation. Unmodified forwards produce no receipt.
+- Hardware wire TX completion is tracked separately (`can_tx_done_cnt[]` via bxCAN `TXOK0` /
+  FDCAN empty-FIFO completion). If enqueue fails, `FSD_GUARD_FWD_TX_FAILED` (21, `dest_bus = -1`)
+  is emitted; if an in-flight `0x488` is canceled by a subsequent relay drop,
+  `FSD_GUARD_FWD_TX_ABORTED` (22, `dest_bus = -1`) is emitted so offline analysis distinguishes
+  queued, completed, aborted, and dropped frames.
 - The mirror queue never blocks CAN. On overflow, frames are dropped and counted in
   `FsdFwStatusV1.rx_overflow_cnt`.
 - Bus numbers are logical: `0` = vehicle party side (EPAS/DI/ESP), `1` = aux,

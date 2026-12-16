@@ -94,7 +94,11 @@ void process_can(uint8_t can_number) {
     FDCAN_GlobalTypeDef *FDCANx = CANIF_FROM_CAN_NUM(can_number);
     uint8_t bus_number = BUS_NUM_FROM_CAN_NUM(can_number);
 
+    const bool was_tfe = (FDCANx->IR & FDCAN_IR_TFE) != 0U;
     FDCANx->IR = FDCAN_IR_TFE; // Clear Tx FIFO Empty flag only (W1C)
+    if (was_tfe && (FDCANx->TXBRP == 0U)) {
+      fsd_bsp_can_tx_done_hook(bus_number);
+    }
 
     if ((FDCANx->TXFQS & FDCAN_TXFQS_TFQF) == 0U) {
       CANPacket_t to_send;
@@ -225,12 +229,25 @@ static void FDCAN2_IT1_IRQ_Handler(void) { process_can(1); }
 static void FDCAN3_IT0_IRQ_Handler(void) { can_rx(2);  }
 static void FDCAN3_IT1_IRQ_Handler(void) { process_can(2); }
 
-void can_abort_hw_tx(uint8_t can_number) {
+bool can_abort_hw_tx(uint8_t can_number) {
   FDCAN_GlobalTypeDef *FDCANx = CANIF_FROM_CAN_NUM(can_number);
   const uint32_t pending = FDCANx->TXBRP;
-  // Cancel every pending TX FIFO element; a frame already in arbitration/on the wire completes
-  FDCANx->TXBCR = 0xFFFFFFFFU;
+  if (pending == 0U) {
+    return true;
+  }
   can_health[can_number].total_tx_lost_cnt += (uint32_t)__builtin_popcount(pending);
+  // Bosch M_CAN §3.5.7 discourages TXBCR in Tx FIFO mode (TFQM=0): entering CCCR.INIT
+  // cleanly halts TX, clears TXBRP, and resets Tx FIFO indices. Exit INIT to keep RX
+  // active in physical bypass; on timeout keep INIT set so TX stays inhibited until re-init.
+  if (!fdcan_request_init_timeout(FDCANx, 2U)) {
+    return false;
+  }
+  FDCANx->IR = FDCAN_IR_TFE | FDCAN_IR_TC | FDCAN_IR_TCF;
+  if (!fdcan_exit_init_timeout(FDCANx, 2U)) {
+    FDCANx->CCCR |= FDCAN_CCCR_INIT;
+    return false;
+  }
+  return FDCANx->TXBRP == 0U;
 }
 
 bool can_init(uint8_t can_number) {

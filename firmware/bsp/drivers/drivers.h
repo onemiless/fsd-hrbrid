@@ -76,6 +76,8 @@ bool can_send_internal(const CANPacket_t *to_push, uint8_t bus_number);
 bool can_mirror_push(const CANPacket_t *pkt);
 // Single Modify-on-Forward hook called from the CAN RX ISR (firmware/app/main.c).
 void fsd_bsp_can_rx_hook(const CANPacket_t *pkt);
+// Hardware TX completion notification called from bxCAN TXOK0 / FDCAN TFE empty ISR.
+void fsd_bsp_can_tx_done_hook(uint8_t bus_number);
 bool is_speed_valid(uint32_t speed, const uint32_t *all_speeds, uint8_t len);
 
 // ******************** clock_source ********************

@@ -148,18 +148,22 @@ bool can_init_all(void) {
   return (ok_mask & CAN_REQUIRED_MASK) == CAN_REQUIRED_MASK;
 }
 
-// Per-driver (bxcan.h / fdcan.h): cancel whatever sits in the controller's TX mailboxes / buffers
-void can_abort_hw_tx(uint8_t can_number);
+// Per-driver (bxcan.h / fdcan.h): cancel whatever sits in the controller's TX mailboxes / FIFO
+bool can_abort_hw_tx(uint8_t can_number);
 
 // Relay release: no forward may reach a bus once the split closes. Clears every software TX
-// queue, then aborts the hardware mailboxes. A frame already on the wire cannot be recalled.
-void can_abort_all_tx(void) {
+// queue, then aborts the hardware TX state. Returns true only if every controller confirmed clear.
+bool can_abort_all_tx(void) {
+  bool all_ok = true;
   ENTER_CRITICAL();
   for (uint8_t i = 0U; i < PANDA_CAN_CNT; i++) {
     can_clear(can_queues[i]);
-    can_abort_hw_tx(i);
+    if (!can_abort_hw_tx(i)) {
+      all_ok = false;
+    }
   }
   EXIT_CRITICAL();
+  return all_ok;
 }
 
 void can_set_orientation(bool flipped) {

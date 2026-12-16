@@ -31,8 +31,31 @@ TRES_FLAGS := -mcpu=cortex-m7 -mfpu=fpv5-d16 -mfloat-abi=hard -DSTM32H7 -DSTM32H
 DOS_ELF  := $(BUILD)/fsd_hybrid_dos_f4.elf
 TRES_ELF := $(BUILD)/fsd_hybrid_tres_h7.elf
 
+# Track compile-time policy (FSD_ALLOW_M3_COOP) and signing key identity/hash as explicit
+# prerequisites so incremental builds (and `make -n`) never retain stale M3/old-key images.
+CONFIG_STAMP := $(BUILD)/.config.stamp
+CERT_STAMP   := $(BUILD)/.cert.stamp
+CERT_ABS     := $(abspath $(CERT))
+ifeq ($(filter clean,$(MAKECMDGOALS)),)
+_STAMPS := $(shell mkdir -p $(BUILD); \
+  printf 'FSD_ALLOW_M3_COOP=%s\n' '$(FSD_ALLOW_M3_COOP)' > $(CONFIG_STAMP).tmp; \
+  cmp -s $(CONFIG_STAMP).tmp $(CONFIG_STAMP) 2>/dev/null && rm -f $(CONFIG_STAMP).tmp || mv $(CONFIG_STAMP).tmp $(CONFIG_STAMP); \
+  if [ -f '$(CERT_ABS)' ]; then \
+    { printf 'CERT=%s\n' '$(CERT_ABS)'; sha256sum '$(CERT_ABS)'; } > $(CERT_STAMP).tmp; \
+    cmp -s $(CERT_STAMP).tmp $(CERT_STAMP) 2>/dev/null && rm -f $(CERT_STAMP).tmp || mv $(CERT_STAMP).tmp $(CERT_STAMP); \
+  fi)
+endif
+
 .PHONY: all clean
 all: $(DOS_ELF:.elf=.bin) $(TRES_ELF:.elf=.bin) $(DOS_ELF:.elf=.bin.signed) $(TRES_ELF:.elf=.bin.signed)
+
+$(CONFIG_STAMP):
+	@mkdir -p $(BUILD)
+	@printf 'FSD_ALLOW_M3_COOP=%s\n' '$(FSD_ALLOW_M3_COOP)' > $@
+
+$(CERT_STAMP): $(CERT)
+	@mkdir -p $(BUILD)
+	@{ printf 'CERT=%s\n' '$(CERT_ABS)'; sha256sum '$(CERT_ABS)'; } > $@
 
 # Fail on any undefined symbol or out-of-line __atomic_* libcall (atomics must lower inline)
 define link_and_check
@@ -42,10 +65,10 @@ define link_and_check
 	@if $(NM) $(1) | grep -q '__atomic_'; then echo "external __atomic_* call in $(1)"; exit 1; fi
 endef
 
-$(DOS_ELF): $(DEPS) bsp/stm32f4/startup_stm32f413xx.s bsp/stm32f4/stm32f4_flash.ld
+$(DOS_ELF): $(DEPS) $(CONFIG_STAMP) bsp/stm32f4/startup_stm32f413xx.s bsp/stm32f4/stm32f4_flash.ld
 	$(call link_and_check,$@,$(DOS_FLAGS),bsp/stm32f4/startup_stm32f413xx.s)
 
-$(TRES_ELF): $(DEPS) bsp/stm32h7/startup_stm32h7x5xx.s bsp/stm32h7/stm32h7x5_flash.ld
+$(TRES_ELF): $(DEPS) $(CONFIG_STAMP) bsp/stm32h7/startup_stm32h7x5xx.s bsp/stm32h7/stm32h7x5_flash.ld
 	$(call link_and_check,$@,$(TRES_FLAGS),bsp/stm32h7/startup_stm32h7x5xx.s)
 
 $(BUILD)/%.bin: $(BUILD)/%.elf
@@ -54,7 +77,7 @@ $(BUILD)/%.bin: $(BUILD)/%.elf
 
 # Panda bootstub layout (SETLEN): word 0 = total signed length (replaces the initial SP),
 # word 1 = Reset_Handler, "VERS" + u32(2) trailer, then a 128-byte RSA-1024 SHA-1 signature
-$(BUILD)/%.bin.signed: $(BUILD)/%.bin tools/sign.py $(CERT)
+$(BUILD)/%.bin.signed: $(BUILD)/%.bin tools/sign.py $(CERT) $(CERT_STAMP)
 	SETLEN=1 python3 tools/sign.py $< $@ $(CERT)
 
 clean:

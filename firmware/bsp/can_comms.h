@@ -47,8 +47,12 @@ typedef struct {
 
 static asm_buffer can_read_buffers[COMMS_TRANSPORT_CNT];
 
+/* Strict per-call packet cap so even 0-DLC (6-byte) frames bound ISR copy time */
+#define COMMS_CAN_READ_MAX_PKTS 64U
+
 int comms_can_read(uint8_t *data, uint32_t max_len, uint8_t transport) {
   uint32_t pos = 0U;
+  uint32_t pkts = 0U;
   if (transport >= COMMS_TRANSPORT_CNT) {
     return 0;
   }
@@ -64,9 +68,10 @@ int comms_can_read(uint8_t *data, uint32_t max_len, uint8_t transport) {
   }
 
   if (rb->ptr == 0U) {
-    // Fill rest of buffer with new data
+    // Fill rest of buffer with new data (bounded by both byte count and packet count)
     CANPacket_t can_packet;
-    while ((pos < max_len) && can_pop(&can_rx_q, &can_packet)) {
+    while ((pos < max_len) && (pkts < COMMS_CAN_READ_MAX_PKTS) && can_pop(&can_rx_q, &can_packet)) {
+      pkts++;
       uint32_t pckt_len = CANPACKET_HEAD_SIZE + dlc_to_len[can_packet.data_len_code];
       if ((pos + pckt_len) <= max_len) {
         (void)memcpy(&data[pos], (uint8_t*)&can_packet, pckt_len);
