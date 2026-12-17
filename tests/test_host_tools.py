@@ -638,6 +638,8 @@ class TestMonitorDaemon(unittest.TestCase):
                          clock_fn=clk, log=lambda m: None)
     d.connect()
     self.assertEqual(p.mirror_resets, 1)
+    health = mock.Mock(wraps=d.client.get_can_health)
+    d.client.get_can_health = health
     sdir = d.session.dir
     self.assertEqual(common.read_active_session(self.dir), sdir)
     for _ in range(30):
@@ -674,6 +676,9 @@ class TestMonitorDaemon(unittest.TestCase):
 
     live = json.loads(common.live_state_path(self.dir).read_text())
     self.assertEqual(live["status"]["hw_type"], 6)
+    self.assertEqual(health.call_args_list, [mock.call(0), mock.call(1), mock.call(2)] * 3)
+    self.assertEqual(live["can_health"], [protocol.parse_can_health(bytes(64))] * 3)
+    self.assertEqual([row["can_health"] for row in st], [live["can_health"]] * 3)
     self.assertEqual(len(live["telemetry"]), 5)
     self.assertEqual(live["can_summary"]["rx_total"], [21, 10, 11])  # live view counts every mirrored frame
 
@@ -814,6 +819,7 @@ class TestMonitorDaemon(unittest.TestCase):
     self.assertAlmostEqual(snap["snapshot_wall_s"], time.time(), delta=5)
     d.disconnect()
     snap = d.live.snapshot()
+    self.assertIsNone(snap["can_health"])
     self.assertEqual((snap["connected"], snap["status"], snap["telemetry"], snap["can_summary"]["messages"]),
                      (False, None, [], []))
     self.assertIsNotNone(snap["disconnected_at_mono_ns"])

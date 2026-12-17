@@ -7,8 +7,7 @@ uint32_t rx_buffer_overflow = 0;
 
 can_health_t can_health[PANDA_CAN_CNT] = {{0}, {0}, {0}};
 
-// fsd-hybrid: normal (ACKing, non-silent) mode on all buses from boot; set before can_init_all().
-bool can_silent = false;
+uint8_t can_silent_mask = CAN_SILENT_ALL_MASK;
 bool can_loopback = false;
 
 // ********************* instantiate queues *********************

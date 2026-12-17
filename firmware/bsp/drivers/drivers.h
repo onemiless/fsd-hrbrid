@@ -41,7 +41,10 @@ extern uint32_t rx_buffer_overflow;
 
 extern can_health_t can_health[PANDA_CAN_CNT];
 
-extern bool can_silent;
+#define CAN_SILENT_BUS_MASK(bus) (1U << (bus))
+#define CAN_SILENT_ALL_MASK (0x07U)
+#define CAN_SILENT_BUS1_MASK CAN_SILENT_BUS_MASK(1U)
+extern uint8_t can_silent_mask;
 extern bool can_loopback;
 
 // ******************* functions prototypes *********************

@@ -195,8 +195,10 @@ static FsdCanPacket fw_cycle(FsdFw *fw, TestBusSim *sim, const Cycle *c) {
   p = make_0x370(c->sas, c->torque, c->hands_on, c->eac, 0U, false, true, sim->cnt_370++ & 0x0FU, sim->now_us);
   fw_rx(fw, &p);
   p = make_0x2b9(90.0f, c->acc, 0U, -0.5f, 0.5f, sim->cnt_2b9++ & 0x07U, sim->now_us); fw_rx(fw, &p);
-  p = make_0x39b(c->ap, 0U, 0U, 0U, 0U, 80U, sim->cnt_39b++ & 0x0FU, sim->now_us);
-  if ((c->skip & SKIP_39B) == 0U) { fw_rx(fw, &p); }
+  if ((c->skip & SKIP_39B) == 0U) {
+    p = make_0x39b(c->ap, 0U, 0U, 0U, 0U, 80U, sim->cnt_39b++ & 0x0FU, sim->now_us);
+    fw_rx(fw, &p);
+  }
   p = make_0x488(c->fsd_angle, c->ctrl, true, 0U, sim->cnt_488++ & 0x0FU, sim->now_us);
   if ((c->skip & SKIP_488) == 0U) { fw_rx(fw, &p); }
   return p;
@@ -853,6 +855,29 @@ static void test_deferred_maintenance_recheck(void) {
   ASSERT_EQ(hw.dfu_calls + hw.reset_calls, 0U);
 }
 
+static void test_hw4_das_status_cadence(void) {
+  FsdFw fw;
+  TestBusSim sim = {0};
+  fw_reset(&fw, FSD_FW_HW_TYPE_DOS);
+  Cycle c = CYC_IDLE_DRIVE;
+  c.skip = SKIP_39B;
+  uint32_t next = 10000U;
+  for (int i = 1; i <= 100; i++) {
+    if (next <= sim.now_us + 20000U) {
+      const FsdCanPacket p = make_0x39b(c.ap, 0U, 0U, 0U, 0U, 80U, sim.cnt_39b++, next);
+      fw_rx(&fw, &p);
+      next += 510000U;
+    }
+    (void)fw_cycle(&fw, &sim, &c);
+    if ((i % 5) == 0) { fw_tick(&fw, &sim); }
+    if (sim.cnt_39b < 3U) { ASSERT_TRUE(!hw.relay); }
+  }
+  ASSERT_EQ(fw.ctx.state, HYBRID_STATE_PASSTHROUGH);
+  ASSERT_EQ(hw.relay, !FSD_PASSIVE_LISTEN_ONLY);
+  ASSERT_EQ(fw.relay_engaged, hw.relay);
+  if (FSD_PASSIVE_LISTEN_ONLY) { ASSERT_EQ(hw.tx_cnt, 0U); }
+}
+
 /* 9. Stale OEM-idle evidence (0x39B / 0x488 / 0x286) cannot unlock the gear == P branch */
 static void test_stale_oem_idle_evidence_locks_parked_branch(void) {
   const uint8_t skips[3] = {SKIP_39B, SKIP_488, SKIP_286};
@@ -868,7 +893,14 @@ static void test_stale_oem_idle_evidence_locks_parked_branch(void) {
 
     Cycle stale = CYC_PARKED;
     stale.skip = skips[k];
-    fw_run(&fw, &sim, &stale, 30); /* 600 ms > every coop_fresh_us, < 1 s RX timeout */
+    if (stale.skip == SKIP_39B) {
+      fw_run(&fw, &sim, &stale, 60); /* Exactly 1.2 s is still fresh */
+      g = fsd_hybrid_host_gate_ctx(&fw.ctx, sim.now_us);
+      ASSERT_TRUE(fsd_host_maintenance_unlocked(&g));
+      fw_run(&fw, &sim, &stale, 1);
+    } else {
+      fw_run(&fw, &sim, &stale, 30);
+    }
     g = fsd_hybrid_host_gate_ctx(&fw.ctx, sim.now_us);
     ASSERT_TRUE(g.gear_fresh && (g.gear == FSD_GEAR_P) && g.esp_b_fresh && g.standstill);
     ASSERT_TRUE(!fsd_host_maintenance_unlocked(&g));
@@ -1060,6 +1092,7 @@ static void test_per_transport_telemetry_staging(void) {
 }
 
 int main(void) {
+  test_hw4_das_status_cadence();
   test_can_wire_layout();
   test_default_m2_passthrough_bit_exact();
   test_m3_modify_on_forward_in_rx_hook();

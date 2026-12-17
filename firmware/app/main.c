@@ -45,6 +45,7 @@ static uint8_t prev_harness_status = HARNESS_STATUS_NC;
 static uint32_t host_fan_age_s = HOST_FAN_TIMEOUT_S;
 
 // Interception is prohibited (harness_ready = false) until CAN1 + CAN3 initialized cleanly
+static bool g_party_active = false;
 static bool g_can_ready = false;
 static bool g_can_reinit_pending = false;  // incremental re-init: one controller per 10 Hz tick
 static uint8_t g_can_reinit_next = 0U;
@@ -52,8 +53,38 @@ static uint8_t g_can_reinit_ok = 0U;
 
 // ***************************** HAL for the bridge *****************************
 
+static void request_can_reinit(void) {
+  g_can_ready = false;
+  g_can_reinit_pending = true;
+  g_can_reinit_next = 0U;
+}
+
+static bool set_party_mode(uint8_t silent_mask) {
+  can_silent_mask = silent_mask;
+  const bool ok0 = can_set_speed(CAN_NUM_FROM_BUS_NUM(0U));
+  const bool ok2 = can_set_speed(CAN_NUM_FROM_BUS_NUM(2U));
+  return ok0 && ok2;
+}
+
 static void hal_set_relay(bool intercept) {
-  set_intercept_relay(intercept, false);
+  if (intercept == g_party_active) {
+    set_intercept_relay(intercept, false);
+    return;
+  }
+  if (intercept && (harness.status != HARNESS_STATUS_NC) && set_party_mode(CAN_SILENT_BUS1_MASK)) {
+    g_party_active = true;
+    set_intercept_relay(true, false);
+    return;
+  }
+
+  set_intercept_relay(false, false);
+  g_party_active = false;
+  // A failed split may already have enabled one controller. Silence both before re-init.
+  if (!set_party_mode(CAN_SILENT_ALL_MASK) || intercept) {
+    g_fw.relay_engaged = false;
+    g_fw.can_ready = false;
+    request_can_reinit();
+  }
 }
 
 static bool hal_relay_driven(void) {
@@ -67,9 +98,7 @@ static bool hal_can_tx(const CANPacket_t *pkt, uint8_t bus) {
 static void hal_can_abort_tx(void) {
   if (!can_abort_all_tx()) {
     /* A controller did not confirm TX clear within the bounded wait: force incremental re-init */
-    g_can_ready = false;
-    g_can_reinit_pending = true;
-    g_can_reinit_next = 0U;
+    request_can_reinit();
   }
 }
 
@@ -223,9 +252,9 @@ static void tick_handler(void) {
     if (harness.status != prev_harness_status) {
       prev_harness_status = harness.status;
       fsd_fw_drop_relay(&g_fw);
-      g_can_ready = false;
-      g_can_reinit_pending = true;
-      g_can_reinit_next = 0U;
+      g_party_active = false;
+      can_silent_mask = CAN_SILENT_ALL_MASK;
+      request_can_reinit();
     }
     if (g_can_reinit_pending) {
       can_reinit_step();
@@ -300,7 +329,7 @@ int main(void) {
   // Bus 0 / 2 transceivers always on; bus 1 transceiver follows set_can_mode()
   current_board->enable_can_transceiver(1U, true);
   current_board->enable_can_transceiver(3U, true);
-  can_silent = false;  // 500 kbps normal (ACKing) mode on every bus
+  can_silent_mask = CAN_SILENT_ALL_MASK;
   prev_harness_status = harness.status;
   can_routing_init();
   g_can_ready = can_init_all();  // blocking is fine here: the IWDG is not running yet

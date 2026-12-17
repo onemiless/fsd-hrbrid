@@ -31,7 +31,15 @@
 #define FSD_ALLOW_M3_COOP 0
 #endif
 
+#ifndef FSD_PASSIVE_LISTEN_ONLY
+#define FSD_PASSIVE_LISTEN_ONLY 0
+#endif
+
+#if FSD_PASSIVE_LISTEN_ONLY
+#define FSD_FW_VERSION_STR "fsd-hybrid-m2a-listen"
+#else
 #define FSD_FW_VERSION_STR "fsd-hybrid-m2a"
+#endif
 #define FSD_FW_STATUS_MAGIC 0x4657U /* "FW" */
 #define FSD_FW_STATUS_VERSION 1U
 #define FSD_FW_CTRL_MAX_RESP 64U    /* Panda EP0 USBPACKET_MAX_SIZE */
@@ -397,7 +405,7 @@ static inline void fsd_fw_tick_10hz(FsdFw *fw, uint32_t now_us, uint8_t harness_
     fsd_fw_relay_malfunction(fw);
   }
 
-  const bool want = fsd_hybrid_want_relay_intercept(&fw->ctx);
+  const bool want = !FSD_PASSIVE_LISTEN_ONLY && fsd_hybrid_want_relay_intercept(&fw->ctx);
   if (want && !fw->relay_engaged) {
     fw->relay_engaged_ts_us = now_us;
     fw->relay_settled = false;

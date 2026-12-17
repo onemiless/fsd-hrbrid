@@ -24,7 +24,7 @@
 typedef enum {
   FSD_RX_SLOT_DAS_STEERING = 0U, /* 0x488 Bus 2, 50 Hz */
   FSD_RX_SLOT_DAS_CONTROL  = 1U, /* 0x2B9 Bus 2, 25 Hz */
-  FSD_RX_SLOT_DAS_STATUS   = 2U, /* 0x39B Bus 2, 10 Hz */
+  FSD_RX_SLOT_DAS_STATUS   = 2U, /* 0x39B Bus 2, 2 Hz */
   FSD_RX_SLOT_EPAS_STATUS  = 3U, /* 0x370 Bus 0, 100 Hz */
   FSD_RX_SLOT_DI_SPEED     = 4U, /* 0x257 Bus 0, 50 Hz */
   FSD_RX_SLOT_ESP_B        = 5U, /* 0x155 Bus 0, 50 Hz */
@@ -107,7 +107,7 @@ static inline void fsd_safety_init(FsdSafetyMonitor *mon) {
   } defs[FSD_RX_SLOT_COUNT] = {
     {FSD_CAN_ID_DAS_STEERING_CTRL, FSD_BUS_AP_PARTY, 4U, 15U, 1000000U, 100000U, 5U}, /* 50 Hz */
     {FSD_CAN_ID_DAS_CONTROL,       FSD_BUS_AP_PARTY, 8U,  7U, 1000000U, 200000U, 5U}, /* 25 Hz */
-    {FSD_CAN_ID_DAS_STATUS,        FSD_BUS_AP_PARTY, 8U, 15U, 1000000U, 500000U, 3U}, /* 10 Hz */
+    {FSD_CAN_ID_DAS_STATUS,        FSD_BUS_AP_PARTY, 8U, 15U, 2000000U, 1200000U, 3U}, /* 2 Hz */
     {FSD_CAN_ID_EPAS_SYS_STATUS,   FSD_BUS_PARTY,    8U, 15U, 1000000U,  50000U, 5U}, /* 100 Hz */
     {FSD_CAN_ID_DI_SPEED,          FSD_BUS_PARTY,    8U, 15U, 1000000U, 100000U, 5U}, /* 50 Hz */
     {FSD_CAN_ID_ESP_B,             FSD_BUS_PARTY,    8U, 15U, 1000000U, 100000U, 5U}, /* 50 Hz */

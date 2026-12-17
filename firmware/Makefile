@@ -9,6 +9,7 @@ ROOT    := $(abspath $(CURDIR)/..)
 BUILD   := build
 # M2a images are strictly pass-through: 0xA5 rejects any config with enabled != 0
 FSD_ALLOW_M3_COOP ?= 0
+FSD_PASSIVE_LISTEN_ONLY ?= 0
 # Bootstub signing key (RSA-1024 PEM). Default: Comma's public debug key, accepted only by
 # ALLOW_DEBUG bootstubs (dev bringup). Release builds: make CERT=/path/to/release/key
 CERT    ?= tools/certs/debug
@@ -18,7 +19,8 @@ DEPS    := $(shell find app bsp ../core -name '*.h') $(SRCS) Makefile
 # Panda build flags (unity build: main.c includes every driver), plus the repo root for core/
 COMMON  := -std=gnu11 -Os -g -mthumb -mlittle-endian -nostdlib -fno-builtin \
            -fsingle-precision-constant -Wall -Wextra -Wstrict-prototypes -Werror -fmax-errors=1 \
-           -I$(ROOT) -DFSD_ALLOW_M3_COOP=$(FSD_ALLOW_M3_COOP)
+           -I$(ROOT) -DFSD_ALLOW_M3_COOP=$(FSD_ALLOW_M3_COOP) \
+           -DFSD_PASSIVE_LISTEN_ONLY=$(FSD_PASSIVE_LISTEN_ONLY)
 LIBS    := -lm -lgcc
 
 DOS_FLAGS  := -mcpu=cortex-m4 -mfpu=fpv4-sp-d16 -mfloat-abi=hard -DSTM32F4 -DSTM32F413xx \
@@ -31,14 +33,14 @@ TRES_FLAGS := -mcpu=cortex-m7 -mfpu=fpv5-d16 -mfloat-abi=hard -DSTM32H7 -DSTM32H
 DOS_ELF  := $(BUILD)/fsd_hybrid_dos_f4.elf
 TRES_ELF := $(BUILD)/fsd_hybrid_tres_h7.elf
 
-# Track compile-time policy (FSD_ALLOW_M3_COOP) and signing key identity/hash as explicit
+# Track compile-time policy and signing key identity/hash as explicit
 # prerequisites so incremental builds (and `make -n`) never retain stale M3/old-key images.
 CONFIG_STAMP := $(BUILD)/.config.stamp
 CERT_STAMP   := $(BUILD)/.cert.stamp
 CERT_ABS     := $(abspath $(CERT))
 ifeq ($(filter clean,$(MAKECMDGOALS)),)
 _STAMPS := $(shell mkdir -p $(BUILD); \
-  printf 'FSD_ALLOW_M3_COOP=%s\n' '$(FSD_ALLOW_M3_COOP)' > $(CONFIG_STAMP).tmp; \
+  printf '%s\n' 'FSD_ALLOW_M3_COOP=$(FSD_ALLOW_M3_COOP)' 'FSD_PASSIVE_LISTEN_ONLY=$(FSD_PASSIVE_LISTEN_ONLY)' > $(CONFIG_STAMP).tmp; \
   cmp -s $(CONFIG_STAMP).tmp $(CONFIG_STAMP) 2>/dev/null && rm -f $(CONFIG_STAMP).tmp || mv $(CONFIG_STAMP).tmp $(CONFIG_STAMP); \
   if [ -f '$(CERT_ABS)' ]; then \
     { printf 'CERT=%s\n' '$(CERT_ABS)'; sha256sum '$(CERT_ABS)'; } > $(CERT_STAMP).tmp; \
@@ -51,7 +53,7 @@ all: $(DOS_ELF:.elf=.bin) $(TRES_ELF:.elf=.bin) $(DOS_ELF:.elf=.bin.signed) $(TR
 
 $(CONFIG_STAMP):
 	@mkdir -p $(BUILD)
-	@printf 'FSD_ALLOW_M3_COOP=%s\n' '$(FSD_ALLOW_M3_COOP)' > $@
+	@printf '%s\n' 'FSD_ALLOW_M3_COOP=$(FSD_ALLOW_M3_COOP)' 'FSD_PASSIVE_LISTEN_ONLY=$(FSD_PASSIVE_LISTEN_ONLY)' > $@
 
 $(CERT_STAMP): $(CERT)
 	@mkdir -p $(BUILD)

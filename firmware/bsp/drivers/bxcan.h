@@ -20,7 +20,7 @@ bool can_set_speed(uint8_t can_number) {
     CANx,
     bus_config[bus_number].can_speed,
     can_loopback,
-    (unsigned int)(can_silent) & (1U << can_number)
+    (can_silent_mask & CAN_SILENT_BUS_MASK(bus_number)) != 0U
   );
   return ret;
 }

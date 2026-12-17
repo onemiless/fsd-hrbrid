@@ -19,7 +19,7 @@
 #define FSD_CAN_ID_DAS_CONTROL        0x2B9U /* Bus 2: longitudinal accState, aebEvent, accel env (25 Hz) */
 #define FSD_CAN_ID_UI_WARNING         0x311U /* Bus 0: blinkers, buckle, doors (10 Hz) */
 #define FSD_CAN_ID_EPAS_SYS_STATUS    0x370U /* Bus 0: SAS, torsion torque, handsOn, eacStatus (100 Hz) */
-#define FSD_CAN_ID_DAS_STATUS         0x39BU /* Bus 2: autopilotState, ALC, handsOn, blindspot (10 Hz) */
+#define FSD_CAN_ID_DAS_STATUS         0x39BU /* Bus 2: autopilotState, ALC, handsOn, blindspot (2 Hz) */
 #define FSD_CAN_ID_DAS_STEERING_CTRL  0x488U /* Bus 2: steering angle request & ctrl type (50 Hz) */
 #define FSD_CAN_ID_DAS_REDUNDANT_BRK  0x489U /* 3-bit steering firmware marker on Bus 2 */
 

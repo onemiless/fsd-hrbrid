@@ -8,7 +8,7 @@ Per Panda connection it records <data-dir>/sessions/<YYYYMMDD_HHMMSS>/:
                       with tools/rlog_replay.py (classic standard-ID received frames only)
   telemetry.csv       10 Hz FsdTelemetryV1 (mono_ns, wall_ns, all fields)
   steer_events.csv    50 Hz FsdSteerEventV1 (mono_ns, wall_ns, all fields)
-  status.jsonl        2 Hz FsdFwStatusV1 snapshots
+  status.jsonl        2 Hz FsdFwStatusV1 and per-bus CAN health snapshots
   session.json        metadata + clock anchor
 The Panda never depends on this process: a crash, restart or unplug changes nothing on the CAN side.
 """
@@ -133,6 +133,7 @@ class LiveState:
     self.telemetry = deque(maxlen=LIVE_TELEM_S * 10)
     self.steer = deque(maxlen=LIVE_TELEM_S * 50)
     self.status = None
+    self.can_health = None
     self.info = {}
     self.connected = False
     self.disconnected_at_mono_ns = None
@@ -163,6 +164,7 @@ class LiveState:
     self.disconnected_at_mono_ns = mono_ns
     self.session = None
     self.status = None
+    self.can_health = None
     self.telemetry.clear()
     self.steer.clear()
     self.can = {}
@@ -177,6 +179,7 @@ class LiveState:
       mono, wall = time.monotonic_ns(), time.time_ns()
       return {"connected": self.connected, "stale": False, "info": dict(self.info), "session": self.session,
               "status": self.status if self.connected else None, "telemetry": telem, "steer_events": steer,
+              "can_health": self.can_health if self.connected else None,
               "errors": dict(self.errors), "can_summary": {"rx_total": list(self.can_total), "messages": can},
               "disconnected_at_mono_ns": self.disconnected_at_mono_ns, "mono_ns": mono, "wall_ns": wall,
               "snapshot_mono_ns": mono, "snapshot_wall_s": wall / 1e9}
@@ -342,10 +345,18 @@ class MonitorDaemon:
       except protocol.ProtocolError:
         self._record_error()
       else:
+        health = []
+        for bus in range(3):
+          try:
+            health.append(c.get_can_health(bus))
+          except protocol.ProtocolError:
+            self._record_error()
+            health.append(None)
         t = self.clock()
         with live.lock:
           live.status = dict(st, mono_ns=t[0], wall_ns=t[1])
-        self._session_call(self.session and self.session.add_status, t, st)
+          live.can_health = health
+        self._session_call(self.session and self.session.add_status, t, dict(st, can_health=health))
 
     if self.alive_ping and self._due("ping", now_s, PING_PERIOD_S):
       c.send_alive_ping()
