@@ -1952,6 +1952,13 @@ class TestCoopToggle(unittest.TestCase):
     self.assertEqual(lab(stale=True), "MODE --")
     self.assertEqual(lab(coop_control={"desired": True, "last_gate": 3}), "CFG ERROR")
     self.assertEqual(lab(status={"flags": 8}), "COOP ON")
+    bypass = protocol.describe_status(protocol.FW_STATUS.unpack(protocol.FW_STATUS.pack(
+      {"flags": 12, "harness_status": 2, "can_init_diag": 0x018B})))
+    self.assertEqual(lab(status=bypass), "BYPASS")
+    self.assertEqual(bypass["can_init_causes"], ["STARTUP"])
+    self.assertEqual(bypass["can_init_failed"], ["CAN3"])
+    self.assertIn("CAN NOT READY", su.build_view_model(dict(base, status=bypass), {})["steering_line"])
+    self.assertEqual(lab(status={"flags": 15, "state": 3}), "COOP ON")
     self.assertEqual(lab(coop_control={"desired": True}), "-> COOP (P)")
     self.assertEqual(lab(status={"flags": 8}, coop_control={"desired": False}), "-> PASS (P)")
     self.assertEqual(lab(info={"fw_version": "fsd-hybrid-m2a"}), "M2A LOCK")

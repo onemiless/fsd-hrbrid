@@ -50,7 +50,7 @@
 #if FSD_PASSIVE_LISTEN_ONLY
 #define FSD_FW_VERSION_STR "fsd-hybrid-m2a-listen"
 #elif FSD_ALLOW_M3_COOP
-#define FSD_FW_VERSION_STR "fsd-hybrid-m3.1"
+#define FSD_FW_VERSION_STR "fsd-hybrid-m3.2"
 #else
 #define FSD_FW_VERSION_STR "fsd-hybrid-m2a"
 #endif
@@ -156,7 +156,7 @@ typedef struct {
   uint16_t telem_overflow_cnt;    /* Low 16 bits (wrapping) */
   uint16_t steer_evt_overflow_cnt;/* Low 16 bits (wrapping) */
   uint16_t host_rejected_cnt;     /* Low 16 bits (wrapping) */
-  uint16_t reserved;
+  uint16_t can_init_diag;
   uint32_t can_rx_cnt[FSD_FW_BUS_CNT];
   uint32_t can_fwd_cnt[FSD_FW_BUS_CNT]; /* Indexed by source bus */
   uint32_t crc32;                 /* IEEE CRC32 over all preceding bytes */
@@ -180,6 +180,7 @@ typedef struct {
   uint32_t relay_isr_drop_cnt;    /* Relay released inside CAN RX (fault), not at the tick */
   uint32_t relay_malfunction_cnt;
 
+  uint16_t can_init_diag;          /* Last completed retry mask + sticky restart causes */
   bool can_ready;                 /* Required CAN controllers (CAN0 + CAN2) initialized */
   bool allow_m3_coop;             /* FSD_ALLOW_M3_COOP at build time; fixed after init */
   bool recent_host_ping;          /* 0xF3 seen this second; only feeds bootkick */
@@ -487,6 +488,7 @@ static inline FsdFwStatusV1 fsd_fw_build_status(FsdFw *fw, uint32_t now_us) {
   st.relay_driven = fw->hal.relay_driven() ? 1U : 0U;
   st.fault_mask = fw->ctx.fault_mask;
   st.flags = flags;
+  st.can_init_diag = fw->can_init_diag;
   st.voltage_mv = fw->voltage_mv;
   st.uptime_s = fw->uptime_s;
   st.rx_overflow_cnt = fw->rx_overflow_cnt;

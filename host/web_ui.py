@@ -176,6 +176,12 @@ def coop_view(live):
     label, kind = "CFG ERROR", "locked"
   elif desired is not None and desired != actual:
     label, kind = ("-> COOP (P)" if desired else "-> PASS (P)"), "pending"  # applied once parked
+  elif actual and st.get("state") in (0, 5):
+    label, kind = "BYPASS", "waiting"
+  elif actual and st.get("state") in (1, 2):
+    label, kind = "ARMING" if st["state"] == 1 else "READY", "waiting"
+  elif actual and st.get("state") == 4:
+    label, kind = "RETURN", "waiting"
   else:
     label, kind = ("COOP ON", "on") if actual else ("PASS ONLY", "off")
   return {"label": label, "kind": kind, "desired": desired, "actual": actual}
@@ -576,7 +582,7 @@ td,th{padding:2px 6px;border-bottom:1px solid #262626;text-align:left}th{color:v
 .muted{color:var(--muted)}#hint{color:var(--muted);font-size:12px}
 #ctl{display:flex;gap:8px;align-items:center;margin-top:6px}#ctl input{flex:1}
 body.stale main{opacity:.4;filter:grayscale(1)}
-#coop.on{background:#0d4a1a;border-color:var(--good)}#coop.pending{border-color:var(--warn);color:var(--warn)}#coop.locked{opacity:.6}
+#coop.on{background:#0d4a1a;border-color:var(--good)}#coop.waiting,#coop.pending{border-color:var(--warn);color:var(--warn)}#coop.locked{opacity:.6}
 </style></head><body>
 <header><h1>fsd-hybrid monitor</h1>
 <button id="mLive" class="on">Live</button><button id="mReplay">Session replay</button>
@@ -703,9 +709,12 @@ function renderBar(st,extra,ps){const b=[];if(!st){$("bar").innerHTML=(S.mode===
  b.push(badge("Mirror drops",st.rx_overflow_cnt,st.rx_overflow_cnt?"warn":""));$("bar").innerHTML=b.join("")+(extra||"")}
 function fmtDur(s){const h=Math.floor(s/3600),m=Math.floor(s%3600/60);return h?`${h}h${m}m`:`${m}m${s%60}s`}
 function steeringBadges(L){
+ const st=L.status;
  const d=L.steering_view;
  const tx=(L.can_health||[]).map(h=>h?.total_tx_lost_cnt??"-").join("/");
  let b=tx&&L.status.hw_type===6?badge("TX error/arb",tx):"";
+ if(!(st.flags&2))b+=badge("Bypass",st.harness_status?"CAN not ready":"No harness","warn");
+ if(st.can_init_diag)b+=badge("CAN retry",st.can_init_rounds_mod256+" / "+st.can_init_causes.join(",")+(st.can_init_failed.length?" / failed "+st.can_init_failed.join(","):""),"warn");
  if(!d)return b+badge("Steering","No fresh 0x488");
  b+=badge("Torque",d.torque_nm.toFixed(2)+" Nm")+badge("Offset",d.offset_deg==null?"DROP":d.offset_deg.toFixed(1)+" deg");
  b+=badge("Limit",d.limit)+badge("Hands",d.hands??"-")+badge("Guard",d.guard);

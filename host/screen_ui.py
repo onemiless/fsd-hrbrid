@@ -69,7 +69,7 @@ C_DARK_GREEN = (20, 83, 45, 255)
 C_DARK_AMBER = (120, 53, 15, 255)
 C_DARK_BLUE = (12, 74, 110, 255)
 
-COOP_COLORS = {"on": C_GREEN, "off": C_BLUE, "pending": C_AMBER, "locked": C_DIM, "unknown": C_DIM}
+COOP_COLORS = {"waiting": C_AMBER, "on": C_GREEN, "off": C_BLUE, "pending": C_AMBER, "locked": C_DIM, "unknown": C_DIM}
 
 STATE_STYLE = {
   "BOOT_BYPASS": (C_AMBER, C_DARK_AMBER),
@@ -355,7 +355,13 @@ def build_view_model(live, sys_info, brightness_pct=65, max_chart_pts=240):
   coop = web_ui.coop_view(live)
   decision = web_ui.steering_view(live)
   steering_line = f"PROTO {steer_proto}   |   PEDAL {pedal_str}"
-  if decision:
+  if connected and not stale and st and "harness_status" in st and not (flags & 2):
+    steering_line = "CAN NOT READY" if st.get("harness_status") else "NO HARNESS"
+    if st.get("can_init_diag"):
+      steering_line += f"  R{st['can_init_rounds_mod256']}"
+      if st["can_init_failed"]:
+        steering_line += "  FAIL " + " ".join(st["can_init_failed"])
+  elif decision:
     delta = decision["offset_deg"]
     offset = "DROP" if delta is None else f"{delta:+.1f}deg"
     guard = "DRIVER_OVERRIDE <2s" if decision["recent_takeover"] else decision["guard"]

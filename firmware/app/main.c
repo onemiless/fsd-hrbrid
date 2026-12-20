@@ -82,6 +82,7 @@ static void hal_set_relay(bool intercept) {
   // A failed split may already have enabled one controller. Silence both before re-init.
   if (!set_party_mode(CAN_SILENT_ALL_MASK) || intercept) {
     g_fw.relay_engaged = false;
+    g_fw.can_init_diag |= 0x10U;  // party mode switch failed
     g_fw.can_ready = false;
     request_can_reinit();
   }
@@ -97,6 +98,7 @@ static bool hal_can_tx(const CANPacket_t *pkt, uint8_t bus) {
 
 static void hal_can_abort_tx(void) {
   if (!can_abort_all_tx()) {
+    g_fw.can_init_diag |= 0x20U;
     /* A controller did not confirm TX clear within the bounded wait: force incremental re-init */
     request_can_reinit();
   }
@@ -230,6 +232,9 @@ static void can_reinit_step(void) {
   g_can_reinit_next++;
   if (g_can_reinit_next >= PANDA_CAN_CNT) {
     g_can_reinit_next = 0U;
+    // Publish only completed rounds. Keep the failure history through a later recovery.
+    const uint8_t rounds = (uint8_t)((g_fw.can_init_diag >> 8U) + 1U);
+    g_fw.can_init_diag = ((uint16_t)rounds << 8U) | (g_fw.can_init_diag & 0xF0U) | 8U | g_can_reinit_ok;
     g_can_ready = (g_can_reinit_ok & CAN_REQUIRED_MASK) == CAN_REQUIRED_MASK;
     g_can_reinit_pending = !g_can_ready;
   }
@@ -250,6 +255,7 @@ static void tick_handler(void) {
     // Harness (re)plugged / flipped: physical bypass first, then re-init CAN routing one
     // controller per tick. Interception stays prohibited until CAN1 + CAN3 are back.
     if (harness.status != prev_harness_status) {
+      g_fw.can_init_diag |= 0x40U;
       prev_harness_status = harness.status;
       fsd_fw_drop_relay(&g_fw);
       g_party_active = false;
@@ -334,6 +340,7 @@ int main(void) {
   can_routing_init();
   g_can_ready = can_init_all();  // blocking is fine here: the IWDG is not running yet
   g_can_reinit_pending = !g_can_ready;
+  if (!g_can_ready) { g_fw.can_init_diag |= 0x80U; }
 
   // software watchdog on the tick loop (fault bit only); the IWDG below does the reset
   simple_watchdog_init(FAULT_TICK_LOOP_WATCHDOG, (3U * 1000000U / FSD_FW_TICKS_PER_S));

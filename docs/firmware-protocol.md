@@ -168,7 +168,7 @@ bytes 6..  : payload, len = dlc_to_len[DLC] = {0..8,12,16,20,24,32,48,64}
 | 28 | u16 | telem_overflow_cnt (low 16 bits, wraps) |
 | 30 | u16 | steer_evt_overflow_cnt (low 16 bits, wraps) |
 | 32 | u16 | host_rejected_cnt (low 16 bits, wraps) |
-| 34 | u16 | reserved (0) |
+| 34 | u16 | M3.2 can_init_diag: bits 0..2 last complete retry success mask (physical CAN1..3), bit 3 mask valid, sticky bits 4..7 mode switch failure / TX abort timeout / harness change / initial CAN failure, high byte completed retry rounds mod 256. Earlier firmware returns 0. |
 | 36 | u32[3] | can_rx_cnt per bus |
 | 48 | u32[3] | can_fwd_cnt per **source** bus |
 | 60 | u32 | crc32 over `[0..59]` |

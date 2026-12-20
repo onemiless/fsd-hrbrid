@@ -941,6 +941,7 @@ static void test_can_not_ready_blocks_interception(void) {
   TestBusSim sim = {0};
   uint8_t resp[FSD_FW_CTRL_MAX_RESP];
   fw_reset(&fw, FSD_FW_HW_TYPE_DOS);
+  fw.can_init_diag = 0x018BU;
   for (int i = 0; i < 40; i++) {
     (void)fw_cycle(&fw, &sim, &CYC_IDLE_DRIVE);
     if ((i % 5) == 4) {
@@ -954,6 +955,7 @@ static void test_can_not_ready_blocks_interception(void) {
   FsdFwStatusV1 st;
   memcpy(&st, resp, sizeof(st));
   ASSERT_TRUE((st.flags & FSD_FW_FLAG_HARNESS_READY) == 0U);
+  ASSERT_EQ(st.can_init_diag, 0x018BU);
   /* CAN comes up: arming proceeds normally */
   fw_arm(&fw, &sim, 20.0f);
 }
@@ -1098,7 +1100,7 @@ static void test_m3_default_boot_parked_toggle(void) {
   if (FSD_PASSIVE_LISTEN_ONLY) {
     ASSERT_EQ(strcmp(FSD_FW_VERSION_STR, "fsd-hybrid-m2a-listen"), 0);
   } else if (FSD_ALLOW_M3_COOP) {
-    ASSERT_EQ(strcmp(FSD_FW_VERSION_STR, "fsd-hybrid-m3.1"), 0);
+    ASSERT_EQ(strcmp(FSD_FW_VERSION_STR, "fsd-hybrid-m3.2"), 0);
   } else {
     ASSERT_EQ(strcmp(FSD_FW_VERSION_STR, "fsd-hybrid-m2a"), 0);
   }

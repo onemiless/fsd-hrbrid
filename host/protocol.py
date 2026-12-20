@@ -65,7 +65,7 @@ def _f(*names):
 FW_STATUS = Record("FsdFwStatusV1", "<HBBBBBBIHHIIIHHHH3I3II",
                    _f("magic", "version", "hw_type", "state", "steer_proto", "harness_status", "relay_driven",
                       "fault_mask", "flags", "voltage_mv", "uptime_s", "rx_overflow_cnt", "tx_overflow_cnt",
-                      "telem_overflow_cnt", "steer_evt_overflow_cnt", "host_rejected_cnt", "reserved")
+                      "telem_overflow_cnt", "steer_evt_overflow_cnt", "host_rejected_cnt", "can_init_diag")
                    + [("can_rx_cnt", 3), ("can_fwd_cnt", 3), ("crc32", 1)],
                    magic=0x4657, version=1, size=64)
 
@@ -222,7 +222,10 @@ def bit_names(mask, table):
 
 def describe_status(st):
   """FsdFwStatusV1 dict plus decoded names (JSON-ready)."""
-  return dict(st, state_name=STATE_NAMES.get(st["state"], str(st["state"])),
+  diag = st.get("can_init_diag", 0)
+  return dict(st, can_init_failed=bit_names(~diag, {0: "CAN1", 1: "CAN2", 2: "CAN3"}) if diag & 8 else [],
+              can_init_causes=bit_names(diag, {4: "MODE", 5: "TX_ABORT", 6: "HARNESS_CHANGE", 7: "STARTUP"}),
+              can_init_rounds_mod256=diag >> 8, state_name=STATE_NAMES.get(st["state"], str(st["state"])),
               hw_name=HW_TYPE_NAMES.get(st["hw_type"], str(st["hw_type"])),
               steer_proto_name=STEER_PROTO_NAMES.get(st["steer_proto"], str(st["steer_proto"])),
               harness_name=HARNESS_NAMES.get(st["harness_status"], str(st["harness_status"])),
