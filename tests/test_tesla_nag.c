@@ -383,8 +383,10 @@ static void test_sl_smooth_correction_and_continuity(void) {
     uint16_t prev_raw = sources[sc];
     bool have_prev = false;
     uint8_t prev_phase = FSD_SL_IDLE;
+    bool expect_first_refr = false;
     bool saw_corr_ramp = false;
-    bool saw_rampout_to_refr = false;
+    bool saw_first_refr = false;
+    bool saw_refr_walk = false;
     int max_step_all_injected = 0;
 
     for (int i = 0; i < 6000; i++) {
@@ -405,9 +407,17 @@ static void test_sl_smooth_correction_and_continuity(void) {
               (cur != (uint16_t)st.sl_corr_raw)) {
             saw_corr_ramp = true;
           }
+          if (expect_first_refr) {
+            /* First REFRACTORY frame after final RAMP_OUT frame: exact handoff (constant source_raw). */
+            ASSERT_EQ(diff, 0);
+            saw_first_refr = true;
+            expect_first_refr = false;
+          } else if ((prev_phase == FSD_SL_REFRACTORY) && (st.sl_phase == FSD_SL_REFRACTORY)) {
+            ASSERT_TRUE(diff <= FSD_SL_CARRIER_STEP_MAX);
+            saw_refr_walk = true;
+          }
           if ((prev_phase == FSD_SL_RAMP_OUT) && (st.sl_phase == FSD_SL_REFRACTORY)) {
-            saw_rampout_to_refr = true;
-            ASSERT_TRUE(diff <= 20); /* smooth handoff into REFRACTORY even for non-deadband source */
+            expect_first_refr = true;
           }
         }
         prev_raw = cur;
@@ -417,7 +427,8 @@ static void test_sl_smooth_correction_and_continuity(void) {
       ts += dt;
     }
     ASSERT_TRUE(saw_corr_ramp);
-    ASSERT_TRUE(saw_rampout_to_refr);
+    ASSERT_TRUE(saw_first_refr);
+    ASSERT_TRUE(saw_refr_walk);
     /* Every consecutive injected frame across WAIT/RAMP_IN/INTERACT/RAMP_OUT/REFRACTORY is smooth */
     ASSERT_TRUE(max_step_all_injected < 25);
   }
