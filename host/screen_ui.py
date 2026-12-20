@@ -507,7 +507,7 @@ def compute_layout(width, height):
 
 
 def toggle_coop(data_dir, vm, log=print):
-  """MODE tap: persist the opposite of the effective desired mode for monitor_daemon (applied when parked).
+  """MODE tap: persist the opposite of the effective desired mode for monitor_daemon.
   Returns the new desired value, or None when the firmware is an M2a image."""
   if vm["coop_kind"] in ("locked", "unknown"):
     log(f"screen_ui: coop toggle ignored: {vm['coop_label']}")
@@ -545,9 +545,9 @@ def nag_button_state(vm, short, mode):
   if vm["nag_locked"]:
     return nag.get("lock_label") or "M2A LOCK", C_DIM
   if nag["pending"] and nag["desired"] == mode:
-    return f"->{short}(P)", C_AMBER
+    return f"{short} SYNC", C_AMBER
   if nag["pending"] and nag["actual"] == mode and nag["desired"] == "off":
-    return f"{short}->OFF(P)", C_AMBER
+    return f"{short} OFF…", C_AMBER
   if nag["actual"] == mode:
     return f"{short} ON", C_GREEN
   return f"{short} OFF", C_BLUE

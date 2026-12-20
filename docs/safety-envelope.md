@@ -35,13 +35,23 @@
    - Dual speed check trips above 2.0 m/s. ESP supplies speed magnitude. Compare DI magnitude only with fresh checksum-valid R, or while still rolling backwards for at most one second after a verified R to D transition with fresh D. Otherwise DI stays signed. Reverse gear or backward travel blocks cooperative angle changes.
 5. **Host isolation**:
    - C3 Snapdragon 845 crash, reboot, hang, or SPI/USB flooding never triggers `FAULT_BYPASS` and never delays CAN forwarding.
-   - Driving-time host writes (CAN TX, mode changes, reset, DFU, Flash config) are unconditionally rejected by `core/host_gate.h`.
+   - Route 1 always rejects CAN TX and safety mode changes. Full config writes require fresh maintenance evidence.
+   - The MCU rejects reset and DFU during active coop and its return. It rechecks at the next tick.
+     Other states allow reset even at speed. Reset can interrupt forwarding, so flash only on the bench or while parked.
+   - M3 accepts runtime mode selections at any time. Enabling coop leaves entry guards intact.
+     Disabling it during intervention starts `COOP_RETURNING` with the last transmitted angle as reference.
+     The ISO 11270 angle and rate checks remain in force. Emergency exits still take priority.
+     Once disabled, coop cannot resume on reapplication of torque or enter from pass-through.
 
 ## 3b. Tesla hands-on nag (`TeslaKillNag` / `TeslaSLNag`, `core/tesla_nag.h`)
 
-- 100% MCU-side; no host CAN TX or heartbeat dependence. The host (Web / C3) only picks a
-  mutually exclusive mode (`off` / `kill` / `sl`) through the same parked-only `0xA3`/`0xA4`/`0xA5`
-  config path as `coop_control`. Default at boot is `FSD_NAG_MODE_OFF`.
+- The MCU runs the selected mode independently of host traffic. Boot defaults to `FSD_NAG_MODE_OFF`.
+  Runtime selection via `0xA6` preserves validated DAS and speed timestamps. SL still requires
+  300 ms of confirmed motion. An idle or paused mode switches immediately.
+- When leaving an injecting SL phase, the forwarded torque follows a 320 ms smoothstep from
+  the last output to the live source. One unmodified frame ends the release before the next mode.
+  A new request updates the destination without restarting the release. All injection guards
+  below still apply. Loss of eligibility stops injection immediately.
 - **Only the forwarded Bus 0 → Bus 2 copy of `0x370` (`EPAS3S_sysStatus`) is ever rewritten**, and
   only after `fsd_hybrid_on_rx()` has consumed the untouched real `0x370`. Safety, `coop_steering`
   and `ctx->last_epas` always see the genuine driver torque, never the synthetic nag bias.
@@ -50,7 +60,7 @@
 - Injection gates (all must hold, else the copy is forwarded bit-exact): real `handsOnLevel == 0`,
   `0x39B` fresh within 1.5 s (HW4 is 2 Hz) with `DAS_autopilotState` active, and
   `DAS_handsOnRequired ∈ {2, 3, 4}`. SL additionally pauses at standstill / stale speed.
-- M2a pass-through images (`FSD_ALLOW_M3_COOP == 0`) reject any `nag_mode != 0` commit with
+- M2a pass-through images (`FSD_ALLOW_M3_COOP == 0`) reject any `nag_mode != 0` commit or runtime selection with
   `DISABLED_IN_ROUTE1`, exactly like `enabled != 0`.
 
 ## 4. Failure Modes & Mitigations (FMEA)
@@ -62,5 +72,5 @@
 | Speed sensor divergence (`DI` vs `ESP`) | Speed difference over 2.0 m/s (see dual speed check above) | Immediate `FAULT_BYPASS` (relay closed to OEM direct) |
 | Sudden large `θ_fsd` jump during `COOP_ACTIVE` | `steer_angle_cmd_checks_vm` + `MAX_ANGLE_RATE = 5°/20ms` | Output clamped & anti-windup applied; if base OEM frame itself exits active state -> immediate `PASSTHROUGH` |
 | FSD computer rejects `internalSAS` vs `θ_fsd` delta (M3 empirical check) | `DAS_autopilotState` transitions to `8/9` (`ABORTING`/`ABORTED`) | `hybrid_fsm` immediately exits `COOP_ACTIVE` -> `PASSTHROUGH`; 845 `fsd-monitor` logs full trace for M4 analysis |
-| 845 attempts `pandad` hijack or CAN injection while driving | `core/host_gate.h` driving lock | Command rejected with `HOST_ERR_LOCKED_DRIVING`, counter incremented in telemetry, Panda unaffected |
+| 845 attempts `pandad` hijack or CAN injection while driving | `core/host_gate.h` permanent block | Command rejected with `FSD_HOST_ERR_DISABLED_IN_ROUTE1`, counter incremented in telemetry, Panda unaffected |
 | 845 stops draining SPI/USB telemetry buffer | Ring buffer full check | Oldest/new host telemetry dropped silently, `host_rx_overflow++`, CAN forwarding unaffected |

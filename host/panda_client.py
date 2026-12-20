@@ -96,6 +96,8 @@ def _load_libusb():
     "libusb_get_device_descriptor": (c_int, [vp, u8p]),
     "libusb_open": (c_int, [vp, ctypes.POINTER(vp)]),
     "libusb_get_string_descriptor_ascii": (c_int, [vp, ctypes.c_uint8, u8p, c_int]),
+    "libusb_get_device": (vp, [vp]),
+    "libusb_get_port_numbers": (c_int, [vp, ctypes.POINTER(ctypes.c_uint8), c_int]),
     "libusb_get_bus_number": (ctypes.c_uint8, [vp]),
     "libusb_get_device_address": (ctypes.c_uint8, [vp]),
     "libusb_get_port_number": (ctypes.c_uint8, [vp]),
@@ -116,36 +118,28 @@ def _load_libusb():
 USB_DEVICE_DESC = struct.Struct("<BBHBBBBHHHBBBB")  # struct libusb_device_descriptor (18 B)
 
 
-class LibUsbTransport:
-  """One Panda on USB. Enumerates every VID 0x3801 device with an allowed PID and picks it by MCU UID
-  (the USB iSerialNumber string, which the app and the stock bootstub both build from UID_BASE)."""
+class UsbInterface:
+  """Claim USB interface zero on one matching device, rejecting ambiguous selections."""
 
-  kind = "usb"
-
-  def __init__(self, pids=(APP_PID, BOOTSTUB_PID), uid=None, timeout_ms=500):
+  def __init__(self, vid, pids, uid=None):
     self.lib = _load_libusb()
-    self.timeout_ms = timeout_ms
     self.ctx = ctypes.c_void_p()
     if self.lib.libusb_init(ctypes.byref(self.ctx)) != 0:
       raise TransportError("libusb_init failed")
     self.h = None
     try:
-      self._open(pids, uid)
+      self._open(vid, pids, uid)
       self.lib.libusb_set_auto_detach_kernel_driver(self.h, 1)
       r = self.lib.libusb_claim_interface(self.h, 0)
       if r < 0:
         raise TransportError(f"libusb_claim_interface failed ({r}) on {self.location}; "
                              "is another process using the Panda?")
       self.claimed = True
-      hw = self.control_in(0xC1, 0, 0, 1)
-      if len(hw) != 1 or hw[0] not in SUPPORTED_HW:
-        raise TransportError(f"USB device {self.location} reports hw_type {hw.hex()}, not a Dos/Tres Panda")
-      self.hw_type = hw[0]
     except BaseException:
       self.close()
       raise
 
-  def _open(self, pids, uid):
+  def _open(self, vendor, pids, uid):
     lib = self.lib
     lst = ctypes.POINTER(ctypes.c_void_p)()
     n = lib.libusb_get_device_list(self.ctx, ctypes.byref(lst))
@@ -161,7 +155,7 @@ class LibUsbTransport:
           continue
         f = USB_DEVICE_DESC.unpack(desc.raw)
         vid, pid, iserial = f[7], f[8], f[12]
-        if vid != VID or pid not in pids:
+        if vid != vendor or pid not in pids:
           continue
         loc = (f"bus {lib.libusb_get_bus_number(dev)} addr {lib.libusb_get_device_address(dev)} "
                f"port {lib.libusb_get_port_number(dev)} PID {pid:#06x}")
@@ -180,12 +174,12 @@ class LibUsbTransport:
       for _, (h, _, _) in cands:
         lib.libusb_close(h)
       raise TransportError(
-        f"USB Panda(s) detected but inaccessible (busy/permission): {', '.join(inaccessible)}; "
+        f"USB device(s) detected but inaccessible (busy/permission): {', '.join(inaccessible)}; "
         f"refusing to pick another device or fall back to SPI"
       )
     picked = None
     try:
-      picked = choose(cands, uid, f"USB Panda (VID {VID:#06x}, PID {'/'.join(f'{p:#06x}' for p in pids)})")
+      picked = choose(cands, uid, f"USB device (VID {vendor:#06x}, PID {'/'.join(f'{p:#06x}' for p in pids)})")
     finally:
       for _, (h, _, _) in cands:
         if picked is None or h != picked[0]:
@@ -193,6 +187,44 @@ class LibUsbTransport:
     self.h, self.pid, self.location = picked
     serial = next(s for s, c in cands if c is picked)
     self.uid = bytes.fromhex(serial) if len(serial) == 24 and all(c in "0123456789abcdef" for c in serial) else None
+
+  def usb_path(self):
+    """Stable bus and hub port chain across a USB reset (device addresses change)."""
+    dev = self.lib.libusb_get_device(self.h)
+    ports = (ctypes.c_uint8 * 8)()
+    n = self.lib.libusb_get_port_numbers(dev, ports, len(ports))
+    if n <= 0:
+      raise TransportError("cannot identify the USB port chain")
+    return self.lib.libusb_get_bus_number(dev), bytes(ports[:n])
+
+  def close(self):
+    if self.h:
+      if getattr(self, "claimed", False):
+        self.lib.libusb_release_interface(self.h, 0)
+      self.lib.libusb_close(self.h)
+      self.h = None
+    if self.ctx:
+      self.lib.libusb_exit(self.ctx)
+      self.ctx = None
+
+
+class LibUsbTransport(UsbInterface):
+  """One Panda on USB. Enumerates every VID 0x3801 device with an allowed PID and picks it by MCU UID
+  (the USB iSerialNumber string, which the app and the stock bootstub both build from UID_BASE)."""
+
+  kind = "usb"
+
+  def __init__(self, pids=(APP_PID, BOOTSTUB_PID), uid=None, timeout_ms=500):
+    super().__init__(VID, pids, uid)
+    self.timeout_ms = timeout_ms
+    try:
+      hw = self.control_in(0xC1, 0, 0, 1)
+      if len(hw) != 1 or hw[0] not in SUPPORTED_HW:
+        raise TransportError(f"USB device {self.location} reports hw_type {hw.hex()}, not a Dos/Tres Panda")
+      self.hw_type = hw[0]
+    except BaseException:
+      self.close()
+      raise
 
   @property
   def bootstub(self):
@@ -230,16 +262,6 @@ class LibUsbTransport:
     r = self.lib.libusb_bulk_transfer(self.h, EP2_OUT, buf, len(data), ctypes.byref(got), timeout_ms)
     if r < 0 or got.value != len(data):
       raise TransportError(f"USB EP2 bulk OUT failed ({r}, {got.value}/{len(data)} B)")
-
-  def close(self):
-    if self.h:
-      if getattr(self, "claimed", False):
-        self.lib.libusb_release_interface(self.h, 0)
-      self.lib.libusb_close(self.h)
-      self.h = None
-    if self.ctx:
-      self.lib.libusb_exit(self.ctx)
-      self.ctx = None
 
 
 # ------------------------------------------------------------------ SPI (spidev ioctl)
@@ -390,6 +412,15 @@ class MockPanda:
     self.mode = mode
     self.pending_disconnect = True
 
+  def _apply_config(self, cfg):
+    stage = protocol.CONFIG.pack(cfg)
+    self.config, self.cfg_stage = stage, bytearray(stage)
+    flags = self.status["flags"] & ~((1 << 3) | (1 << 8) | (1 << 9))
+    flags |= (1 << 3) if cfg["enabled"] else 0
+    flags |= {1: (1 << 8), 2: (1 << 9)}.get(cfg["nag_mode"], 0)
+    self.status["flags"] = flags
+    return b"\x00"
+
   def control(self, t, req, value, index):
     self.requests.append((self.mode, req, value, index))
     if self.mode == "bootstub":  # flasher.h: prog_ptr is copied into resp[8:12] before the switch
@@ -449,12 +480,20 @@ class MockPanda:
         return b"\x03"
       if cfg["nag_mode"] not in (0, 1, 2) or list(cfg["nag_reserved"]) != [0, 0, 0]:
         return b"\x03"
-      self.config, self.cfg_stage = stage, bytearray(stage)
-      flags = self.status["flags"] & ~((1 << 3) | (1 << 8) | (1 << 9))
-      flags |= (1 << 3) if cfg["enabled"] else 0
-      flags |= {1: (1 << 8), 2: (1 << 9)}.get(cfg["nag_mode"], 0)
-      self.status["flags"] = flags
-      return b"\x00"
+      return self._apply_config(cfg)
+    if req == 0xA6:
+      if value not in (0, 1, 0xFF) or index not in (0, 1, 2, 0xFF):
+        return b"\x03"
+      if not self.allow_m3_coop and (value == 1 or index in (1, 2)):
+        return b"\x02"
+      cfg = protocol.CONFIG.unpack(self.config)
+      if value != 0xFF:
+        cfg["enabled"] = value
+        if value == 0 and self.status["state"] == 3:
+          self.status["state"] = 4
+      if index != 0xFF:
+        cfg["nag_mode"] = index
+      return self._apply_config(cfg)
     if req == 0xA8:
       self.micros = (self.micros + 1000) & 0xFFFFFFFF
       return struct.pack("<I", self.micros)
@@ -472,15 +511,15 @@ class MockPanda:
       return bytes(64) if value < 3 else b""
     if req == 0xC3:
       return self.uid
-    if req == 0xD1:
-      if self.stock:
+    if req in (0xD1, 0xD8):
+      if self.stock and req == 0xD1:
         self._reboot("bootstub")
         raise TransportError("device reset")
-      if value > 1:
-        return b"\x03"
-      if not self.maint_unlocked:
+      if self.status["state"] in (3, 4):
         return b"\x01"
-      self._reboot("bootstub")
+      if req == 0xD1 and value > 1:
+        return b"\x03"
+      self._reboot("bootstub" if req == 0xD1 else "app")
       return b"\x00"
     if req == 0xD6:
       return self.version
@@ -585,12 +624,20 @@ def open_transport(kind="auto", pids=(APP_PID, BOOTSTUB_PID), uid=None):
   raise ValueError(f"unknown transport {kind!r}")
 
 
-# ------------------------------------------------------------------ parked-only coop toggle
+# ------------------------------------------------------------------ runtime modes and parked config
 
 def _gate(r):
   if len(r) != 1:
     raise ProtocolError(f"gate reply: {len(r)} bytes, expected 1")
   return r[0]
+
+
+def set_runtime_modes(transport, enabled=None, nag_mode=None):
+  """Select either or both runtime modes atomically. None leaves a field unchanged."""
+  if enabled not in (None, 0, 1) or nag_mode not in (None, 0, 1, 2):
+    raise ValueError("invalid runtime mode")
+  return _gate(transport.control_in(0xA6, 0xFF if enabled is None else int(enabled),
+                                    0xFF if nag_mode is None else int(nag_mode), 1))
 
 
 def set_config_fields(transport, **updates):

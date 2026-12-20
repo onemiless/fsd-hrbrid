@@ -15,7 +15,7 @@ Serves one self-contained HTML page (no CDN, fonts or packages; works offline) a
   GET /api/live_frame                     latest frame of the segment being recorded
   POST /api/driver-view                   {"enabled": true|false}: local read-only display preference
   POST /api/coop                          {"enabled": true|false}: desired coop mode (coop_control.json);
-                                          monitor_daemon applies it the next time the car is parked
+                                          monitor_daemon syncs it at the next status poll
 Binds 127.0.0.1 by default. From a PC: `adb forward tcp:8088 tcp:8088`, then open
 http://localhost:8088/ (or pass --host 0.0.0.0 to serve the LAN).
 """
@@ -203,16 +203,16 @@ def coop_view(live):
     return {"label": "MODE --", "kind": "unknown", "desired": desired, "actual": None}
   actual = bool(int(st.get("flags") or 0) & (1 << 3))  # STATUS_FLAG COOP_ENABLED
   if str(info.get("fw_version") or "").startswith("fsd-hybrid-m2a") or cc.get("last_gate") == 2:
-    label, kind = "M2A LOCK", "locked"  # M2a image: 0xA5 refuses enabled != 0 (DISABLED_IN_ROUTE1)
+    label, kind = "M2A LOCK", "locked"  # M2a image: 0xA6 refuses enabled != 0 (DISABLED_IN_ROUTE1)
   elif cc.get("last_gate") == 3:
     label, kind = "CFG ERROR", "locked"
   elif desired is not None and desired != actual:
-    label, kind = ("-> COOP (P)" if desired else "-> PASS (P)"), "pending"  # applied once parked
+    label, kind = ("SYNC COOP" if desired else "SYNC PASS"), "pending"
   elif actual and st.get("state") in (0, 5):
     label, kind = "BYPASS", "waiting"
   elif actual and st.get("state") in (1, 2):
     label, kind = "ARMING" if st["state"] == 1 else "READY", "waiting"
-  elif actual and st.get("state") == 4:
+  elif st.get("state") == 4:
     label, kind = "RETURN", "waiting"
   else:
     label, kind = ("COOP ON", "on") if actual else ("PASS ONLY", "off")
@@ -233,7 +233,7 @@ def nag_view(live):
   actual = "kill" if (flags & (1 << 8)) else ("sl" if (flags & (1 << 9)) else "off")
   if str(info.get("fw_version") or "").startswith("fsd-hybrid-m2a") or nc.get("last_gate") == 2:
     return {"mode": actual, "desired": desired, "actual": actual, "pending": False, "kind": "locked",
-            "locked": True, "lock_label": "M2A LOCK"}  # M2a image: 0xA5 refuses nag_mode != 0 (DISABLED_IN_ROUTE1)
+            "locked": True, "lock_label": "M2A LOCK"}  # M2a image: 0xA6 refuses nag_mode != 0 (DISABLED_IN_ROUTE1)
   if nc.get("last_gate") == 3:
     return {"mode": actual, "desired": desired, "actual": actual, "pending": False, "kind": "locked",
             "locked": True, "lock_label": "CFG ERROR"}
@@ -656,10 +656,10 @@ body.stale main{opacity:.4;filter:grayscale(1)}
 <header><h1>fsd-hybrid monitor</h1>
 <button id="mLive" class="on">Live</button><button id="mReplay">Session replay</button>
 <select id="sess" hidden aria-label="Session"></select>
-<button disabled id="coop" title="Coop steering mode (changes apply only while parked)">Mode: -</button>
+<button disabled id="coop" title="Coop steering mode">Mode: -</button>
 <button disabled id="driverView" aria-pressed="false" title="Read-only driver signals on Web and OLED">Driver view: OFF</button>
-<button disabled id="killNag" title="Tesla hands-on KillNag (applies when parked)">KillNag: -</button>
-<button disabled id="slNag" title="Tesla hands-on SLNag (applies when parked)">SLNag: -</button>
+<button disabled id="killNag" title="Tesla hands-on KillNag">KillNag: -</button>
+<button disabled id="slNag" title="Tesla hands-on SLNag">SLNag: -</button>
 <span id="hint">Wheel = zoom · drag = pan · double-click = reset · click = move cursor</span></header>
 <div id="bar" aria-live="polite"></div>
 <main><section id="charts"></section>
@@ -839,15 +839,15 @@ function nagBtns(L){NAG=(L&&L.nag_view)||null;const v=NAG,kb=$("killNag"),sb=$("
  function set(btn,name,mode){let label,cls="";
   if(unk){label=name+": --"}
   else if(lock){label=lockLbl;cls="locked"}
-  else if(v.pending&&v.desired===mode){label="→"+name+" (P)";cls="pending"}
-  else if(v.pending&&v.actual===mode&&v.desired==="off"){label=name+"→OFF (P)";cls="pending"}
+  else if(v.pending&&v.desired===mode){label=name+": syncing";cls="pending"}
+  else if(v.pending&&v.actual===mode&&v.desired==="off"){label=name+": syncing OFF";cls="pending"}
   else if(v.actual===mode){label=name+": ON";cls="on"}
   else{label=name+": OFF"}
   btn.textContent=label;btn.className=cls;
-  btn.title=cls==="locked"?(lockLbl==="CFG ERROR"?"Config rejected by Panda":"M2a image: nag disabled"):name+" (applies when parked)"}
+  btn.title=cls==="locked"?(lockLbl==="CFG ERROR"?"Config rejected by Panda":"M2a image: nag disabled"):cls==="pending"?"Syncing with Panda":name}
  set(kb,"KillNag","kill");set(sb,"SLNag","sl")}
 function nagClick(mode){return async()=>{if(!NAG||S.mode!=="live")return;const want=NAG.mode===mode?"off":mode;
- const msg=want==="off"?"Disable Tesla nag (applies when parked)?":"Enable Tesla "+(want==="kill"?"KillNag":"SLNag")+" — mutually exclusive (applies when parked)?";
+ const msg=want==="off"?"Disable Tesla nag?":"Enable Tesla "+(want==="kill"?"KillNag":"SLNag")+" — mutually exclusive?";
  if(!confirm(msg))return;
  try{const r=await fetch("/api/nag",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({mode:want})});
   if(!r.ok)throw new Error((await r.json()).error||r.status)}catch(e){alert("Nag change failed: "+e.message)}}}
@@ -855,11 +855,11 @@ $("killNag").onclick=nagClick("kill");$("slNag").onclick=nagClick("sl");
 let COOP=null;
 function coopBtn(L){COOP=(L&&L.coop_view)||null;const b=$("coop"),v=COOP||{label:"MODE --",kind:"unknown"};
  b.textContent="Mode: "+v.label;b.className=v.kind;b.disabled=v.kind==="locked"||v.kind==="unknown";
- b.title=v.kind==="pending"?"Waiting for Park to apply":v.kind==="locked"?v.label:"Coop steering mode (changes apply only while parked)"}
+ b.title=v.kind==="pending"?"Syncing with Panda":v.kind==="locked"?v.label:"Coop steering mode"}
 $("coop").onclick=async()=>{if(!COOP||S.mode!=="live")return;const want=!(COOP.desired??COOP.actual);
- if(!confirm(want?"Enable cooperative steering (applies when parked)?":"Switch to pass-through only (applies when parked)?"))return;
+ if(!confirm(want?"Enable cooperative steering?":"Switch to pass-through only?"))return;
  try{const r=await fetch("/api/coop",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({enabled:want})});
-  if(!r.ok)throw new Error((await r.json()).error||r.status);$("coop").textContent="Mode: saved, waiting for monitor"}catch(e){alert("Mode change failed: "+e.message)}};
+  if(!r.ok)throw new Error((await r.json()).error||r.status);$("coop").textContent="Mode: syncing"}catch(e){alert("Mode change failed: "+e.message)}};
 function showStale(L){driverDisplay(L&&L.driver_view);coopBtn(null);nagBtns(L);lastLiveOkMs=0;S.liveT=[];S.liveS=[];S.tc=S.sc=null;S.prevSt=S.barPrev=null;document.body.classList.add("stale");
  $("sig").innerHTML='<tr><td class="muted">DISCONNECTED / STALE: no live Panda data</td></tr>';$("can").innerHTML="";
  renderBar(null,videoBadge(L&&L.video));drawAll()}

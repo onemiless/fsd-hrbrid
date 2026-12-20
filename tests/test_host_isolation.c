@@ -16,15 +16,33 @@ static void test_driving_read_only_host_lock(void) {
   ASSERT_EQ(fsd_hybrid_check_host_cmd(&ctx, FSD_HOST_CMD_READ_CAN_MIRROR, sim.now_us), FSD_HOST_OK);
   ASSERT_EQ(fsd_hybrid_check_host_cmd(&ctx, FSD_HOST_CMD_SET_FAN_PWM, sim.now_us), FSD_HOST_OK);
 
-  /* Maintenance writes locked while driving */
+  /* Full config writes stay locked while driving */
   ASSERT_EQ(fsd_hybrid_check_host_cmd(&ctx, FSD_HOST_CMD_SET_CONFIG_FLASH, sim.now_us), FSD_HOST_ERR_LOCKED_DRIVING);
-  ASSERT_EQ(fsd_hybrid_check_host_cmd(&ctx, FSD_HOST_CMD_MCU_RESET, sim.now_us), FSD_HOST_ERR_LOCKED_DRIVING);
-  ASSERT_EQ(fsd_hybrid_check_host_cmd(&ctx, FSD_HOST_CMD_ENTER_DFU, sim.now_us), FSD_HOST_ERR_LOCKED_DRIVING);
+  ASSERT_EQ(fsd_hybrid_check_host_cmd(&ctx, FSD_HOST_CMD_MCU_RESET, sim.now_us), FSD_HOST_OK);
+  ASSERT_EQ(fsd_hybrid_check_host_cmd(&ctx, FSD_HOST_CMD_ENTER_DFU, sim.now_us), FSD_HOST_OK);
 
   /* Vehicle CAN TX and safety mode override are permanently disabled for 845 */
   ASSERT_EQ(fsd_hybrid_check_host_cmd(&ctx, FSD_HOST_CMD_WRITE_CAN_TX, sim.now_us), FSD_HOST_ERR_DISABLED_IN_ROUTE1);
   ASSERT_EQ(fsd_hybrid_check_host_cmd(&ctx, FSD_HOST_CMD_SET_SAFETY_MODE, sim.now_us), FSD_HOST_ERR_DISABLED_IN_ROUTE1);
-  ASSERT_EQ(ctx.host_stats.rejected_cnt, 5U);
+  ASSERT_EQ(ctx.host_stats.rejected_cnt, 3U);
+}
+
+static void test_reset_gate_by_state(void) {
+  const FsdHybridConfig cfg = fsd_config_default_m3();
+  FsdHybridContext ctx;
+  fsd_hybrid_init(&ctx, &cfg);
+  for (int i = HYBRID_STATE_BOOT_BYPASS; i <= HYBRID_STATE_FAULT_BYPASS; i++) {
+    ctx.state = (FsdHybridState)i;
+    const bool locked = (i == HYBRID_STATE_COOP_ACTIVE) || (i == HYBRID_STATE_COOP_RETURNING);
+    const FsdHostGateResult expected = locked ? FSD_HOST_ERR_LOCKED_DRIVING : FSD_HOST_OK;
+    ASSERT_EQ(fsd_hybrid_check_host_cmd(&ctx, FSD_HOST_CMD_MCU_RESET, 0U), expected);
+    ASSERT_EQ(fsd_hybrid_check_host_cmd(&ctx, FSD_HOST_CMD_ENTER_DFU, 0U), expected);
+    ASSERT_EQ(fsd_hybrid_check_host_cmd(&ctx, FSD_HOST_CMD_SET_RUNTIME_MODES, 0U), FSD_HOST_OK);
+    ASSERT_EQ(fsd_hybrid_check_host_cmd(&ctx, FSD_HOST_CMD_SET_CONFIG_FLASH, 0U), FSD_HOST_ERR_LOCKED_DRIVING);
+    ASSERT_EQ(fsd_hybrid_check_host_cmd(&ctx, FSD_HOST_CMD_WRITE_CAN_TX, 0U), FSD_HOST_ERR_DISABLED_IN_ROUTE1);
+    ASSERT_EQ(fsd_hybrid_check_host_cmd(&ctx, FSD_HOST_CMD_SET_SAFETY_MODE, 0U), FSD_HOST_ERR_DISABLED_IN_ROUTE1);
+  }
+  ASSERT_EQ(fsd_host_check_cmd(FSD_HOST_CMD_ENTER_DFU, NULL, NULL), FSD_HOST_ERR_LOCKED_DRIVING);
 }
 
 static void test_parked_maintenance_unlock_and_config_update(void) {
@@ -101,9 +119,9 @@ static void test_boot_and_ignition_loss_maintenance_fail_closed(void) {
   TestBusSim sim = {0};
   fsd_hybrid_init(&ctx, &cfg);
 
-  /* Fresh boot with no CAN evidence at all: LOCKED */
+  /* Fresh boot with no CAN evidence at all: full config LOCKED */
   ASSERT_EQ(fsd_hybrid_check_host_cmd(&ctx, FSD_HOST_CMD_SET_CONFIG_FLASH, 0U), FSD_HOST_ERR_LOCKED_DRIVING);
-  ASSERT_EQ(fsd_hybrid_check_host_cmd(&ctx, FSD_HOST_CMD_ENTER_DFU, 0U), FSD_HOST_ERR_LOCKED_DRIVING);
+  ASSERT_EQ(fsd_hybrid_check_host_cmd(&ctx, FSD_HOST_CMD_ENTER_DFU, 0U), FSD_HOST_OK);
 
   /* Driving at speed, then 0x221 drops out (ignition_drive times out): still LOCKED */
   sim_arm_to_passthrough_at_speed(&ctx, &sim, 20.0f);
@@ -161,12 +179,12 @@ static void test_maintenance_evidence_cannot_revive_after_uint32_wrap(void) {
   ASSERT_TRUE(!ctx.lv_power_valid);
   ASSERT_TRUE(!ctx.gear_fresh);
   ASSERT_TRUE(ctx.safety.slots[FSD_RX_SLOT_ESP_B].lagging);
-  ASSERT_EQ(fsd_hybrid_check_host_cmd(&ctx, FSD_HOST_CMD_ENTER_DFU, sim.now_us), FSD_HOST_ERR_LOCKED_DRIVING);
+  ASSERT_EQ(fsd_hybrid_check_host_cmd(&ctx, FSD_HOST_CMD_ENTER_DFU, sim.now_us), FSD_HOST_OK);
 
   /* After 71.6 min uint32_t wrap back near parked_ts, stale evidence must NOT revive */
   const uint32_t wrapped_now = parked_ts + 10000U;
   ASSERT_EQ(fsd_hybrid_check_host_cmd(&ctx, FSD_HOST_CMD_SET_CONFIG_FLASH, wrapped_now), FSD_HOST_ERR_LOCKED_DRIVING);
-  ASSERT_EQ(fsd_hybrid_check_host_cmd(&ctx, FSD_HOST_CMD_ENTER_DFU, wrapped_now), FSD_HOST_ERR_LOCKED_DRIVING);
+  ASSERT_EQ(fsd_hybrid_check_host_cmd(&ctx, FSD_HOST_CMD_ENTER_DFU, wrapped_now), FSD_HOST_OK);
 }
 
 static void test_steer_event_ring_per_0x488(void) {
@@ -259,6 +277,7 @@ static void test_forwarded_0x370_nag_rewrite(void) {
 
 int main(void) {
   test_driving_read_only_host_lock();
+  test_reset_gate_by_state();
   test_parked_maintenance_unlock_and_config_update();
   test_zero_backpressure_telemetry_and_no_heartbeat_dependence();
   test_boot_and_ignition_loss_maintenance_fail_closed();

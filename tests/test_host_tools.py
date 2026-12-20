@@ -474,9 +474,82 @@ class TestFlash(unittest.TestCase):
       self.assertEqual(p.prog_ptr, fp.BOARDS[hw]["base"] + len(img))
       self.assertIn("flashed OK", logs[-1])
 
+  def test_reset_and_dfu_gate(self):
+    for state in range(6):
+      for request in (0xD1, 0xD8):
+        p = pc.MockPanda()
+        p.status["state"] = state
+        p.maint_unlocked = state in (3, 4)
+        reply = pc.MockTransport(p).control_in(request, 1, 0, 1)
+        self.assertEqual(reply, bytes([int(state in (3, 4))]))
+        self.assertEqual(p.pending_disconnect, state not in (3, 4))
+
+  def test_gpio_bootstub_sector1_only(self):
+    p = pc.MockPanda()
+    writes, downloads = [], []
+    states = iter((2, 4, 5))
+
+    def transfer(handle, kind, req, value, index, buf, size, timeout):
+      self.assertEqual((value, index), (0, 0))
+      if kind == 0x21:
+        downloads.append((req, bytes(buf)))
+      else:
+        self.assertEqual((kind, req, size), (0xA1, 3, 6))
+        buf.raw = bytes([0, 1, 0, 0, next(states), 0])
+      return size
+
+    def write(path, data):
+      writes.append((path.parent.name, path.name, data))
+      if writes.count(("gpio124", "value", "0")) == 2:
+        p.mode = "bootstub"
+
+    dfu = mock.Mock()
+    dfu.usb_path.return_value = (1, b"port")
+    dfu.lib.libusb_control_transfer.side_effect = transfer
+    with mock.patch.object(pc.MockTransport, "usb_path", return_value=(1, b"port"), create=True), \
+         mock.patch.object(pc, "UsbInterface", return_value=dfu) as usb, \
+         mock.patch.object(Path, "exists", return_value=True), mock.patch.object(Path, "write_text", write), \
+         mock.patch.object(fp.time, "sleep"):
+      self.assertEqual(self.run_flash(self.dos, p, gpio_bootstub=True)[0], 0)
+    usb.assert_called_once_with(0x0483, (0xDF11,))
+    dfu.close.assert_called_once()
+    self.assertEqual(downloads, [(1, b"\x41\x00\x40\x00\x08")])
+    self.assertEqual([(pin, data) for pin, field, data in writes if field == "value"],
+                     [("gpio134", "1"), ("gpio124", "1"), ("gpio124", "0"),
+                      ("gpio134", "0"), ("gpio124", "1"), ("gpio124", "0")])
+    self.assertEqual(writes[-2:], [("gpio134", "direction", "in"), ("gpio124", "direction", "in")])
+    self.assertEqual((p.erased, bytes(p.flash)), ([1], self.dos))
+    self.assertNotIn(0xD1, [r[1] for r in p.requests])
+    self.assertEqual([r[1] for r in p.requests[-2:]], [0xD6, 0xA2])
+
+  def test_gpio_recovery_fails_closed(self):
+    p = pc.MockPanda()
+    with mock.patch.object(pc.MockTransport, "usb_path", return_value=(1, b"port"), create=True), \
+         mock.patch.object(Path, "exists", return_value=False), mock.patch.object(Path, "write_text") as write:
+      self.run_flash(self.dos, p, gpio_bootstub=True, dry_run=True)
+      with self.assertRaisesRegex(fp.FlashError, "C3 Dos"):
+        self.run_flash(self.tres, pc.MockPanda(9), gpio_bootstub=True)
+      with self.assertRaisesRegex(fp.FlashError, "gpio134"):
+        self.run_flash(self.dos, p, gpio_bootstub=True)
+      p.status["state"] = 4
+      with self.assertRaisesRegex(fp.FlashError, "cooperative"):
+        self.run_flash(self.dos, p, gpio_bootstub=True)
+      write.assert_not_called()
+    dfu = mock.Mock()
+    dfu.usb_path.return_value = (2, b"wrong")
+    with mock.patch.object(Path, "exists", return_value=True), mock.patch.object(fp.time, "sleep"), \
+         mock.patch.object(Path, "write_text", autospec=True) as write, \
+         mock.patch.object(pc, "UsbInterface", side_effect=[pc.NoPanda(), dfu]):
+      for msg in ("0483:df11", "different USB port"):
+        with self.assertRaisesRegex(fp.FlashError, msg):
+          fp._gpio_bootstub((1, b"port"), -1)
+        self.assertEqual([args[0][1] for args in write.call_args_list[-5:]], ["0", "1", "0", "in", "in"])
+    dfu.lib.libusb_control_transfer.assert_not_called()
+    self.assertFalse(p.erased)
+
   def test_locked_and_stock_and_bootstub_paths(self):
     p = pc.MockPanda(6)
-    p.maint_unlocked = False
+    p.status["state"] = 3
     with self.assertRaisesRegex(fp.FlashError, "LOCKED_DRIVING"):
       self.run_flash(self.dos, p)
     self.assertEqual(p.erased, [])
@@ -544,7 +617,7 @@ class TestFlash(unittest.TestCase):
 
   def test_d1_error_reply_refuses_without_waiting(self):
     p = pc.MockPanda(6)
-    p.maint_unlocked = False
+    p.status["state"] = 4
     t0 = time.monotonic()
     with self.assertRaisesRegex(fp.FlashError, "0xD1 refused"):
       fp.flash(self.dos, opener(p), log=lambda m: None, wait_s=5.0)
@@ -1808,19 +1881,37 @@ class TestTrimAgnos(unittest.TestCase):
 
 
 class TestCoopToggle(unittest.TestCase):
-  """M3 hybrid runtime toggle: coop_control.json -> monitor_daemon -> parked-only 0xA4/0xA5."""
+  """M3 hybrid runtime toggle: coop_control.json -> monitor_daemon -> 0xA6."""
 
   def setUp(self):
     self.tmp = tempfile.TemporaryDirectory()
+    self.addCleanup(self.tmp.cleanup)
     self.dir = Path(self.tmp.name)
     os.environ.pop("FSD_LIVE_STATE", None)
 
-  def tearDown(self):
-    self.tmp.cleanup()
-
   @staticmethod
   def cfg_writes(p):
-    return [r for r in p.requests if r[1] in (0xA4, 0xA5)]
+    return [r for r in p.requests if r[1] in (0xA4, 0xA5, 0xA6)]
+
+  def test_runtime_modes_against_mock(self):
+    p = pc.MockPanda()
+    p.maint_unlocked = False
+    t = pc.MockTransport(p)
+    self.assertFalse(hasattr(pc.PandaMonitorClient(t), "set_runtime_modes"))
+    self.assertEqual(pc.set_runtime_modes(t, True, 2), 0)
+    self.assertEqual(pc.set_runtime_modes(t), 0)
+    self.assertEqual(p.requests[-1], ("app", 0xA6, 255, 255))
+    self.assertEqual(t.control_in(0xA6, 0, 0x100, 1), b"\x03")
+    self.assertEqual(t.control_in(0xA6, 2, 0, 1), b"\x03")
+    self.assertEqual(t.control_in(0xA5, 0, 0, 1), b"\x01")
+    self.assertEqual(protocol.CONFIG.unpack(p.config)["enabled"], 1)
+    p.status["state"] = 3
+    self.assertEqual(pc.set_runtime_modes(t, False), 0)
+    self.assertEqual(p.status["state"], 4)
+    self.assertEqual(protocol.CONFIG.unpack(p.config)["nag_mode"], 2)
+    self.assertEqual(p.cfg_stage, p.config)
+    self.assertEqual(pc.set_runtime_modes(t, nag_mode=0), 0)
+    self.assertEqual(p.status["flags"] & 0x308, 0)
 
   def test_set_coop_enabled_against_mock(self):
     p = pc.MockPanda(6)
@@ -1858,6 +1949,7 @@ class TestCoopToggle(unittest.TestCase):
     d = md.MonitorDaemon(self.dir, open_fn=lambda: pc.MockTransport(p), min_free_mb=0, clock_fn=clk,
                          log=(logs.append if logs is not None else lambda m: None))
     d.connect()
+    self.addCleanup(d.disconnect)
     return d, clk
 
   def steps(self, d, clk, n=4):
@@ -1865,7 +1957,7 @@ class TestCoopToggle(unittest.TestCase):
       d.step()
       clk.advance(md.STATUS_PERIOD_S)
 
-  def test_monitor_waits_for_park_then_applies(self):
+  def test_monitor_applies_while_driving(self):
     p = pc.MockPanda(6)
     p.maint_unlocked = False
     d, clk = self.daemon(p)
@@ -1874,27 +1966,35 @@ class TestCoopToggle(unittest.TestCase):
     self.assertEqual((cc["desired"], cc["actual"], cc["pending"]), (None, False, False))
 
     common.write_coop_control(self.dir, True, "test")
-    self.steps(d, clk, 6)
-    self.assertEqual(self.cfg_writes(p), [])  # driving: no 0xA4/0xA5 at all
-    cc = d.live.snapshot()["coop_control"]
-    self.assertEqual((cc["desired"], cc["actual"], cc["pending"], cc["maint_unlocked"]), (True, False, True, False))
-    self.assertEqual((cc["last_gate"], cc["last_gate_name"], cc["source"]), (1, "LOCKED_DRIVING", "test"))
-
-    p.maint_unlocked = True
-    p.status["flags"] |= 1 << 4
     self.steps(d, clk, 1)
+    self.assertEqual(self.cfg_writes(p), [("app", 0xA6, 1, 0xFF)])
+    cc = d.live.snapshot()["coop_control"]
+    self.assertEqual((cc["desired"], cc["actual"], cc["pending"], cc["maint_unlocked"]), (True, True, False, False))
+    self.assertEqual(cc["source"], "test")
     snap = d.live.snapshot()
     cc = snap["coop_control"]
     self.assertEqual((cc["actual"], cc["pending"], cc["last_gate"], cc["last_gate_name"]), (True, False, 0, "OK"))
     self.assertTrue(snap["status"]["flags"] & (1 << 3))  # status re-read right after the commit
     n = len(self.cfg_writes(p))
-    self.assertEqual(n, 49)
+    self.assertEqual(n, 1)
     self.steps(d, clk, 4)
     self.assertEqual(len(self.cfg_writes(p)), n)  # in sync: nothing more is sent
 
     d.disconnect()
     cc = d.live.snapshot()["coop_control"]
     self.assertEqual((cc["desired"], cc["actual"], cc["pending"], cc["last_gate"]), (True, None, False, None))
+
+  def test_monitor_latches_invalid_request(self):
+    p = pc.MockPanda()
+    common.write_coop_control(self.dir, True, "test")
+    common.write_nag_control(self.dir, "sl", "test")
+    d, clk = self.daemon(p)
+    with mock.patch.object(pc, "set_runtime_modes", return_value=3) as send:
+      self.steps(d, clk, 5)
+      send.assert_called_once_with(d.client._t, enabled=1, nag_mode=2)
+    snap = d.live.snapshot()
+    self.assertEqual(snap["coop_control"]["last_gate"], 3)
+    self.assertEqual(snap["nag_control"]["last_gate"], 3)
 
   def test_monitor_latches_disabled_in_route1(self):
     p = pc.MockPanda(6)
@@ -1903,17 +2003,17 @@ class TestCoopToggle(unittest.TestCase):
     common.write_coop_control(self.dir, True, "test")
     d, clk = self.daemon(p)
     self.steps(d, clk, 6)
-    self.assertEqual(len(self.cfg_writes(p)), 49)  # one attempt, then latched
+    self.assertEqual(len(self.cfg_writes(p)), 1)  # one attempt, then latched
     cc = d.live.snapshot()["coop_control"]
     self.assertEqual((cc["pending"], cc["last_gate"], cc["last_gate_name"]), (True, 2, "DISABLED_IN_ROUTE1"))
     time.sleep(0.01)  # a new request (new updated_wall_s) retries once
     common.write_coop_control(self.dir, True, "test")
     self.steps(d, clk, 4)
-    self.assertEqual(len(self.cfg_writes(p)), 98)
+    self.assertEqual(len(self.cfg_writes(p)), 2)
     d.disconnect()
     d.connect()  # reconnect clears the latch
     self.steps(d, clk, 4)
-    self.assertEqual(len(self.cfg_writes(p)), 147)
+    self.assertEqual(len(self.cfg_writes(p)), 3)
     d.disconnect()
 
   def test_concurrent_coop_writes(self):
@@ -1952,6 +2052,7 @@ class TestCoopToggle(unittest.TestCase):
     self.assertEqual(lab(stale=True), "MODE --")
     self.assertEqual(lab(coop_control={"desired": True, "last_gate": 3}), "CFG ERROR")
     self.assertEqual(lab(status={"flags": 8}), "COOP ON")
+    self.assertEqual(lab(status={"flags": 0, "state": 4}), "RETURN")
     bypass = protocol.describe_status(protocol.FW_STATUS.unpack(protocol.FW_STATUS.pack(
       {"flags": 12, "harness_status": 2, "can_init_diag": 0x018B})))
     self.assertEqual(lab(status=bypass), "BYPASS")
@@ -1959,8 +2060,8 @@ class TestCoopToggle(unittest.TestCase):
     self.assertEqual(bypass["can_init_failed"], ["CAN3"])
     self.assertIn("CAN NOT READY", su.build_view_model(dict(base, status=bypass), {})["steering_line"])
     self.assertEqual(lab(status={"flags": 15, "state": 3}), "COOP ON")
-    self.assertEqual(lab(coop_control={"desired": True}), "-> COOP (P)")
-    self.assertEqual(lab(status={"flags": 8}, coop_control={"desired": False}), "-> PASS (P)")
+    self.assertEqual(lab(coop_control={"desired": True}), "SYNC COOP")
+    self.assertEqual(lab(status={"flags": 8}, coop_control={"desired": False}), "SYNC PASS")
     self.assertEqual(lab(info={"fw_version": "fsd-hybrid-m2a"}), "M2A LOCK")
     self.assertEqual(lab(coop_control={"desired": True, "last_gate": 2}), "M2A LOCK")
     self.assertEqual(lab(connected=False), "MODE --")
@@ -1986,7 +2087,7 @@ class TestCoopToggle(unittest.TestCase):
     self.assertEqual(common.read_coop_control(self.dir)["source"], "screen_ui")
     self.assertIs(su.toggle_coop(self.dir, vm, logs.append), True)   # the file wins over the stale view
     vm = su.build_view_model(dict(live, coop_control={"desired": False}), {})
-    self.assertEqual((vm["coop_label"], vm["coop_color"]), ("-> PASS (P)", su.C_AMBER))
+    self.assertEqual((vm["coop_label"], vm["coop_color"]), ("SYNC PASS", su.C_AMBER))
     locked = su.build_view_model(dict(live, info={"fw_version": "fsd-hybrid-m2a"}), {})
     self.assertEqual(locked["coop_label"], "M2A LOCK")
     self.assertIsNone(su.toggle_coop(self.dir, locked, logs.append))
@@ -2061,7 +2162,7 @@ class TestCoopToggle(unittest.TestCase):
       snap = json.loads(c.getresponse().read())
       c.close()
       self.assertEqual(snap["coop_control"]["desired"], True)
-      self.assertEqual(snap["coop_view"], {"label": "-> COOP (P)", "kind": "pending", "desired": True,
+      self.assertEqual(snap["coop_view"], {"label": "SYNC COOP", "kind": "pending", "desired": True,
                                            "actual": False})
       c = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
       c.request("GET", "/")
@@ -2108,7 +2209,7 @@ class TestCoopToggle(unittest.TestCase):
     common.write_nag_control(self.dir, "kill", "test")
     d, clk = self.daemon(p)
     self.steps(d, clk, 2)
-    self.assertEqual(len(self.cfg_writes(p)), 49)  # single parked commit
+    self.assertEqual(self.cfg_writes(p), [("app", 0xA6, 0xFF, 1)])
     nc = d.live.snapshot()["nag_control"]
     self.assertEqual((nc["desired"], nc["actual"], nc["pending"]), ("kill", "kill", False))
     self.assertTrue(p.status["flags"] & (1 << 8))
@@ -2120,21 +2221,21 @@ class TestCoopToggle(unittest.TestCase):
     common.write_nag_control(self.dir, "sl", "test")
     d, clk = self.daemon(p)
     self.steps(d, clk, 2)
-    self.assertEqual(len(self.cfg_writes(p)), 49)  # both fields in ONE commit, no double write
+    self.assertEqual(self.cfg_writes(p), [("app", 0xA6, 1, 2)])
     snap = d.live.snapshot()
     self.assertEqual((snap["coop_control"]["actual"], snap["coop_control"]["pending"]), (True, False))
     self.assertEqual((snap["nag_control"]["actual"], snap["nag_control"]["pending"]), ("sl", False))
     self.assertTrue(snap["status"]["flags"] & (1 << 3) and snap["status"]["flags"] & (1 << 9))
 
-  def test_monitor_nag_waits_for_park_and_latches_m2a(self):
+  def test_monitor_nag_while_driving_and_latches_m2a(self):
     p = pc.MockPanda(6)
     p.maint_unlocked = False
     d, clk = self.daemon(p)
     common.write_nag_control(self.dir, "kill", "test")
     self.steps(d, clk, 4)
-    self.assertEqual(self.cfg_writes(p), [])  # driving: nothing sent
+    self.assertEqual(self.cfg_writes(p), [("app", 0xA6, 0xFF, 1)])
     nc = d.live.snapshot()["nag_control"]
-    self.assertEqual((nc["desired"], nc["pending"], nc["last_gate_name"]), ("kill", True, "LOCKED_DRIVING"))
+    self.assertEqual((nc["desired"], nc["pending"], nc["actual"]), ("kill", False, "kill"))
 
     pm = pc.MockPanda(6)
     pm.allow_m3_coop = False
@@ -2142,7 +2243,7 @@ class TestCoopToggle(unittest.TestCase):
     common.write_nag_control(self.dir, "kill", "test")
     d2, clk2 = self.daemon(pm)
     self.steps(d2, clk2, 6)
-    self.assertEqual(len(self.cfg_writes(pm)), 49)  # one attempt, then latched
+    self.assertEqual(len(self.cfg_writes(pm)), 1)  # one attempt, then latched
     nc = d2.live.snapshot()["nag_control"]
     self.assertEqual((nc["pending"], nc["last_gate"], nc["last_gate_name"]), (True, 2, "DISABLED_IN_ROUTE1"))
 
@@ -2223,7 +2324,7 @@ class TestCoopToggle(unittest.TestCase):
       self.assertIn('id="killNag"', html)
       self.assertIn('id="slNag"', html)
       self.assertIn("/api/nag", html)
-      self.assertIn("→OFF (P)", html)
+      self.assertIn(": syncing OFF", html)
       self.assertIn("L&&L.driver_view", html)  # df33a2a fix: toggle driver view offline
     finally:
       srv.shutdown()
@@ -2261,14 +2362,14 @@ class TestCoopToggle(unittest.TestCase):
     self.assertEqual(su.nag_button_state(locked, "KILL", "kill")[0], "M2A LOCK")
     cfg_err_vm = su.build_view_model(dict(live, nag_control={"desired": "kill", "last_gate": 3}), {})
     self.assertEqual(su.nag_button_state(cfg_err_vm, "KILL", "kill")[0], "CFG ERROR")
-    # Pending OFF while kill is active in firmware: KILL shows KILL->OFF(P), SL shows SL OFF
+    # Pending OFF while kill is active in firmware: KILL shows KILL OFF…, SL shows SL OFF
     pend_off_vm = su.build_view_model(dict(live, status={"flags": 1 << 8}, nag_control={"desired": "off"}), {})
-    self.assertEqual(su.nag_button_state(pend_off_vm, "KILL", "kill")[0], "KILL->OFF(P)")
+    self.assertEqual(su.nag_button_state(pend_off_vm, "KILL", "kill")[0], "KILL OFF…")
     self.assertEqual(su.nag_button_state(pend_off_vm, "SL", "sl")[0], "SL OFF")
-    # Pending cross-switch kill -> sl: KILL still shows KILL ON, SL shows ->SL(P)
+    # Pending cross-switch kill -> sl: KILL still shows KILL ON, SL shows SL SYNC
     pend_sw_vm = su.build_view_model(dict(live, status={"flags": 1 << 8}, nag_control={"desired": "sl"}), {})
     self.assertEqual(su.nag_button_state(pend_sw_vm, "KILL", "kill")[0], "KILL ON")
-    self.assertEqual(su.nag_button_state(pend_sw_vm, "SL", "sl")[0], "->SL(P)")
+    self.assertEqual(su.nag_button_state(pend_sw_vm, "SL", "sl")[0], "SL SYNC")
 
 
 if __name__ == "__main__":

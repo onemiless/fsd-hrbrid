@@ -475,7 +475,74 @@ static void test_nag_armed_isolation_and_rx_validity(void) {
   ASSERT_EQ(memcmp(&before, &bad_qf, sizeof(bad_qf)), 0);
 }
 
+static void test_mode_switch_release(void) {
+  for (uint8_t mode = FSD_NAG_MODE_OFF; mode <= FSD_NAG_MODE_KILL; mode++) {
+    for (uint8_t phase = FSD_SL_WAIT; phase <= FSD_SL_REFRACTORY; phase++) {
+      FsdTeslaNagState st = {0};
+      const uint32_t start = UINT32_MAX - 100000U;
+      fsd_tesla_nag_on_das(&st, FSD_AP_ACTIVE_FSD, 3U, start);
+      fsd_tesla_nag_on_speed(&st, 900U, start);
+      fsd_tesla_nag_on_mode_change(&st, FSD_NAG_MODE_OFF, FSD_NAG_MODE_SL);
+      ASSERT_TRUE(st.das_seen && st.speed_seen);
+      st.sl_phase = phase;
+      st.sl_moving_confirmed = true;
+      st.sl_output_raw = 1930U;
+      fsd_nag_tick_time(&st, start);
+      fsd_tesla_nag_on_mode_change(&st, FSD_NAG_MODE_SL, mode);
+      uint16_t last = 1930U;
+      for (uint32_t ms = 0U; ms <= 320U; ms += 10U) {
+        const uint16_t source = (uint16_t)(2050U + ms / 10U);
+        FsdCanPacket p = make_0x370_raw(source, 0U, 7U, start + ms * 1000U);
+        const FsdCanPacket before = p;
+        ASSERT_EQ(fsd_tesla_nag_transform_0x370(&st, mode, &p), ms < 320U);
+        const uint16_t raw = torque_raw_of(&p);
+        ASSERT_TRUE((raw >= last) && (raw <= last + 8U));
+        if (ms == 0U) { ASSERT_EQ(raw, last); }
+        if (ms == 160U) { ASSERT_EQ(raw, 1998U); }
+        if (ms == 320U) { ASSERT_EQ(memcmp(&before, &p, sizeof(p)), 0); }
+        ASSERT_EQ(p.data[6], 7U);
+        ASSERT_TRUE(fsd_tesla_verify_checksum(&p));
+        last = raw;
+      }
+      ASSERT_EQ(st.sl_phase, FSD_SL_IDLE);
+      FsdCanPacket next = make_0x370_raw(2050U, 0U, 8U, start + 330000U);
+      ASSERT_EQ(fsd_tesla_nag_transform_0x370(&st, mode, &next), mode == FSD_NAG_MODE_KILL);
+    }
+  }
+}
+
+static void test_mode_switch_idle_and_guard(void) {
+  FsdTeslaNagState st = {0};
+  fsd_tesla_nag_on_das(&st, FSD_AP_ACTIVE_FSD, 3U, 0U);
+  fsd_tesla_nag_on_speed(&st, 900U, 0U);
+  fsd_tesla_nag_on_mode_change(&st, FSD_NAG_MODE_OFF, FSD_NAG_MODE_KILL);
+  FsdCanPacket p = make_0x370_raw(2050U, 0U, 1U, 10000U);
+  ASSERT_TRUE(fsd_tesla_nag_transform_0x370(&st, FSD_NAG_MODE_KILL, &p));
+  fsd_tesla_nag_on_mode_change(&st, FSD_NAG_MODE_KILL, FSD_NAG_MODE_SL);
+  p = make_0x370_raw(2070U, 0U, 2U, 20000U);
+  ASSERT_TRUE(!fsd_tesla_nag_transform_0x370(&st, FSD_NAG_MODE_SL, &p));
+  ASSERT_EQ(st.sl_phase, FSD_SL_PAUSED);
+  fsd_tesla_nag_on_mode_change(&st, FSD_NAG_MODE_SL, FSD_NAG_MODE_KILL);
+  ASSERT_TRUE(fsd_tesla_nag_transform_0x370(&st, FSD_NAG_MODE_KILL, &p));
+  fsd_tesla_nag_on_mode_change(&st, FSD_NAG_MODE_KILL, FSD_NAG_MODE_SL);
+  for (uint32_t i = 0U; i <= 30U; i++) {
+    p = make_0x370_raw(2070U, 0U, 3U, 30000U + 10000U * i);
+    ASSERT_EQ(fsd_tesla_nag_transform_0x370(&st, FSD_NAG_MODE_SL, &p), i == 30U);
+  }
+  fsd_tesla_nag_on_mode_change(&st, FSD_NAG_MODE_SL, FSD_NAG_MODE_OFF);
+  ASSERT_EQ(st.sl_phase, FSD_SL_RELEASE);
+  fsd_tesla_nag_on_mode_change(&st, FSD_NAG_MODE_OFF, FSD_NAG_MODE_KILL);
+  ASSERT_EQ(st.sl_phase, FSD_SL_RELEASE);
+  p = make_0x370_raw(2070U, 1U, 4U, 340000U);
+  const FsdCanPacket before = p;
+  ASSERT_TRUE(!fsd_tesla_nag_transform_0x370(&st, FSD_NAG_MODE_KILL, &p));
+  ASSERT_EQ(memcmp(&before, &p, sizeof(p)), 0);
+  ASSERT_EQ(st.sl_phase, FSD_SL_IDLE);
+}
+
 int main(void) {
+  test_mode_switch_release();
+  test_mode_switch_idle_and_guard();
   test_kill_triggers_and_bounds();
   test_kill_inactive_requests();
   test_counter_continuity_on_transitions();

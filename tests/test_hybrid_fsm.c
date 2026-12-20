@@ -514,7 +514,49 @@ static void test_return_completion_respects_exact_iso_integer_bound(void) {
   ASSERT_EQ(ctx.state, HYBRID_STATE_COOP_RETURNING);
 }
 
+static void test_runtime_coop_withdrawal(void) {
+  const FsdHybridConfig cfg = fsd_config_default_passthrough();
+  FsdHybridContext ctx;
+  TestBusSim sim = {0};
+  fsd_hybrid_init(&ctx, &cfg);
+  ASSERT_EQ(fsd_hybrid_set_runtime_modes(&ctx, -2, 1, 0U), FSD_HOST_ERR_UNKNOWN_CMD);
+  ASSERT_EQ(fsd_hybrid_set_runtime_modes(&ctx, 2, 1, 0U), FSD_HOST_ERR_UNKNOWN_CMD);
+  ASSERT_EQ(fsd_hybrid_set_runtime_modes(&ctx, 1, -2, 0U), FSD_HOST_ERR_UNKNOWN_CMD);
+  ASSERT_EQ(fsd_hybrid_set_runtime_modes(&ctx, 1, 3, 0U), FSD_HOST_ERR_UNKNOWN_CMD);
+  ASSERT_EQ(memcmp(&cfg, &ctx.cfg, sizeof(cfg)), 0);
+  sim_arm_to_passthrough_at_speed(&ctx, &sim, 25.0f);
+  ASSERT_EQ(fsd_hybrid_set_runtime_modes(&ctx, 1, -1, sim.now_us), FSD_HOST_OK);
+  ASSERT_TRUE(fsd_config_validate(&ctx.cfg));
+  FsdCanPacket out = {0};
+  for (int i = 0; i < 30; i++) {
+    sim_feed_healthy_cycle(&ctx, &sim, 25.0f, 0.0f, 1.8f, 1U, FSD_EAC_ACTIVE,
+                           FSD_AP_ACTIVE_FSD, 2U, 4U, 0U, FSD_GEAR_D, 1U, 0.0f, FSD_STEER_CTRL_FSD, true, &out, NULL);
+  }
+  ASSERT_EQ(ctx.state, HYBRID_STATE_COOP_ACTIVE);
+  const float offset = ctx.coop.angle_override_deg;
+  ASSERT_TRUE(offset > 1.0f);
+  ASSERT_EQ(fsd_hybrid_set_runtime_modes(&ctx, 0, -1, sim.now_us), FSD_HOST_OK);
+  ASSERT_TRUE(ctx.force_return_latch && fsd_config_validate(&ctx.cfg));
+  ASSERT_EQ(ctx.state, HYBRID_STATE_COOP_RETURNING);
+  ASSERT_NEAR(ctx.coop.angle_override_deg, offset, 0.001f);
+  for (int i = 0; i < 120; i++) {
+    const int32_t last = ctx.last_tx_angle_01deg;
+    /* Release then reapply torque to clear the latch and exercise the disabled re-entry guard. */
+    const float torque = (i == 1) ? 0.0f : 1.8f;
+    sim_feed_healthy_cycle(&ctx, &sim, 25.0f, 0.0f, torque, 1U, FSD_EAC_ACTIVE,
+                           FSD_AP_ACTIVE_FSD, 2U, 4U, 0U, FSD_GEAR_D, 1U, 0.0f, FSD_STEER_CTRL_FSD, true, &out, NULL);
+    ASSERT_TRUE(fsd_iso_verify_angle_01deg(fsd_steering_phys_01deg(&out), last, 20000U, fsd_hybrid_v_min(&ctx)));
+    ASSERT_TRUE(fsd_tesla_verify_checksum(&out));
+    ASSERT_TRUE((ctx.state == HYBRID_STATE_COOP_RETURNING) || (ctx.state == HYBRID_STATE_PASSTHROUGH));
+    if (i == 0) { ASSERT_TRUE(ctx.last_0x488_modified); }
+  }
+  ASSERT_EQ(ctx.state, HYBRID_STATE_PASSTHROUGH);
+  ASSERT_EQ(ctx.last_tx_angle_01deg, 0);
+  ASSERT_TRUE(!ctx.last_0x488_modified && (ctx.fault_mask == 0U));
+}
+
 int main(void) {
+  test_runtime_coop_withdrawal();
   test_deferred_relay_intercept_while_oem_active();
   test_m2_passthrough_mode_never_modifies_0x488();
   test_hw4_fsd_coop_active_return_and_hard_exits();

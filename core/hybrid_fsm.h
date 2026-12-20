@@ -189,6 +189,7 @@ static inline FsdHostGateContext fsd_hybrid_host_gate_ctx(const FsdHybridContext
                           fsd_is_ap_active_state(ctx->last_das_status.autopilot_state) ||
                           (ctx->last_steer_ctrl.logical_ctrl_type != FSD_STEER_CTRL_NONE);
   FsdHostGateContext g = {
+    .coop_intervening = (ctx->state == HYBRID_STATE_COOP_ACTIVE) || (ctx->state == HYBRID_STATE_COOP_RETURNING),
     .lv_power_fresh = lv_fresh,
     .ignition_drive = ctx->ignition_drive,
     .esp_b_fresh = esp_b_fresh,
@@ -223,6 +224,31 @@ static inline FsdHostGateResult fsd_hybrid_update_config_from_host(FsdHybridCont
   ctx->fault_mask &= ~((uint32_t)FSD_FAULT_INVALID_CONFIG);
   fsd_tesla_nag_reset(&ctx->nag);
   fsd_hybrid_apply_proto_override(ctx);
+  return FSD_HOST_OK;
+}
+
+/* RAM only. Keep the current intervention and TX reference intact during withdrawal. */
+static inline FsdHostGateResult fsd_hybrid_set_runtime_modes(FsdHybridContext *ctx, int8_t coop_enabled,
+                                                            int8_t nag_mode, uint32_t now_us) {
+  if ((coop_enabled < -1) || (coop_enabled > 1) || (nag_mode < -1) || (nag_mode > 2)) {
+    return FSD_HOST_ERR_UNKNOWN_CMD;
+  }
+  const FsdHostGateResult gate = fsd_hybrid_check_host_cmd(ctx, FSD_HOST_CMD_SET_RUNTIME_MODES, now_us);
+  if (gate != FSD_HOST_OK) {
+    return gate;
+  }
+  if (coop_enabled >= 0) {
+    ctx->cfg.enabled = (uint8_t)coop_enabled;
+    if ((coop_enabled == 0) && (ctx->state == HYBRID_STATE_COOP_ACTIVE)) {
+      ctx->force_return_latch = true;
+      ctx->state = HYBRID_STATE_COOP_RETURNING;
+    }
+  }
+  if (nag_mode >= 0) {
+    fsd_tesla_nag_on_mode_change(&ctx->nag, ctx->cfg.nag_mode, (uint8_t)nag_mode);
+    ctx->cfg.nag_mode = (uint8_t)nag_mode;
+  }
+  fsd_config_seal(&ctx->cfg);
   return FSD_HOST_OK;
 }
 
@@ -380,7 +406,7 @@ static inline FsdGuardReason fsd_hybrid_guard_check(FsdHybridContext *ctx, const
       return FSD_GUARD_REENTRY_LATCH;
     }
   }
-  if (ctx->cfg.enabled == 0U) {
+  if ((ctx->cfg.enabled == 0U) && (ctx->state == HYBRID_STATE_PASSTHROUGH)) {
     return FSD_GUARD_CONFIG_DISABLED;
   }
   if (!fsd_safety_coop_fresh(&ctx->safety, now_us)) {
@@ -708,7 +734,7 @@ static inline FsdGuardReason fsd_hybrid_decide_0x488(FsdHybridContext *ctx, FsdC
     } else if (above_deadzone && expired) {
       ctx->force_return_latch = true;
       reason = FSD_GUARD_FORCE_RETURN;
-    } else if (above_deadzone && !ctx->force_return_latch) {
+    } else if (above_deadzone && !ctx->force_return_latch && (ctx->cfg.enabled != 0U)) {
       /* Reapplying torque before zero offset is still the same intervention. */
       ctx->state = HYBRID_STATE_COOP_ACTIVE;
     } else if (ctx->force_return_latch) {

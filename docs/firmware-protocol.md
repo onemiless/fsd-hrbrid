@@ -1,4 +1,4 @@
-# fsd-hybrid M2a firmware ↔ host protocol (v1, locked)
+# fsd-hybrid M2a / M3 firmware ↔ host protocol (v1)
 
 This is the binary contract between the Panda STM32 firmware (`firmware/`) and the C3/C3X
 Snapdragon 845 host (`host/`, M2b). Source of truth: `firmware/app/hybrid_bridge.h`,
@@ -11,19 +11,21 @@ final XOR `0xFFFFFFFF`) over all bytes that come before the `crc32` field.
 - The host has **no CAN TX path**. USB EP3 and SPI endpoint 3 writes are accepted at the
   transport level and then dropped. Each write counts one rejection
   (`host_stats.rejected_cnt`, gate result `FSD_HOST_ERR_DISABLED_IN_ROUTE1`).
-- The host cannot drive the relay, change the hybrid state, change CAN bitrate or mode,
+- The host cannot drive the relay, set an arbitrary hybrid state, change CAN bitrate or mode,
   enter power save, or disable any check. There is **no heartbeat**: 845 silence, crash or
   disconnect has zero effect on CAN forwarding, the relay or faults.
-- Config update, MCU reset and DFU entry pass only the core parked/maintenance gate
-  (`fsd_host_maintenance_unlocked`: validated ignition-off + standstill, or fresh gear P
-  + standstill + OEM idle). Otherwise they return `FSD_HOST_ERR_LOCKED_DRIVING`.
-- Boot config is always `fsd_config_default_passthrough()` (`enabled = 0`), so the
-  firmware forwards CAN bit-exact. Config uploads live in RAM only and are lost on reset.
+- Full config writes (`0xA4` and `0xA5`) require validated ignition-off and standstill,
+  or fresh Park, standstill and idle OEM controls. Status bit 4 describes only this gate.
+- Reset and DFU return `1` during `COOP_ACTIVE` or `COOP_RETURNING`. They are available
+  in `BOOT_BYPASS` without CAN evidence, `ARMING_WAIT`, `PASSTHROUGH` and `FAULT_BYPASS`.
+  Acceptance does not establish that the vehicle is stationary.
+- Runtime selections (`0xA6`) are available in every state. All config changes live in RAM.
+  Reset restores build defaults. M3 may boot with coop enabled via `FSD_DEFAULT_COOP_ENABLED`.
 - **M2a pass-through lock:** M2a images are built with `FSD_ALLOW_M3_COOP=0` (the
   `firmware/Makefile` default). `0xA5` then rejects any staged config with `enabled != 0`
   **or** `nag_mode != 0` with `2` (DISABLED_IN_ROUTE1, counted), even when parked, so an
   M2a image can never arm cooperative steering or the Tesla hands-on nag. Only an M3 build
-  (`make FSD_ALLOW_M3_COOP=1`) accepts either.
+  (`make FSD_ALLOW_M3_COOP=1`) accepts either. The same lock applies to `0xA6` requests.
 
 `FsdHostGateResult` (1 byte): `0` OK, `1` LOCKED_DRIVING, `2` DISABLED_IN_ROUTE1,
 `3` UNKNOWN_CMD (also used for an invalid argument or a config that fails validation).
@@ -124,6 +126,7 @@ bytes 6..  : payload, len = dlc_to_len[DLC] = {0..8,12,16,20,24,32,48,64}
 | `0xA3` | Active config read | `p1` = chunk index | `FsdHybridConfig` bytes `[64*p1 ..]`: chunk 0 = 64 B, chunk 1 = 32 B, chunk ≥ 2 = 0 B. |
 | `0xA4` | Config stage word | `p1` = **byte offset** (even, `p1+2 ≤ 96`), `p2` = u16 value | gate. Writes `p2` (LE) into the staging buffer. A bad offset returns `3`. Locked returns `1` and stages nothing. |
 | `0xA5` | Config commit | – | gate. On M2a builds, a staged config with `enabled != 0` **or** `nag_mode != 0` returns `2` (§1). Otherwise runs `fsd_hybrid_update_config_from_host(staged)`. A bad magic, version, CRC or range returns `3`. The staging buffer then resets to the active config. |
+| `0xA6` | Set runtime modes | `p1` = coop (0 off, 1 on), `p2` = nag (0 off, 1 KillNag, 2 SLNag). Either may be `0xFF` to leave unchanged. | One byte. Invalid 16-bit fields return `3`. M2a rejects enabling either feature with `2`. Success returns `0`, reseals the active config and replaces any partial staging buffer. |
 | `0xA8` | Microsecond timer | – | u32 LE (free-running TIM2, wraps every ~71.6 min). |
 | `0xB1` | Set fan power | `p1` = percent, clamped to 0..100 | gate (always `0`). |
 | `0xB2` | Fan RPM | – | u16 LE. |
@@ -131,13 +134,20 @@ bytes 6..  : payload, len = dlc_to_len[DLC] = {0..8,12,16,20,24,32,48,64}
 | `0xC1` | Hardware type | – | u8: 6 = Dos, 9 = Tres. |
 | `0xC2` | CAN health | `p1` = bus (< 3) | Panda `can_health_t` (64 B, packed), or 0 bytes. A snapshot the CAN ISRs maintain (error fields refresh on CAN error interrupts); the request never reads controller registers, so it cannot clear FDCAN `LEC`/`DLEC`. |
 | `0xC3` | MCU UID | – | 12 B. |
-| `0xD1` | Enter bootloader | `p1=0`: ST ROM DFU. `p1=1`: Panda bootstub softloader. | gate (`3` if `p1 > 1`). On `0`, the reply is sent first; the next 100 ms tick re-checks the gate and enters the bootloader only if maintenance is **still** unlocked. Otherwise the request is cancelled (counted in `rejected_cnt`). |
-| `0xD6` | Firmware version | – | ASCII `fsd-hybrid-m2a`, no NUL. |
-| `0xD8` | MCU reset | – | gate. On `0`, the next tick re-checks the gate and resets only if still unlocked (as `0xD1`). |
+| `0xD1` | Enter bootloader | `p1=0`: ST ROM DFU. `p1=1`: Panda bootstub softloader. | gate (`3` if `p1 > 1`). On `0`, the firmware replies first. Execution waits for the next 100 ms tick. Coop entry or a failed tick recheck cancels the request and increments `maint_cancel_cnt` and `rejected_cnt`. |
+| `0xD6` | Firmware version | – | ASCII `fsd-hybrid-m3.2.7`, `fsd-hybrid-m2a` or `fsd-hybrid-m2a-listen`, no NUL. |
+| `0xD8` | MCU reset | – | gate. On `0`, the next tick rechecks for coop intervention as for `0xD1`. |
 | `0xF1` | Clear queue | `p1=0xFFFF`: clear the CAN mirror RX queue. | gate `0`. Any other `p1` (TX queue clear) returns `2` and is counted. |
 | `0xF3` | 845 alive ping | – | 0 bytes. Only tells bootkick that the SOM is up. |
 | `0xD3` / `0xD4` | Panda firmware signature read | – | Not supported: empty reply. Check images offline with `firmware/tools/verify_signed.py` (§7). |
 | `0xC5 0xDB 0xDC 0xDE 0xDF 0xE5 0xE7 0xE9 0xEA 0xF8` | Panda debug relay, OBD mux, safety mode, bitrate, alt experience, loopback, power save, TX whitelist ×2, disable heartbeat | any | gate `2`, counted in `rejected_cnt`. |
+
+### Runtime selections (M3 `fsd-hybrid-m3.2.7`)
+
+`0xA6` applies both fields atomically. Read `0xA2` bits 3, 8 and 9 for the selected modes.
+These flags change immediately. Disabling active coop starts a bounded return to OEM steering.
+Leaving an injecting SLNag starts a 320 ms release to live OEM torque while its guards hold.
+A successful request discards any staged full config, so restart an interrupted upload.
 
 ### Config upload sequence (parked only)
 

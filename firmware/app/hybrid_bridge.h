@@ -13,9 +13,9 @@
  *
  * Runs only from ISRs that share one NVIC priority (CAN RX/TX, USB, SPI, 10 Hz tick), so
  * calls never nest and need no locking. All hardware access goes through FsdFwHal; every
- * callback is required (non-NULL). The 845 host can only read state, set fan power, and
- * (parked only) update config / reset / enter DFU. It has no path to CAN TX, the relay,
- * or the hybrid state machine, and its silence has no effect on any of them.
+ * callback is required (non-NULL). The 845 can read state, set fan power, select runtime
+ * modes, upload config while parked and request reset / DFU outside coop intervention.
+ * Host silence has no effect on the FSM. The host cannot command CAN TX or the relay.
  *
  * Relay readback: Panda hardware has no relay-contact feedback pin. hal.relay_driven() (and
  * FsdFwStatusV1.relay_driven) only reflects the harness driver's commanded coil state. A
@@ -37,7 +37,7 @@
 
 /*
  * Boot-time coop default (M3 builds only): 1 boots with cfg.enabled = 1. The host can still toggle
- * it at runtime through the parked-only 0xA4/0xA5 config gate; config changes stay RAM-only.
+ * it at runtime through 0xA6; config changes stay RAM-only.
  */
 #ifndef FSD_DEFAULT_COOP_ENABLED
 #define FSD_DEFAULT_COOP_ENABLED 0
@@ -50,7 +50,7 @@
 #if FSD_PASSIVE_LISTEN_ONLY
 #define FSD_FW_VERSION_STR "fsd-hybrid-m2a-listen"
 #elif FSD_ALLOW_M3_COOP
-#define FSD_FW_VERSION_STR "fsd-hybrid-m3.2.6"
+#define FSD_FW_VERSION_STR "fsd-hybrid-m3.2.7"
 #else
 #define FSD_FW_VERSION_STR "fsd-hybrid-m2a"
 #endif
@@ -74,6 +74,7 @@
 #define FSD_REQ_CONFIG_READ     0xA3U
 #define FSD_REQ_CONFIG_STAGE    0xA4U
 #define FSD_REQ_CONFIG_COMMIT   0xA5U
+#define FSD_REQ_SET_RUNTIME_MODES 0xA6U
 #define FSD_REQ_GET_MICROS      0xA8U
 #define FSD_REQ_SET_FAN_POWER   0xB1U
 #define FSD_REQ_GET_FAN_RPM     0xB2U
@@ -205,7 +206,7 @@ typedef struct {
 
   uint8_t pending_maint_req;      /* 0xD1 / 0xD8 accepted, executed by the next tick if still unlocked */
   uint8_t pending_dfu_mode;
-  uint32_t maint_cancel_cnt;      /* Deferred DFU / reset cancelled by the tick re-check */
+  uint32_t maint_cancel_cnt;      /* Deferred DFU / reset cancelled by coop intervention */
 
   FsdTelemetryV1 telem_stage[FSD_FW_TRANSPORT_CNT];
   bool telem_staged[FSD_FW_TRANSPORT_CNT];
@@ -309,6 +310,18 @@ static inline void fsd_fw_mirror(FsdFw *fw, const CANPacket_t *pkt) {
   }
 }
 
+/* A short intervention may start and finish between supervisor ticks. Cancel on
+ * entry as well as at the tick, so a later exit cannot revive an accepted request. */
+static inline void fsd_fw_recheck_maintenance(FsdFw *fw, uint32_t now_us) {
+  if (fw->pending_maint_req != 0U) {
+    const FsdHostCmd cmd = (fw->pending_maint_req == FSD_REQ_ENTER_DFU) ? FSD_HOST_CMD_ENTER_DFU : FSD_HOST_CMD_MCU_RESET;
+    if (fsd_hybrid_check_host_cmd(&fw->ctx, cmd, now_us) != FSD_HOST_OK) {
+      fw->pending_maint_req = 0U;
+      fw->maint_cancel_cnt++;
+    }
+  }
+}
+
 /*
  * CAN RX ISR hook (Modify-on-Forward). Classic data frames run through the core FSM; CAN-FD
  * and remote (RTR) frames are never interpreted and route untouched 0 <-> 2 while the relay
@@ -362,6 +375,9 @@ static inline void fsd_fw_on_can_rx(FsdFw *fw, const CANPacket_t *rx, uint32_t n
     modified = memcmp(tx.data, rx->data, len) != 0;
     if (is_x488) {
       x488_pkt = pkt;
+      if (fw->ctx.state == HYBRID_STATE_COOP_ACTIVE) {
+        fsd_fw_recheck_maintenance(fw, now_us);
+      }
     }
   } else if (fsd_hybrid_want_relay_intercept(&fw->ctx)) {
     dest = (bus == FSD_BUS_PARTY)    ? (int)FSD_BUS_AP_PARTY
@@ -421,6 +437,8 @@ static inline void fsd_fw_on_can_rx(FsdFw *fw, const CANPacket_t *rx, uint32_t n
  */
 static inline void fsd_fw_tick_10hz(FsdFw *fw, uint32_t now_us, uint8_t harness_status, bool can_ready,
                                     bool ignition_line, uint16_t voltage_mv) {
+  /* Check before the supervisor can transition from an intervention to bypass. */
+  fsd_fw_recheck_maintenance(fw, now_us);
   fw->harness_status = harness_status;
   fw->can_ready = can_ready;
   fw->voltage_mv = voltage_mv;
@@ -452,14 +470,11 @@ static inline void fsd_fw_tick_10hz(FsdFw *fw, uint32_t now_us, uint8_t harness_
     fw->recent_host_ping = false;
   }
 
-  /* Deferred 0xD1 / 0xD8 (reply already sent): act only if maintenance is STILL unlocked now */
+  /* Execute a deferred 0xD1 / 0xD8 only after this tick has rechecked the gate. */
   if (fw->pending_maint_req != 0U) {
     const uint8_t req = fw->pending_maint_req;
     fw->pending_maint_req = 0U;
-    const FsdHostCmd cmd = (req == FSD_REQ_ENTER_DFU) ? FSD_HOST_CMD_ENTER_DFU : FSD_HOST_CMD_MCU_RESET;
-    if (fsd_hybrid_check_host_cmd(&fw->ctx, cmd, now_us) != FSD_HOST_OK) {
-      fw->maint_cancel_cnt++;
-    } else if (req == FSD_REQ_ENTER_DFU) {
+    if (req == FSD_REQ_ENTER_DFU) {
       fw->hal.enter_dfu(fw->pending_dfu_mode);
     } else {
       fw->hal.mcu_reset();
@@ -606,6 +621,20 @@ static inline uint32_t fsd_fw_on_host_control(FsdFw *fw, uint8_t transport, uint
         n = fsd_fw_gate_reply(fsd_hybrid_update_config_from_host(ctx, &fw->cfg_stage, now_us), resp);
       }
       fw->cfg_stage = ctx->cfg; /* Next staging session starts from the active config */
+      break;
+
+    case FSD_REQ_SET_RUNTIME_MODES:
+      /* Validate both full-width setup fields before narrowing or changing either mode. */
+      if (((param1 > 1U) && (param1 != 0xFFU)) || ((param2 > 2U) && (param2 != 0xFFU))) {
+        n = fsd_fw_gate_reply(FSD_HOST_ERR_UNKNOWN_CMD, resp);
+      } else if (!fw->allow_m3_coop && ((param1 == 1U) || (param2 == 1U) || (param2 == 2U))) {
+        n = fsd_fw_reject(fw, request, resp);
+      } else {
+        const int8_t coop = (param1 == 0xFFU) ? -1 : (int8_t)param1;
+        const int8_t nag = (param2 == 0xFFU) ? -1 : (int8_t)param2;
+        n = fsd_fw_gate_reply(fsd_hybrid_set_runtime_modes(ctx, coop, nag, now_us), resp);
+        fw->cfg_stage = ctx->cfg;
+      }
       break;
 
     case FSD_REQ_GET_MICROS:

@@ -2,14 +2,14 @@
 through the stock Comma bootstub softloader (flasher.h). Python 3 stdlib only.
 
   python3 -m host.flash_panda firmware/build/fsd_hybrid_dos_f4.bin.signed [--transport usb|spi]
-      [--pub firmware/tools/certs/debug.pub] [--dry-run] [--skip-bootstub-enter] [--uid UID]
+      [--pub firmware/tools/certs/debug.pub] [--dry-run] [--skip-bootstub-enter | --gpio-bootstub] [--uid UID]
       [--expect-version fsd-hybrid-]
 
 Order (nothing touches flash before every check has passed):
   1. validate the .bin.signed offline (exact bootstub.c rules + RSA-1024/SHA-1 signature);
   2. read hw_type (0xC1) and refuse an image whose app base does not belong to that board;
   3. app firmware (0xDDCC): 0xD1 param1=1. fsd-hybrid answers with a 1-byte gate (non-zero =
-     maintenance locked: refuse); stock Panda firmware reboots at once (0-byte reply/disconnect);
+     refused). Stock firmware reboots immediately. Optional C3 Dos GPIO recovery uses ROM DFU instead.
   4. reconnect only to the same Panda (PID 0xDDEE, same MCU UID, same hw_type); refuse to start when
      several Pandas are attached and no --uid picks one;
   5. bootstub: echo 0xB0, unlock 0xB1 (prog_ptr must be the app base), erase sectors 1..last_sector
@@ -19,10 +19,12 @@ Order (nothing touches flash before every check has passed):
 """
 
 import argparse
+import ctypes
 import importlib.util
 import struct
 import sys
 import time
+from contextlib import ExitStack, closing
 from itertools import accumulate
 from pathlib import Path
 
@@ -92,6 +94,74 @@ def wait_for(open_fn, timeout_s, what):
       time.sleep(0.25)
 
 
+GPIO_ROOT = Path("/sys/class/gpio")
+
+
+def _dfuse_erase_sector1(dfu):
+  """DfuSe command block zero, exactly one page erase at the Dos application base."""
+  transfer = dfu.lib.libusb_control_transfer
+  status = ctypes.create_string_buffer(6)
+
+  def get_status():
+    if transfer(dfu.h, 0xA1, 3, 0, 0, status, 6, 1000) != 6:
+      raise FlashError("0483:df11 DFU_GETSTATUS failed")
+    return status.raw[0], status.raw[4], int.from_bytes(status.raw[1:4], "little")
+
+  error, state, _ = get_status()
+  if state == 10:  # dfuERROR on entry
+    if transfer(dfu.h, 0x21, 4, 0, 0, None, 0, 1000) != 0:
+      raise FlashError("0483:df11 DFU_CLRSTATUS failed")
+    error, state, _ = get_status()
+  if error or state != 2:
+    raise FlashError(f"0483:df11 not idle (status {error}, state {state})")
+  command = struct.pack("<BI", 0x41, 0x08004000)
+  if transfer(dfu.h, 0x21, 1, 0, 0, command, len(command), 1000) != len(command):
+    raise FlashError("0483:df11 Sector 1 erase command failed")
+  deadline = time.monotonic() + ERASE_TIMEOUT_MS / 1000
+  while True:
+    error, state, delay_ms = get_status()
+    if error or state not in (3, 4, 5):
+      raise FlashError(f"0483:df11 Sector 1 erase failed (status {error}, state {state})")
+    if state == 5:  # dfuDNLOAD-IDLE
+      return
+    delay = max(delay_ms, 1) / 1000
+    if time.monotonic() + delay > deadline:
+      raise FlashError("0483:df11 Sector 1 erase timed out")
+    time.sleep(delay)
+
+
+def _gpio_bootstub(usb_path, wait_s):
+  boot, reset = GPIO_ROOT / "gpio134", GPIO_ROOT / "gpio124"
+  for pin in (boot, reset):
+    for name in ("direction", "value"):
+      if not (pin / name).exists():
+        raise FlashError(f"missing C3 sysfs GPIO {pin / name}")
+
+  def pulse():
+    (reset / "value").write_text("1")
+    time.sleep(0.1)
+    (reset / "value").write_text("0")
+    time.sleep(0.1)
+
+  try:
+    with ExitStack() as cleanup:
+      # Restore each output even if a later setup, USB transfer or reset fails.
+      for pin in (reset, boot):
+        (pin / "direction").write_text("out")
+        cleanup.callback((pin / "direction").write_text, "in")
+      (boot / "value").write_text("1")
+      cleanup.callback(pulse)
+      cleanup.callback((boot / "value").write_text, "0")
+      pulse()
+      rom = wait_for(lambda: pc.UsbInterface(0x0483, (0xDF11,)), wait_s, "ST ROM DFU 0483:df11")
+      with closing(rom) as dfu:
+        if dfu.usb_path() != usb_path:
+          raise FlashError("0483:df11 on a different USB port from the Dos, refusing erase")
+        _dfuse_erase_sector1(dfu)
+  except OSError as e:
+    raise FlashError(f"C3 GPIO / 0483:df11 recovery failed: {e}") from e
+
+
 def _bootstub_cmd(t, req, value=0, timeout_ms=None, ok_values=(0xFF,)):
   """flasher.h reply: ff <ok> req ~req de ad d0 0d <prog_ptr u32 LE>."""
   r = t.control_in(req, value, 0, 12, timeout_ms=timeout_ms)
@@ -139,10 +209,12 @@ def open_pinned(open_fn, pid, uid, hw):
 
 
 def flash(img, open_fn, pub_path=DEFAULT_PUB, dry_run=False, skip_enter=False, log=print, wait_s=15.0,
-          uid=None, expect_version="fsd-hybrid-"):
+          uid=None, expect_version="fsd-hybrid-", gpio_bootstub=False):
   """open_fn(pids, uid) -> transport (raises TransportError when absent, AmbiguousPanda when several
   Pandas match and uid is None)."""
   img_hw = validate_image(img, pub_path)
+  if gpio_bootstub and (img_hw != 6 or skip_enter):
+    raise FlashError("--gpio-bootstub requires a C3 Dos image and cannot use --skip-bootstub-enter")
   board = BOARDS[img_hw]
   if len(img) % 4:
     raise FlashError(f"image length {len(img)} is not a multiple of 4 (flash is written in words)")
@@ -166,19 +238,30 @@ def flash(img, open_fn, pub_path=DEFAULT_PUB, dry_run=False, skip_enter=False, l
       log("dry run: stopping before the bootloader")
       return 0
     if not t.bootstub:
-      try:
-        r = t.control_in(0xD1, 1, 0, 1)
-      except pc.TransportError:
-        r = None  # stock firmware reboots straight into the bootstub: the link drops
-      if r:
-        if r[0] != 0:
-          raise FlashError(f"0xD1 refused: gate {r[0]} ({protocol.GATE_NAMES.get(r[0], '?')}); "
-                           "park with ignition off (maintenance unlocked) and retry")
-      t.close()
-      t = None
+      if gpio_bootstub:
+        if not hasattr(t, "usb_path"):
+          raise FlashError("--gpio-bootstub requires a USB Dos")
+        if pc.PandaMonitorClient(t).get_status()["state"] in (3, 4):
+          raise FlashError("GPIO reset refused during cooperative steering or return")
+        usb_path = t.usb_path()
+        t.close()
+        t = None
+        log("C3 GPIO recovery: erasing only Sector 1 via ST ROM DFU 0483:df11")
+        _gpio_bootstub(usb_path, wait_s)
+      else:
+        try:
+          r = t.control_in(0xD1, 1, 0, 1)
+        except pc.TransportError:
+          r = None  # stock firmware reboots straight into the bootstub: the link drops
+        if r:
+          if r[0] != 0:
+            raise FlashError(f"0xD1 refused: gate {r[0]} ({protocol.GATE_NAMES.get(r[0], '?')}); "
+                             "stop and disengage cooperative steering before retrying")
+        t.close()
+        t = None
       log("waiting for the bootstub softloader (0xDDEE) of the same Panda")
       t = wait_for(lambda: open_pinned(open_fn, pc.BOOTSTUB_PID, target_uid, img_hw), wait_s,
-                   f"Panda {target_uid.hex()} to re-enumerate as the bootstub after 0xD1 (nothing was erased)")
+                   f"Panda {target_uid.hex()} to re-enumerate as the bootstub (3801:ddee)")
     elif t.control_in(0xC1, 0, 0, 1) != bytes([img_hw]):
       raise FlashError("bootstub hw_type differs from the image: refusing")
 
@@ -227,6 +310,8 @@ def main(argv=None):
   ap.add_argument("--transport", choices=["auto", "usb", "spi"], default="auto")
   ap.add_argument("--pub", default=str(DEFAULT_PUB), help="ssh-rsa public key the bootstub trusts")
   ap.add_argument("--dry-run", action="store_true", help="validate + hw_type check only, no flashing")
+  ap.add_argument("--gpio-bootstub", action="store_true", help="C3 Dos bench recovery via GPIO and ROM DFU "
+                  "(erases app Sector 1 before entering the bootstub)")
   ap.add_argument("--skip-bootstub-enter", action="store_true", help="Panda is already in the bootstub")
   ap.add_argument("--uid", "--serial", dest="uid", help="MCU UID / USB serial (24 hex) of the Panda to flash; "
                   "required when more than one Panda is attached")
@@ -236,7 +321,7 @@ def main(argv=None):
     img = Path(args.image).read_bytes()
     return flash(img, lambda pids, uid: pc.open_transport(args.transport, pids, uid), args.pub,
                  dry_run=args.dry_run, skip_enter=args.skip_bootstub_enter, uid=args.uid,
-                 expect_version=args.expect_version)
+                 expect_version=args.expect_version, gpio_bootstub=args.gpio_bootstub)
   except (FlashError, protocol.ProtocolError, OSError) as e:  # TransportError is an OSError
     print(f"flash_panda: error: {e}", file=sys.stderr)
     return 1

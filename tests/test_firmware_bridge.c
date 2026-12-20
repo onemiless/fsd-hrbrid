@@ -517,12 +517,8 @@ static void test_845_isolation(void) {
   ASSERT_EQ(ctrl(&fw, FSD_REQ_MIRROR_RESET, 0U, 0U, resp, sim.now_us), 0U);
   ASSERT_EQ(hw.mirror_reset_calls, 1U);
 
-  /* Maintenance is locked while driving */
+  /* Full config remains locked while driving, even outside a coop intervention. */
   const FsdHybridConfig before = fw.ctx.cfg;
-  ASSERT_EQ(ctrl(&fw, FSD_REQ_ENTER_DFU, FSD_FW_DFU_SOFTLOADER, 0U, resp, sim.now_us), 1U);
-  ASSERT_EQ(resp[0], FSD_HOST_ERR_LOCKED_DRIVING);
-  ASSERT_EQ(ctrl(&fw, FSD_REQ_MCU_RESET, 0U, 0U, resp, sim.now_us), 1U);
-  ASSERT_EQ(resp[0], FSD_HOST_ERR_LOCKED_DRIVING);
   ASSERT_EQ(ctrl(&fw, FSD_REQ_CONFIG_STAGE, 4U, 0x0101U, resp, sim.now_us), 1U);
   ASSERT_EQ(resp[0], FSD_HOST_ERR_LOCKED_DRIVING);
   ASSERT_EQ(ctrl(&fw, FSD_REQ_CONFIG_COMMIT, 0U, 0U, resp, sim.now_us), 1U);
@@ -530,7 +526,7 @@ static void test_845_isolation(void) {
   ASSERT_EQ(hw.dfu_calls, 0U);
   ASSERT_EQ(hw.reset_calls, 0U);
   ASSERT_EQ(memcmp(&fw.ctx.cfg, &before, sizeof(before)), 0);
-  ASSERT_EQ(fw.ctx.host_stats.rejected_cnt, rejected + 4U);
+  ASSERT_EQ(fw.ctx.host_stats.rejected_cnt, rejected + 2U);
 
   /* Fan control is always allowed and clamped */
   ASSERT_EQ(ctrl(&fw, FSD_REQ_SET_FAN_POWER, 150U, 0U, resp, sim.now_us), 1U);
@@ -847,33 +843,94 @@ static void test_forward_enqueue_failure_latches_bypass(void) {
   ASSERT_EQ(last_evt.guard_reason, FSD_GUARD_FWD_TX_ABORTED);
 }
 
-/* 8. Deferred 0xD1 / 0xD8 re-check the gate on the tick and cancel if driving evidence arrived */
+/* 8. Both requests recheck coop intervention at the next tick. */
 static void test_deferred_maintenance_recheck(void) {
+  const uint8_t requests[] = {FSD_REQ_MCU_RESET, FSD_REQ_ENTER_DFU};
+  for (uint32_t i = 0U; i < sizeof(requests); i++) {
+    FsdFw fw;
+    TestBusSim sim = {0};
+    uint8_t resp[FSD_FW_CTRL_MAX_RESP];
+    fw_reset(&fw, FSD_FW_HW_TYPE_TRES);
+    fw.allow_m3_coop = true;
+    ASSERT_EQ(ctrl(&fw, requests[i], 0U, 0U, resp, 0U), 1U);
+    ASSERT_EQ(resp[0], FSD_HOST_OK);
+    ASSERT_EQ(hw.reset_calls + hw.dfu_calls, 0U);
+    fw_tick(&fw, &sim);
+    ASSERT_EQ(hw.reset_calls + hw.dfu_calls, 1U);
+    fw_arm(&fw, &sim, 25.0f);
+    ASSERT_EQ(ctrl(&fw, FSD_REQ_SET_RUNTIME_MODES, 1U, 0xFFU, resp, sim.now_us), 1U);
+    ASSERT_EQ(resp[0], FSD_HOST_OK);
+    ASSERT_EQ(ctrl(&fw, requests[i], 0U, 0U, resp, sim.now_us), 1U);
+    ASSERT_EQ(resp[0], FSD_HOST_OK);
+    const uint32_t rejected = fw.ctx.host_stats.rejected_cnt;
+    const Cycle steer = {25.0f, 2.0f, 1.8f, 1U, FSD_EAC_ACTIVE, FSD_AP_ACTIVE_FSD, 2U, 4U,
+                         FSD_GEAR_D, 2.0f, FSD_STEER_CTRL_FSD, 0U};
+    (void)fw_cycle(&fw, &sim, &steer);
+    ASSERT_EQ(fw.ctx.state, HYBRID_STATE_COOP_ACTIVE);
+    ASSERT_EQ(fw.pending_maint_req, 0U);
+    if (i == 1U) {
+      ASSERT_EQ(ctrl(&fw, FSD_REQ_SET_RUNTIME_MODES, 0U, 0xFFU, resp, sim.now_us), 1U);
+      ASSERT_EQ(resp[0], FSD_HOST_OK);
+      ASSERT_EQ(fw.ctx.state, HYBRID_STATE_COOP_RETURNING);
+    }
+    fw_tick(&fw, &sim);
+    ASSERT_EQ(fw.maint_cancel_cnt, 1U);
+    ASSERT_EQ(fw.pending_maint_req, 0U);
+    ASSERT_EQ(fw.ctx.host_stats.rejected_cnt, rejected + 1U);
+    ASSERT_EQ(ctrl(&fw, requests[i], 0U, 0U, resp, sim.now_us), 1U);
+    ASSERT_EQ(resp[0], FSD_HOST_ERR_LOCKED_DRIVING);
+    /* Independently exercise the final tick check with an already pending request. */
+    fw.pending_maint_req = requests[i];
+    fw_tick(&fw, &sim);
+    ASSERT_EQ(fw.maint_cancel_cnt, 2U);
+    ASSERT_EQ(fw.pending_maint_req, 0U);
+    fw_run(&fw, &sim, &CYC_PARKED, 40);
+    ASSERT_EQ(hw.reset_calls + hw.dfu_calls, 1U);
+  }
+}
+
+static void test_runtime_mode_request(void) {
   FsdFw fw;
   TestBusSim sim = {0};
   uint8_t resp[FSD_FW_CTRL_MAX_RESP];
-  fw_reset(&fw, FSD_FW_HW_TYPE_TRES);
-  fw_run(&fw, &sim, &CYC_PARKED, 40);
-  ASSERT_EQ(ctrl(&fw, FSD_REQ_MCU_RESET, 0U, 0U, resp, sim.now_us), 1U);
-  ASSERT_EQ(resp[0], FSD_HOST_OK);
-  ASSERT_EQ(ctrl(&fw, FSD_REQ_ENTER_DFU, FSD_FW_DFU_ROM_BOOTLOADER, 0U, resp, sim.now_us), 1U);
-  ASSERT_EQ(resp[0], FSD_HOST_OK);
-  const uint32_t rejected = fw.ctx.host_stats.rejected_cnt;
-
-  /* Car shifts into Drive and rolls within the 100 ms before the tick */
-  const Cycle roll = {3.0f, 0.0f, 0.0f, 0U, FSD_EAC_AVAILABLE, FSD_AP_AVAILABLE, 1U, 0U, FSD_GEAR_D, 0.0f, 0U, 0U};
-  for (int i = 0; i < 4; i++) {
-    (void)fw_cycle(&fw, &sim, &roll);
+  fw_reset(&fw, FSD_FW_HW_TYPE_DOS);
+  fw.allow_m3_coop = false;
+  ASSERT_EQ(FSD_REQ_SET_RUNTIME_MODES, 0xA6U);
+  const FsdHybridConfig before = fw.ctx.cfg;
+  const uint16_t bad[][2] = {{2U, 0U}, {1U, 3U}, {0x100U, 0U}, {0U, 0x1FFU}};
+  for (uint32_t i = 0U; i < sizeof(bad) / sizeof(bad[0]); i++) {
+    ASSERT_EQ(ctrl(&fw, 0xA6U, bad[i][0], bad[i][1], resp, 0U), 1U);
+    ASSERT_EQ(resp[0], FSD_HOST_ERR_UNKNOWN_CMD);
   }
-  fw_tick(&fw, &sim);
-  ASSERT_EQ(hw.reset_calls, 0U);
-  ASSERT_EQ(hw.dfu_calls, 0U);
-  ASSERT_EQ(fw.maint_cancel_cnt, 1U);
-  ASSERT_EQ(fw.pending_maint_req, 0U);
-  ASSERT_EQ(fw.ctx.host_stats.rejected_cnt, rejected + 1U);
-  /* Cancelled for good: parking again does not resurrect it */
-  fw_run(&fw, &sim, &CYC_PARKED, 40);
-  ASSERT_EQ(hw.dfu_calls + hw.reset_calls, 0U);
+  for (uint16_t mode = 0U; mode <= 2U; mode++) {
+    ASSERT_EQ(ctrl(&fw, 0xA6U, mode == 0U ? 1U : 0U, mode, resp, 0U), 1U);
+    ASSERT_EQ(resp[0], FSD_HOST_ERR_DISABLED_IN_ROUTE1);
+  }
+  ASSERT_EQ(fw.ctx.host_stats.rejected_cnt, 3U);
+  ASSERT_EQ(ctrl(&fw, 0xA6U, 0U, 0xFFU, resp, 0U), 1U);
+  ASSERT_EQ(resp[0], FSD_HOST_OK);
+  ASSERT_EQ(memcmp(&before, &fw.ctx.cfg, sizeof(before)), 0);
+  fw.allow_m3_coop = true;
+  ASSERT_EQ(ctrl(&fw, 0xA6U, 1U, 2U, resp, 0U), 1U);
+  ASSERT_EQ(resp[0], FSD_HOST_OK);
+  ASSERT_EQ(fw.ctx.state, HYBRID_STATE_BOOT_BYPASS);
+  ASSERT_TRUE(fsd_config_validate(&fw.ctx.cfg));
+  ASSERT_TRUE((fsd_fw_build_status(&fw, 0U).flags & FSD_FW_FLAG_NAG_SL) != 0U);
+  fw_arm(&fw, &sim, 20.0f);
+  fw.ctx.nag.sl_phase = FSD_SL_WAIT;
+  fw.ctx.nag.sl_output_raw = 1980U;
+  ASSERT_EQ(ctrl_on(&fw, FSD_FW_TRANSPORT_SPI, 0xA6U, 0xFFU, 1U, resp, sim.now_us), 1U);
+  ASSERT_EQ(resp[0], FSD_HOST_OK);
+  ASSERT_EQ(fw.ctx.nag.sl_phase, FSD_SL_RELEASE);
+  const uint16_t flags = fsd_fw_build_status(&fw, sim.now_us).flags;
+  ASSERT_TRUE((flags & FSD_FW_FLAG_NAG_KILL) && (flags & FSD_FW_FLAG_COOP_ENABLED));
+  ASSERT_EQ(flags & (FSD_FW_FLAG_NAG_SL | FSD_FW_FLAG_MAINT_UNLOCKED), 0U);
+  ASSERT_EQ(memcmp(&fw.cfg_stage, &fw.ctx.cfg, sizeof(before)), 0);
+  ASSERT_TRUE(fsd_config_validate(&fw.ctx.cfg));
+  ASSERT_EQ(ctrl(&fw, 0xA6U, 0U, 0xFFU, resp, sim.now_us), 1U);
+  ASSERT_EQ(resp[0], FSD_HOST_OK);
+  ASSERT_EQ(fw.ctx.cfg.nag_mode, FSD_NAG_MODE_KILL);
+  ASSERT_EQ(fw.ctx.cfg.enabled, 0U);
 }
 
 static void test_hw4_das_status_cadence(void) {
@@ -925,7 +982,7 @@ static void test_stale_oem_idle_evidence_locks_parked_branch(void) {
     g = fsd_hybrid_host_gate_ctx(&fw.ctx, sim.now_us);
     ASSERT_TRUE(g.gear_fresh && (g.gear == FSD_GEAR_P) && g.esp_b_fresh && g.standstill);
     ASSERT_TRUE(!fsd_host_maintenance_unlocked(&g));
-    ASSERT_EQ(ctrl(&fw, FSD_REQ_MCU_RESET, 0U, 0U, resp, sim.now_us), 1U);
+    ASSERT_EQ(ctrl(&fw, FSD_REQ_CONFIG_COMMIT, 0U, 0U, resp, sim.now_us), 1U);
     ASSERT_EQ(resp[0], FSD_HOST_ERR_LOCKED_DRIVING);
     ASSERT_EQ(fw.pending_maint_req, 0U);
   }
@@ -1164,7 +1221,7 @@ static void test_m3_default_boot_parked_toggle(void) {
   if (FSD_PASSIVE_LISTEN_ONLY) {
     ASSERT_EQ(strcmp(FSD_FW_VERSION_STR, "fsd-hybrid-m2a-listen"), 0);
   } else if (FSD_ALLOW_M3_COOP) {
-    ASSERT_EQ(strcmp(FSD_FW_VERSION_STR, "fsd-hybrid-m3.2.6"), 0);
+    ASSERT_EQ(strcmp(FSD_FW_VERSION_STR, "fsd-hybrid-m3.2.7"), 0);
   } else {
     ASSERT_EQ(strcmp(FSD_FW_VERSION_STR, "fsd-hybrid-m2a"), 0);
   }
@@ -1252,6 +1309,7 @@ int main(void) {
   test_mailbox_failure_latches_bypass();
   test_forward_enqueue_failure_latches_bypass();
   test_deferred_maintenance_recheck();
+  test_runtime_mode_request();
   test_stale_oem_idle_evidence_locks_parked_branch();
   test_relay_settle_latch_survives_u32_wrap();
   test_can_not_ready_blocks_interception();

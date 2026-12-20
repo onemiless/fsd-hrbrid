@@ -11,8 +11,7 @@ Per Panda connection it records <data-dir>/sessions/<YYYYMMDD_HHMMSS>/:
   status.jsonl        2 Hz FsdFwStatusV1 and per-bus CAN health snapshots
   session.json        metadata + clock anchor
 The Panda never depends on this process: a crash, restart or unplug changes nothing on the CAN side.
-Its only write is the user's coop toggle (<data-dir>/coop_control.json), applied through the firmware's
-parked-only 0xA4/0xA5 config gate and attempted only while the Panda reports MAINT_UNLOCKED.
+The monitor syncs coop_control.json and nag_control.json through the firmware's 0xA6 runtime gate.
 """
 
 import argparse
@@ -437,11 +436,8 @@ class MonitorDaemon:
           live.session = None
 
   def _sync_config(self, c, st):
-    """Push coop_control.json + nag_control.json desired modes to the Panda, only while it reports
-    MAINT_UNLOCKED (parked). Both changing fields go in a single 0xA4/0xA5 commit (no double write);
-    while driving nothing is sent, so the firmware's host_rejected_cnt never counts this loop. A gate
-    of 2/3 (M2a image / bad config) latches per request key so it is not retried on this link. Returns
-    the status to publish (re-read after a successful commit)."""
+    """Sync mode changes in one 0xA6 request and refresh status on success.
+    Gate 2/3 latches per request key until a new request or reconnect."""
     cc = coop_idle(common.read_coop_control(self.data_dir))
     nc = nag_idle(common.read_nag_control(self.data_dir))
 
@@ -456,7 +452,7 @@ class MonitorDaemon:
     if coop_change or nag_change:
       coop_key = (cc["desired"], cc["updated_wall_s"])
       nag_key = (nc["desired"], nc["updated_wall_s"])
-      coop_gate = nag_gate = 1  # LOCKED_DRIVING until the firmware reports parked
+      coop_gate = nag_gate = None
       coop_latched = coop_change and self.coop_latched is not None and self.coop_latched[0] == coop_key
       nag_latched = nag_change and self.nag_latched is not None and self.nag_latched[0] == nag_key
       if coop_latched:
@@ -470,9 +466,9 @@ class MonitorDaemon:
       if nag_change and not nag_latched:
         updates["nag_mode"] = NAG_MODE_INT[nc["desired"]]
 
-      if updates and cc["maint_unlocked"]:
+      if updates:
         try:
-          gate = pc.set_config_fields(c._t, **updates)
+          gate = pc.set_runtime_modes(c._t, **updates)
         except protocol.ProtocolError:
           self._record_error()
           gate = None

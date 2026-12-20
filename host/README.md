@@ -2,7 +2,7 @@
 
 Everything in `host/` runs on the device's bare `/usr/bin/python3` (AGNOS 20.1, Python 3.12) with
 **no pip packages**: Python stdlib, `ctypes` + the system `libusb-1.0.so.0` for USB, and `ioctl` on
-`/dev/spidev0.0` (Tres) and `/dev/video*`. The host is **read-only**: it has no CAN TX path, and a
+`/dev/spidev0.0` (Tres) and `/dev/video*`. The host has no CAN TX path. A
 crash, restart or unplug never affects the Panda's CAN forwarding (see `docs/firmware-protocol.md`).
 
 | Module | Role |
@@ -133,11 +133,23 @@ inside the app, RSA-1024/SHA-1 against `--pub`, default `firmware/tools/certs/de
 an image built for the other board (Dos base `0x08004000` = hw_type 6, Tres `0x08020000` = hw_type 9).
 It only erases sectors 1..6 (never the bootstub sector 0 or provisioning), checks every 12-byte
 flasher reply and that the unlock moved `prog_ptr` to the app base. Erase gets a 5 s timeout, unlock
-and each write 2 s. The fsd-hybrid firmware enters the bootloader only when maintenance is unlocked:
-park, ignition off. Otherwise `0xD1` returns `LOCKED_DRIVING` and nothing is erased. When flashing
+and each write 2 s. Flash only on the bench or while parked. In M3.2.7, `0xD1` and `0xD8` reject
+active or returning coop and recheck at the next tick. Desktop boot with no CAN is allowed.
+Pass-through also allows reset while moving, so acceptance alone does not establish standstill. When flashing
 ends, the tool waits for the same Panda's app and checks that `0xD6` starts with `--expect-version`
 (default `fsd-hybrid-`) and that `0xA2` is CRC-valid with the right hw_type. If the Panda is already
 in the bootstub, use `--skip-bootstub-enter`. The debug key works only with `ALLOW_DEBUG` bootstubs.
+
+**C3 Dos bench recovery** — add `--gpio-bootstub` when the running Dos app can report its
+identity and status but cannot enter the softloader via `0xD1`. This option bypasses the
+firmware reset sequence and invalidates the installed app. Keep power connected. The tool
+checks the signed Dos image and refuses active or returning coop. It asserts BOOT0 (sysfs
+gpio134), pulses gpio124 high then low, and waits for ST ROM DFU `0483:df11` on the same USB
+port. The only ROM erase is DfuSe Page Erase `0x41` at `0x08004000` (Sector 1). Sector 0
+holds the bootstub and is never erased. The tool lowers BOOT0, pulses reset again, restores
+both pins to input and waits for `3801:ddee`. Normal UID-pinned flashing and verification
+then run. If interrupted after the erase, retry from the bootstub with `--skip-bootstub-enter`.
+`--dry-run` leaves GPIOs and flash untouched.
 
 ## Trim AGNOS (services and old openpilot data)
 
@@ -200,9 +212,11 @@ Two mutually exclusive switches select the Panda-side Tesla hands-on nag mode: *
 POST `{"mode":"off"|"kill"|"sl"}` to `/api/nag` (same JSON content-type guard as `/api/coop`). Read
 `nag_view` in `GET /api/live`.
 
-Like `coop_control`, `monitor_daemon` applies the desired mode only while the Panda reports
-`MAINT_UNLOCKED` (parked), through the parked-only `0xA3`/`0xA4`/`0xA5` config commit; a coop and a
-nag change that land together are sent in a single commit. All nag logic runs on the Panda MCU: the
+`monitor_daemon` sends changed COOP and nag selections together at the next status poll
+using `0xA6` (M3.2.7). The UI shows syncing until the Panda confirms the selection.
+This works while driving. Full config writes (`0xA4`/`0xA5`) still require `MAINT_UNLOCKED`.
+Turning COOP off during intervention starts a bounded steering return. Switching away from
+active SLNag takes 320 ms to restore live torque while injection remains eligible. The
 switch never writes CAN itself. M2a pass-through images reject any non-`off` mode (`M2A LOCK`). The
 firmware only rewrites the forwarded Bus 0 → Bus 2 copy of `0x370`; it never touches Bus 1 and never
 sends `TeslaDisableDriverMonitoring`.

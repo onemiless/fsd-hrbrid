@@ -59,7 +59,8 @@ typedef enum {
   FSD_SL_INTERACT = 3U,
   FSD_SL_RAMP_OUT = 4U,
   FSD_SL_REFRACTORY = 5U,
-  FSD_SL_PAUSED = 6U
+  FSD_SL_PAUSED = 6U,
+  FSD_SL_RELEASE = 7U
 } FsdSlPhase;
 
 typedef struct {
@@ -128,6 +129,23 @@ static inline void fsd_tesla_nag_sl_clear(FsdTeslaNagState *st) {
   st->time_init = false;
   st->last_us = 0U;
   st->us_rem = 0U;
+}
+
+/* Preserve validated DAS and speed samples. A second request changes the destination
+ * without restarting the release or stepping away from the last transmitted torque. */
+static inline void fsd_tesla_nag_on_mode_change(FsdTeslaNagState *st, uint8_t old_mode, uint8_t new_mode) {
+  if ((old_mode == new_mode) || (st->sl_phase == FSD_SL_RELEASE)) {
+    return;
+  }
+  st->kill_prev_hands_on_req = 0U;
+  if ((old_mode == FSD_NAG_MODE_SL) && (st->sl_output_raw != 0U) &&
+      (st->sl_phase >= FSD_SL_WAIT) && (st->sl_phase <= FSD_SL_REFRACTORY)) {
+    st->sl_rampout_base = st->sl_output_raw;
+    st->sl_phase_ms = 0U;
+    st->sl_phase = FSD_SL_RELEASE;
+  } else {
+    fsd_tesla_nag_sl_clear(st);
+  }
 }
 
 static inline void fsd_tesla_nag_on_das(FsdTeslaNagState *st, uint8_t ap_state, uint8_t hands_on_state,
@@ -288,6 +306,18 @@ static inline FsdSlResult fsd_nag_step_sl(FsdTeslaNagState *st, uint16_t source_
   st->sl_phase_ms += dt_ms;
 
   switch (st->sl_phase) {
+    case FSD_SL_RELEASE: {
+      if (st->sl_phase_ms >= FSD_SL_RAMP_OUT_MIN_MS) {
+        fsd_tesla_nag_sl_clear(st);
+        return res;  /* One untouched OEM frame before starting the selected mode. */
+      }
+      const uint32_t x = (st->sl_phase_ms * FSD_SL_Q15) / FSD_SL_RAMP_OUT_MIN_MS;
+      res.inject = true;
+      res.raw = (uint16_t)fsd_nag_lerp_raw(st->sl_rampout_base, source_raw, fsd_nag_smoothstep_q15(x));
+      st->sl_output_raw = res.raw;
+      return res;
+    }
+
     case FSD_SL_IDLE:
     case FSD_SL_PAUSED:
       fsd_nag_begin_wait(st);
@@ -395,6 +425,9 @@ static inline FsdSlResult fsd_nag_step_sl(FsdTeslaNagState *st, uint16_t source_
  * packet was modified (OEM rolling counter preserved, checksum resealed), false to forward untouched.
  */
 static inline bool fsd_tesla_nag_transform_0x370(FsdTeslaNagState *st, uint8_t nag_mode, FsdCanPacket *pkt) {
+  if (st->sl_phase == FSD_SL_RELEASE) {
+    nag_mode = FSD_NAG_MODE_SL;  /* Retain every SL injection guard through the last release frame. */
+  }
   if (nag_mode == (uint8_t)FSD_NAG_MODE_OFF) {
     st->kill_prev_hands_on_req = 0U;
     fsd_tesla_nag_sl_clear(st);
