@@ -749,6 +749,20 @@ static void test_tx_abort_on_every_relay_release(void) {
 }
 
 /* 7. A forward that cannot be enqueued latches FAULT_BYPASS with no phantom TX state */
+static void test_mailbox_failure_latches_bypass(void) {
+  FsdFw fw;
+  TestBusSim sim = {0};
+  fw_reset(&fw, FSD_FW_HW_TYPE_DOS);
+  fw_arm(&fw, &sim, 20.0f);
+  fsd_fw_forward_failed(&fw);
+  ASSERT_EQ(fw.ctx.state, HYBRID_STATE_FAULT_BYPASS);
+  ASSERT_EQ(fw.ctx.fault_mask, FSD_FAULT_FWD_TX_FAILURE);
+  ASSERT_TRUE(!hw.relay && !fw.ctx.last_tx_angle_valid);
+  ASSERT_EQ(fw.tx_overflow_cnt, 0U);
+  fsd_fw_forward_failed(&fw);
+  ASSERT_EQ(hw.abort_calls, 1U);
+}
+
 static void test_forward_enqueue_failure_latches_bypass(void) {
   FsdFw fw;
   TestBusSim sim = {0};
@@ -1150,7 +1164,7 @@ static void test_m3_default_boot_parked_toggle(void) {
   if (FSD_PASSIVE_LISTEN_ONLY) {
     ASSERT_EQ(strcmp(FSD_FW_VERSION_STR, "fsd-hybrid-m2a-listen"), 0);
   } else if (FSD_ALLOW_M3_COOP) {
-    ASSERT_EQ(strcmp(FSD_FW_VERSION_STR, "fsd-hybrid-m3.2.3"), 0);
+    ASSERT_EQ(strcmp(FSD_FW_VERSION_STR, "fsd-hybrid-m3.2.5"), 0);
   } else {
     ASSERT_EQ(strcmp(FSD_FW_VERSION_STR, "fsd-hybrid-m2a"), 0);
   }
@@ -1235,6 +1249,7 @@ int main(void) {
   test_845_isolation();
   test_control_protocol_round_trips();
   test_tx_abort_on_every_relay_release();
+  test_mailbox_failure_latches_bypass();
   test_forward_enqueue_failure_latches_bypass();
   test_deferred_maintenance_recheck();
   test_stale_oem_idle_evidence_locks_parked_branch();

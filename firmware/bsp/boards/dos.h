@@ -75,7 +75,8 @@ static void dos_set_siren(bool enabled){
 }
 
 static uint32_t dos_read_voltage_mV(void){
-  return adc_get_mV(&(const adc_signal_t) ADC_CHANNEL_DEFAULT(ADC1, 12)) * 11U;
+  // PC2 (ADC1_IN12) is the SOM GPIO on DOS. Zero marks supply voltage unavailable.
+  return 0U;
 }
 
 static bool dos_read_som_gpio (void){

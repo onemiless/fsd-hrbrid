@@ -5,7 +5,7 @@ void register_set(volatile uint32_t *addr, uint32_t val, uint32_t mask);
 void adc_init(ADC_TypeDef *adc) {
   register_set(&(ADC->CCR), ADC_CCR_TSVREFE | ADC_CCR_VBATE, 0xC30000U);
   register_set(&(adc->CR2), ADC_CR2_ADON, 0xFF7F0F03U);
-  register_set(&(adc->SMPR1), ADC_SMPR1_SMP12 | ADC_SMPR1_SMP13, 0x7FFFFFFU);
+  register_set(&(adc->SMPR1), ADC_SMPR1_SMP10 | ADC_SMPR1_SMP12 | ADC_SMPR1_SMP13, 0x7FFFFFFU);
 }
 
 static uint16_t adc_get_raw(const adc_signal_t *signal) {

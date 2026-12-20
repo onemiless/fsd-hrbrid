@@ -24,6 +24,7 @@
 #ifdef STM32H7
   #include "firmware/bsp/drivers/fdcan.h"
 #else
+  static void fsd_bsp_can_tx_failed_hook(void);
   #include "firmware/bsp/drivers/bxcan.h"
 #endif
 
@@ -41,6 +42,11 @@
 #define FAN_FALLBACK_PCT 30U
 
 static FsdFw g_fw;
+#ifdef STM32F4
+static void fsd_bsp_can_tx_failed_hook(void) {
+  fsd_fw_forward_failed(&g_fw);
+}
+#endif
 static uint8_t prev_harness_status = HARNESS_STATUS_NC;
 static uint32_t host_fan_age_s = HOST_FAN_TIMEOUT_S;
 
@@ -250,12 +256,22 @@ static void tick_handler(void) {
 
     // tick drivers at 10 Hz
     fan_tick();
-    harness_tick();  // orientation detection only runs while !harness.relay_driven
+    harness_tick();
+#ifdef STM32F4
+    // Refresh REC/TEC even after error interrupts stop.
+    for (uint8_t i = 0U; i < PANDA_CAN_CNT; i++) {
+      update_can_health_pkt(i, 0U);
+    }
+#endif
     simple_watchdog_kick();
 
     // Harness (re)plugged / flipped: physical bypass first, then re-init CAN routing one
     // controller per tick. Interception stays prohibited until CAN1 + CAN3 are back.
-    if (harness.status != prev_harness_status) {
+    // Inhibit arming on the first suspect sample. Reroute only after confirmation.
+    static uint8_t candidate = 0xFFU;
+    const bool stable = (harness.status == prev_harness_status) || (harness.status == candidate);
+    candidate = harness.status;
+    if (stable && (harness.status != prev_harness_status)) {
       g_fw.can_init_diag |= 0x40U;
       prev_harness_status = harness.status;
       fsd_fw_drop_relay(&g_fw);
@@ -263,12 +279,12 @@ static void tick_handler(void) {
       can_silent_mask = CAN_SILENT_ALL_MASK;
       request_can_reinit();
     }
-    if (g_can_reinit_pending) {
+    if (stable && g_can_reinit_pending) {
       can_reinit_step();
     }
 
     const uint32_t voltage_mV = current_board->read_voltage_mV();
-    fsd_fw_tick_10hz(&g_fw, microsecond_timer_get(), harness.status, g_can_ready, harness_check_ignition(),
+    fsd_fw_tick_10hz(&g_fw, microsecond_timer_get(), harness.status, stable && g_can_ready, harness_check_ignition(),
                      (uint16_t)MIN(voltage_mV, 0xFFFFU));
 
     // decimated to 1 Hz

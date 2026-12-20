@@ -50,7 +50,7 @@
 #if FSD_PASSIVE_LISTEN_ONLY
 #define FSD_FW_VERSION_STR "fsd-hybrid-m2a-listen"
 #elif FSD_ALLOW_M3_COOP
-#define FSD_FW_VERSION_STR "fsd-hybrid-m3.2.3"
+#define FSD_FW_VERSION_STR "fsd-hybrid-m3.2.5"
 #else
 #define FSD_FW_VERSION_STR "fsd-hybrid-m2a"
 #endif
@@ -256,6 +256,16 @@ static inline void fsd_fw_drop_relay(FsdFw *fw) {
   }
 }
 
+static inline void fsd_fw_forward_failed(FsdFw *fw) {
+  // A completion interrupt may also follow a deliberate abort during relay release.
+  if (fw->relay_engaged) {
+    fw->ctx.last_tx_angle_valid = false;
+    fsd_hybrid_enter_fault(&fw->ctx, FSD_FAULT_FWD_TX_FAILURE);
+    fw->relay_isr_drop_cnt++;
+    fsd_fw_drop_relay(fw);
+  }
+}
+
 /*
  * Hardware TX completion hook: distinguishes confirmed wire TX from software enqueue.
  * - bxCAN passes the exact completed mailbox (addr, extended) with bus_drained=false:
@@ -369,7 +379,9 @@ static inline void fsd_fw_on_can_rx(FsdFw *fw, const CANPacket_t *rx, uint32_t n
     tx.returned = 0U;
     tx.rejected = 0U;
     can_wire_set_checksum(&tx);
-    if (fw->hal.can_tx(&tx, (uint8_t)dest)) {
+    const bool queued = fw->hal.can_tx(&tx, (uint8_t)dest);
+    // process_can may synchronously report failure of the preceding mailbox.
+    if (queued && fw->relay_engaged) {
       if (bus < FSD_FW_BUS_CNT) {
         fw->can_fwd_cnt[bus]++;
       }
@@ -380,11 +392,8 @@ static inline void fsd_fw_on_can_rx(FsdFw *fw, const CANPacket_t *rx, uint32_t n
         fw->x488_last_ctrl_type = fw->ctx.last_steer_ctrl.logical_ctrl_type;
       }
     } else {
-      fw->tx_overflow_cnt++;
-      fw->ctx.last_tx_angle_valid = false;
-      fsd_hybrid_enter_fault(&fw->ctx, FSD_FAULT_FWD_TX_FAILURE);
-      fw->relay_isr_drop_cnt++;
-      fsd_fw_drop_relay(fw);
+      if (!queued) { fw->tx_overflow_cnt++; }
+      fsd_fw_forward_failed(fw);
       if (is_x488) {
         /* Emit explicit drop record so offline logs never mistake the pre-enqueue event for delivery */
         fsd_hybrid_emit_steer_event(&fw->ctx, &x488_pkt, x488_orig_01deg, FSD_BUS_DROP, false,

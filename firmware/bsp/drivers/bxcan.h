@@ -25,11 +25,6 @@ bool can_set_speed(uint8_t can_number) {
   return ret;
 }
 
-void can_clear_send(CAN_TypeDef *CANx, uint8_t can_number) {
-  can_health[can_number].can_core_reset_cnt += 1U;
-  llcan_clear_send(CANx);
-}
-
 void update_can_health_pkt(uint8_t can_number, uint32_t ir_reg) {
   CAN_TypeDef *CANx = CANIF_FROM_CAN_NUM(can_number);
   uint32_t esr_reg = CANx->ESR;
@@ -59,7 +54,13 @@ void update_can_health_pkt(uint8_t can_number, uint32_t ir_reg) {
       can_health[can_number].total_rx_lost_cnt += 1U;
       CANx->RF0R &= ~(CAN_RF0R_FOVR0);
     }
-    can_clear_send(CANx, can_number);
+    // ERRI also fires on receive errors. Leave pending TX to bxCAN automatic
+    // retransmission unless the controller has reached an error threshold.
+    if ((esr_reg & (CAN_ESR_EWGF | CAN_ESR_EPVF | CAN_ESR_BOFF)) != 0U) {
+      llcan_clear_send(CANx);
+    } else {
+      CANx->MSR = CAN_MSR_ERRI;
+    }
   }
 }
 
@@ -80,28 +81,25 @@ void process_can(uint8_t can_number) {
 
     // check for empty mailbox
     CANPacket_t to_send;
-    if ((CANx->TSR & (CAN_TSR_TERR0 | CAN_TSR_ALST0)) != 0U) { // last TX failed due to error arbitration lost
-      can_health[can_number].total_tx_lost_cnt += 1U;
-      CANx->TSR |= (CAN_TSR_TERR0 | CAN_TSR_ALST0);
-    }
-    if ((CANx->TSR & CAN_TSR_TME0) == CAN_TSR_TME0) {
-      // fsd-hybrid: every TX is an internal forward, so no generic TX receipt is mirrored
-      // (the bridge mirrors a receipt only for frames it modified).
-      if ((CANx->TSR & CAN_TSR_RQCP0) == CAN_TSR_RQCP0) {
-        if ((CANx->TSR & CAN_TSR_TXOK0) == CAN_TSR_TXOK0) {
+    // RQCP0 is write-one-to-clear. Sample completion before acknowledging it.
+    const uint32_t tsr = CANx->TSR;
+    if ((tsr & CAN_TSR_TME0) != 0U) {
+      if ((tsr & CAN_TSR_RQCP0) != 0U) {
+        CANx->TSR = CAN_TSR_RQCP0;
+        if ((tsr & CAN_TSR_TXOK0) != 0U) {
+          can_health[can_number].total_tx_cnt += 1U;
           const uint32_t tir = CANx->sTxMailBox[0].TIR;
           const bool done_ext = ((tir >> 2) & 0x1U) != 0U;
           const uint32_t done_addr = done_ext ? (tir >> 3) : (tir >> 21);
           fsd_bsp_can_tx_done_hook(bus_number, done_addr, done_ext, false);
+        } else {
+          can_health[can_number].total_tx_lost_cnt += 1U;
+          fsd_bsp_can_tx_failed_hook();
         }
-        // clear interrupt (direct W1C write for mailbox 0 only)
-        CANx->TSR = CAN_TSR_RQCP0;
       }
 
       if (can_pop(can_queues[bus_number], &to_send)) {
         if (can_check_checksum(&to_send)) {
-          can_health[can_number].total_tx_cnt += 1U;
-          // only send if we have received a packet
           const uint32_t rtr = ((to_send.meta & CAN_META_RTR) != 0U) ? CAN_TI0R_RTR : 0U;
           CANx->sTxMailBox[0].TIR = ((to_send.extended != 0U) ? (to_send.addr << 3) : (to_send.addr << 21)) | (to_send.extended << 2) | rtr;
           CANx->sTxMailBox[0].TDTR = to_send.data_len_code;
@@ -111,6 +109,7 @@ void process_can(uint8_t can_number) {
           CANx->sTxMailBox[0].TIR |= 0x1U;
         } else {
           can_health[can_number].total_tx_checksum_error_cnt += 1U;
+          fsd_bsp_can_tx_failed_hook();
         }
 
         refresh_can_tx_slots_available();

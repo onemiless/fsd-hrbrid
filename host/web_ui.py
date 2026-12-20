@@ -774,7 +774,7 @@ function renderBar(st,extra,ps){const b=[];if(!st){$("bar").innerHTML=(S.mode===
  b.push(badge("HW",name("hw_type",st.hw_type)));b.push(badge("Steer proto",name("steer_proto",st.steer_proto)));
  const f=bits(st.fault_mask,"fault_bits");b.push(badge("Faults",f||"none",f?"crit":"good"));
  b.push(badge("Relay",st.relay_driven?"driven (split)":"released"));b.push(badge("Harness",name("harness_status",st.harness_status)));
- b.push(badge("Voltage",(st.voltage_mv/1000).toFixed(2)+" V"));b.push(badge("Uptime",fmtDur(st.uptime_s)));
+ b.push(badge("Voltage",st.voltage_mv===0?"N/A":(st.voltage_mv/1000).toFixed(2)+" V"));b.push(badge("Uptime",fmtDur(st.uptime_s)));
  const dt=ps?(st.mono_ns-ps.mono_ns)/1e9:0;let rates=`rx ${st.can_rx_cnt.join("/")} total`;
  if(ps&&dt>0&&st.uptime_s>=ps.uptime_s){const r=k=>st[k].map((v,i)=>Math.max(0,(v-ps[k][i])/dt).toFixed(0)).join("/");rates=`rx ${r("can_rx_cnt")} · fwd ${r("can_fwd_cnt")} fps`}
  b.push(badge("CAN b0/b1/b2",rates));b.push(badge("Host rejected",st.host_rejected_cnt,st.host_rejected_cnt?"warn":""));

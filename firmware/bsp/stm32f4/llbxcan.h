@@ -135,6 +135,6 @@ bool llcan_init(CAN_TypeDef *CANx) {
 }
 
 void llcan_clear_send(CAN_TypeDef *CANx) {
-  CANx->TSR |= CAN_TSR_ABRQ0; // Abort message transmission on error interrupt
+  CANx->TSR = CAN_TSR_ABRQ0; // Abort message transmission on error interrupt
   CANx->MSR |= CAN_MSR_ERRI; // Clear error interrupt
 }
