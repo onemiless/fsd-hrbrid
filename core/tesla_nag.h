@@ -44,6 +44,8 @@
 #define FSD_SL_REFRACTORY_MIN_MS 500U
 #define FSD_SL_REFRACTORY_MAX_MS 1500U
 #define FSD_SL_MOVE_CONFIRM_MS 300U
+#define FSD_SL_MAX_STEP_MS 100U          /* >100 ms gap between 100 Hz 0x370 frames resets motion confirm */
+#define FSD_SL_CARRIER_STEP_MAX 3        /* per-frame carrier random-walk step (<= 3 raw / 10 ms) */
 #define FSD_SL_MOVE_THRESH_KPH_X100 64   /* >= 0.64 kph confirms motion */
 #define FSD_SL_STOP_THRESH_KPH_X100 16   /* <= 0.16 kph (or stale) pauses */
 #define FSD_SL_NEG_BIAS_PCT 80U
@@ -96,7 +98,7 @@ typedef struct {
   int32_t sl_peak_raw;       /* interact target raw */
   int32_t sl_corr_raw;       /* correction target raw */
   int32_t sl_rampout_base;   /* ramp-out start raw */
-  int32_t sl_rampout_target; /* ramp-out carrier target raw */
+  uint16_t sl_carrier_offset;/* active carrier offset [10..60] held smoothly across ramp-out -> refractory */
   uint16_t sl_output_raw;    /* last injected SL torque raw (0 when none) */
   bool sl_do_corr;
   uint32_t event_rng_state;
@@ -122,7 +124,7 @@ static inline void fsd_tesla_nag_sl_clear(FsdTeslaNagState *st) {
   st->sl_move_ms = 0U;
   st->sl_do_corr = false;
   st->sl_output_raw = 0U;
-  st->sl_rampout_target = FSD_NAG_CENTER_RAW;
+  st->sl_carrier_offset = 0U;
   st->time_init = false;
   st->last_us = 0U;
   st->us_rem = 0U;
@@ -200,16 +202,30 @@ static inline void fsd_nag_tick_time(FsdTeslaNagState *st, uint32_t now_us) {
   st->us_rem = (uint32_t)(total % 1000U);
 }
 
-/* Carrier output for WAIT / REFRACTORY: deadband passthrough, else opposite sign with extra magnitude. */
-static inline uint16_t fsd_nag_carrier(FsdTeslaNagState *st, uint16_t source_raw) {
+/* Pure carrier evaluation for a fixed offset in [FSD_SL_CARRIER_MIN, FSD_SL_CARRIER_MAX]. */
+static inline uint16_t fsd_nag_carrier_eval(uint16_t source_raw, uint16_t offset) {
   const int32_t stock = (int32_t)source_raw - FSD_NAG_CENTER_RAW;
   if ((stock <= FSD_SL_STOCK_DEADBAND) && (stock >= -FSD_SL_STOCK_DEADBAND)) {
     return source_raw;
   }
-  const int32_t mag = ((stock >= 0) ? stock : -stock) +
-                      (int32_t)fsd_nag_rng_range(&st->carrier_rng_state, FSD_SL_CARRIER_MIN, FSD_SL_CARRIER_MAX);
+  const int32_t mag = ((stock >= 0) ? stock : -stock) + (int32_t)offset;
   const int32_t out = (stock > 0) ? (FSD_NAG_CENTER_RAW - mag) : (FSD_NAG_CENTER_RAW + mag);
   return (uint16_t)fsd_clampi(out, 0, FSD_NAG_RAW_MAX);
+}
+
+/* Carrier output for WAIT / REFRACTORY: initializes in [10..60], then random-walks smoothly (<= 3 raw/frame). */
+static inline uint16_t fsd_nag_carrier(FsdTeslaNagState *st, uint16_t source_raw) {
+  if ((st->sl_carrier_offset < FSD_SL_CARRIER_MIN) || (st->sl_carrier_offset > FSD_SL_CARRIER_MAX)) {
+    st->sl_carrier_offset =
+        (uint16_t)fsd_nag_rng_range(&st->carrier_rng_state, FSD_SL_CARRIER_MIN, FSD_SL_CARRIER_MAX);
+  } else {
+    const int32_t delta = (int32_t)fsd_nag_rng(&st->carrier_rng_state, (uint32_t)(2 * FSD_SL_CARRIER_STEP_MAX + 1)) -
+                          FSD_SL_CARRIER_STEP_MAX;
+    st->sl_carrier_offset =
+        (uint16_t)fsd_clampi((int32_t)st->sl_carrier_offset + delta, (int32_t)FSD_SL_CARRIER_MIN,
+                             (int32_t)FSD_SL_CARRIER_MAX);
+  }
+  return fsd_nag_carrier_eval(source_raw, st->sl_carrier_offset);
 }
 
 static inline void fsd_nag_begin_wait(FsdTeslaNagState *st) {
@@ -234,6 +250,15 @@ static inline FsdSlResult fsd_nag_step_sl(FsdTeslaNagState *st, uint16_t source_
   const uint32_t prev_ms = st->now_ms;
   fsd_nag_tick_time(st, now_us);
   const uint32_t dt_ms = st->now_ms - prev_ms;
+
+  /* An EPAS reception gap (> 100 ms between 100 Hz frames) resets confirmation and never counts as motion. */
+  if (dt_ms > FSD_SL_MAX_STEP_MS) {
+    fsd_tesla_nag_sl_clear(st);
+    st->sl_phase = (uint8_t)FSD_SL_PAUSED;
+    st->last_us = now_us;
+    st->time_init = true;
+    return res;
+  }
 
   const int32_t speed_x100 = ((int32_t)speed_raw * 8) - 4000;
   const bool moving_sample = speed_valid && speed_fresh && (speed_x100 >= FSD_SL_MOVE_THRESH_KPH_X100);
@@ -323,7 +348,9 @@ static inline FsdSlResult fsd_nag_step_sl(FsdTeslaNagState *st, uint16_t source_
         st->sl_phase_ms = 0U;
         st->sl_ramp_out_ms = fsd_nag_rng_range(&st->event_rng_state, FSD_SL_RAMP_OUT_MIN_MS, FSD_SL_RAMP_OUT_MAX_MS);
         st->sl_rampout_base = st->sl_do_corr ? st->sl_corr_raw : st->sl_peak_raw;
-        st->sl_rampout_target = (int32_t)fsd_nag_carrier(st, source_raw);
+        /* Sample one carrier offset and track it dynamically through RAMP_OUT into REFRACTORY. */
+        st->sl_carrier_offset =
+            (uint16_t)fsd_nag_rng_range(&st->carrier_rng_state, FSD_SL_CARRIER_MIN, FSD_SL_CARRIER_MAX);
       }
       return res;
     }
@@ -332,8 +359,9 @@ static inline FsdSlResult fsd_nag_step_sl(FsdTeslaNagState *st, uint16_t source_
       const uint32_t dur = (st->sl_ramp_out_ms > 0U) ? st->sl_ramp_out_ms : 1U;
       const uint32_t e = (st->sl_phase_ms < dur) ? st->sl_phase_ms : dur;
       const uint32_t s = fsd_nag_smoothstep_q15((uint32_t)(((uint64_t)e * FSD_SL_Q15) / dur));
+      const int32_t target = (int32_t)fsd_nag_carrier_eval(source_raw, st->sl_carrier_offset);
       res.inject = true;
-      res.raw = (uint16_t)fsd_nag_lerp_raw(st->sl_rampout_base, st->sl_rampout_target, s);
+      res.raw = (uint16_t)fsd_nag_lerp_raw(st->sl_rampout_base, target, s);
       st->sl_output_raw = res.raw;
       if (st->sl_phase_ms >= dur) {
         st->sl_phase = (uint8_t)FSD_SL_REFRACTORY;
@@ -346,7 +374,10 @@ static inline FsdSlResult fsd_nag_step_sl(FsdTeslaNagState *st, uint16_t source_
 
     case FSD_SL_REFRACTORY:
       res.inject = true;
-      res.raw = fsd_nag_carrier(st, source_raw);
+      /* Reuse the ramp-out carrier offset verbatim on entry (sl_phase_ms <= dt_ms), then smooth-walk. */
+      res.raw = (st->sl_phase_ms <= dt_ms)
+                    ? fsd_nag_carrier_eval(source_raw, st->sl_carrier_offset)
+                    : fsd_nag_carrier(st, source_raw);
       st->sl_output_raw = res.raw;
       if (st->sl_phase_ms >= st->sl_refractory_ms) {
         fsd_nag_begin_wait(st);

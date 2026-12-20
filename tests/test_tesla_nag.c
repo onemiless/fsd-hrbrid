@@ -348,49 +348,79 @@ static void test_sl_idle_gap_and_intermediate_speed_reset(void) {
   ASSERT_TRUE(!fsd_tesla_nag_transform_0x370(&st, FSD_NAG_MODE_SL, &p_re));
   ASSERT_EQ(st.sl_move_ms, 0U);
   ASSERT_TRUE(!st.sl_moving_confirmed);
-}
 
-/* Correction phase ramps smoothly (no step jump at 65%) and ramp-in/out stay continuous. */
-static void test_sl_smooth_correction_and_continuity(void) {
-  FsdTeslaNagState st;
-  fsd_tesla_nag_reset(&st);
-  st.event_rng_state = 0x13579BDFU;
-  st.carrier_rng_state = 0x2468ACE1U;
-
-  uint32_t ts = 1000U;
-  const uint32_t dt = 10000U;
-  uint16_t prev_raw = 2050U;
-  uint8_t prev_phase = FSD_SL_IDLE;
-  bool saw_corr_ramp = false;
-  int max_step_during_ramp = 0;
-
-  for (int i = 0; i < 6000; i++) {
-    if ((i % 40) == 0) {
-      fsd_tesla_nag_on_das(&st, FSD_AP_ACTIVE_FSD, 3U, ts);
-    }
+  /* EPAS 0x370 reception gap (500 ms) with NO intervening clear while DAS & speed stay fresh:
+   * must NOT count the gap toward motion confirmation or inject on the returning frame. */
+  for (int i = 0; i < 10; i++) {
+    ts += dt;
+    fsd_tesla_nag_on_das(&st, FSD_AP_ACTIVE_FSD, 3U, ts);
     fsd_tesla_nag_on_speed(&st, moving_speed_raw(), ts);
     FsdCanPacket p = make_0x370_raw(2050U, 0U, (uint8_t)i, ts);
-    const bool mod = fsd_tesla_nag_transform_0x370(&st, FSD_NAG_MODE_SL, &p);
-    if (mod) {
-      const uint16_t cur = torque_raw_of(&p);
-      if ((prev_phase == FSD_SL_RAMP_IN) || (prev_phase == FSD_SL_INTERACT) || (prev_phase == FSD_SL_RAMP_OUT)) {
-        const int diff = (cur > prev_raw) ? (int)(cur - prev_raw) : (int)(prev_raw - cur);
-        if (diff > max_step_during_ramp) {
-          max_step_during_ramp = diff;
-        }
-        if ((prev_phase == FSD_SL_INTERACT) && st.sl_do_corr && (cur != (uint16_t)st.sl_peak_raw) &&
-            (cur != (uint16_t)st.sl_corr_raw)) {
-          saw_corr_ramp = true;
-        }
-      }
-      prev_raw = cur;
-      prev_phase = st.sl_phase;
-    }
-    ts += dt;
+    ASSERT_TRUE(!fsd_tesla_nag_transform_0x370(&st, FSD_NAG_MODE_SL, &p));
   }
-  ASSERT_TRUE(saw_corr_ramp);
-  /* 100 Hz smoothstep over >= 245 ms / <= 218 raw span has <= ~15 raw/step; a step jump would be > 150 */
-  ASSERT_TRUE(max_step_during_ramp < 25);
+  ASSERT_TRUE(st.sl_move_ms >= 90U && st.sl_move_ms < FSD_SL_MOVE_CONFIRM_MS);
+  ts += 500000U; /* 500 ms EPAS blackout; DAS and speed arrive fresh right before 0x370 returns */
+  fsd_tesla_nag_on_das(&st, FSD_AP_ACTIVE_FSD, 3U, ts);
+  fsd_tesla_nag_on_speed(&st, moving_speed_raw(), ts);
+  FsdCanPacket p_gap = make_0x370_raw(2050U, 0U, 4U, ts);
+  ASSERT_TRUE(!fsd_tesla_nag_transform_0x370(&st, FSD_NAG_MODE_SL, &p_gap));
+  ASSERT_EQ(st.sl_move_ms, 0U);
+  ASSERT_TRUE(!st.sl_moving_confirmed);
+}
+
+/* Correction phase ramps smoothly (no step jump at 65%) and ALL boundaries (incl. RAMP_OUT -> REFRACTORY
+ * with non-deadband source_raw) stay continuous. */
+static void test_sl_smooth_correction_and_continuity(void) {
+  const uint16_t sources[2] = {2050U, 2150U}; /* deadband and non-deadband */
+  for (int sc = 0; sc < 2; sc++) {
+    FsdTeslaNagState st;
+    fsd_tesla_nag_reset(&st);
+    st.event_rng_state = 0x13579BDFU;
+    st.carrier_rng_state = 0x2468ACE1U;
+
+    uint32_t ts = 1000U;
+    const uint32_t dt = 10000U;
+    uint16_t prev_raw = sources[sc];
+    bool have_prev = false;
+    uint8_t prev_phase = FSD_SL_IDLE;
+    bool saw_corr_ramp = false;
+    bool saw_rampout_to_refr = false;
+    int max_step_all_injected = 0;
+
+    for (int i = 0; i < 6000; i++) {
+      if ((i % 40) == 0) {
+        fsd_tesla_nag_on_das(&st, FSD_AP_ACTIVE_FSD, 3U, ts);
+      }
+      fsd_tesla_nag_on_speed(&st, moving_speed_raw(), ts);
+      FsdCanPacket p = make_0x370_raw(sources[sc], 0U, (uint8_t)i, ts);
+      const bool mod = fsd_tesla_nag_transform_0x370(&st, FSD_NAG_MODE_SL, &p);
+      if (mod) {
+        const uint16_t cur = torque_raw_of(&p);
+        if (have_prev) {
+          const int diff = (cur > prev_raw) ? (int)(cur - prev_raw) : (int)(prev_raw - cur);
+          if (diff > max_step_all_injected) {
+            max_step_all_injected = diff;
+          }
+          if ((prev_phase == FSD_SL_INTERACT) && st.sl_do_corr && (cur != (uint16_t)st.sl_peak_raw) &&
+              (cur != (uint16_t)st.sl_corr_raw)) {
+            saw_corr_ramp = true;
+          }
+          if ((prev_phase == FSD_SL_RAMP_OUT) && (st.sl_phase == FSD_SL_REFRACTORY)) {
+            saw_rampout_to_refr = true;
+            ASSERT_TRUE(diff <= 20); /* smooth handoff into REFRACTORY even for non-deadband source */
+          }
+        }
+        prev_raw = cur;
+        prev_phase = st.sl_phase;
+        have_prev = true;
+      }
+      ts += dt;
+    }
+    ASSERT_TRUE(saw_corr_ramp);
+    ASSERT_TRUE(saw_rampout_to_refr);
+    /* Every consecutive injected frame across WAIT/RAMP_IN/INTERACT/RAMP_OUT/REFRACTORY is smooth */
+    ASSERT_TRUE(max_step_all_injected < 25);
+  }
 }
 
 /* Armed FSM: on_rx consumes real 0x370 untouched; valid frames rewrite Bus 0->2 copy; invalid QF never rewrites. */
