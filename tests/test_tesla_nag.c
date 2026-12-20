@@ -67,13 +67,58 @@ static void test_kill_inactive_requests(void) {
   }
 }
 
-static void test_kill_counter_increments(void) {
+static void test_counter_continuity_on_transitions(void) {
   FsdTeslaNagState st;
   fsd_tesla_nag_reset(&st);
-  fsd_tesla_nag_on_das(&st, FSD_AP_ACTIVE_FSD, 3U, 1000U);
-  FsdCanPacket p = make_0x370_raw(2050U, 0U, 7U, 1000U);
-  ASSERT_TRUE(fsd_tesla_nag_transform_0x370(&st, FSD_NAG_MODE_KILL, &p));
-  ASSERT_EQ(p.data[6] & 0x0FU, 8U); /* counter 7 -> 8 */
+  /* Transition: inactive (cnt 5) -> KillNag active (cnt 6, 7) -> inactive (cnt 8) */
+  fsd_tesla_nag_on_das(&st, FSD_AP_ACTIVE_FSD, 1U, 1000U);
+  FsdCanPacket p5 = make_0x370_raw(2050U, 0U, 5U, 1000U);
+  ASSERT_TRUE(!fsd_tesla_nag_transform_0x370(&st, FSD_NAG_MODE_KILL, &p5));
+  ASSERT_EQ(p5.data[6] & 0x0FU, 5U);
+
+  fsd_tesla_nag_on_das(&st, FSD_AP_ACTIVE_FSD, 3U, 10000U);
+  FsdCanPacket p6 = make_0x370_raw(2050U, 0U, 6U, 10000U);
+  ASSERT_TRUE(fsd_tesla_nag_transform_0x370(&st, FSD_NAG_MODE_KILL, &p6));
+  ASSERT_EQ(p6.data[6] & 0x0FU, 6U);
+  ASSERT_TRUE(fsd_tesla_verify_checksum(&p6));
+
+  FsdCanPacket p7 = make_0x370_raw(2050U, 0U, 7U, 20000U);
+  ASSERT_TRUE(fsd_tesla_nag_transform_0x370(&st, FSD_NAG_MODE_KILL, &p7));
+  ASSERT_EQ(p7.data[6] & 0x0FU, 7U);
+  ASSERT_TRUE(fsd_tesla_verify_checksum(&p7));
+
+  fsd_tesla_nag_on_das(&st, FSD_AP_ACTIVE_FSD, 1U, 30000U);
+  FsdCanPacket p8 = make_0x370_raw(2050U, 0U, 8U, 30000U);
+  ASSERT_TRUE(!fsd_tesla_nag_transform_0x370(&st, FSD_NAG_MODE_KILL, &p8));
+  ASSERT_EQ(p8.data[6] & 0x0FU, 8U);
+}
+
+static void test_kill_rerandomizes_after_leaving_level2(void) {
+  FsdTeslaNagState st;
+  fsd_tesla_nag_reset(&st);
+  fsd_tesla_nag_on_das(&st, FSD_AP_ACTIVE_FSD, 2U, 1000U);
+  FsdCanPacket p1 = make_0x370_raw(2050U, 0U, 1U, 1000U);
+  ASSERT_TRUE(fsd_tesla_nag_transform_0x370(&st, FSD_NAG_MODE_KILL, &p1));
+  const uint16_t first_base = st.kill_level2_base_raw;
+  ASSERT_EQ(st.kill_prev_hands_on_req, 2U);
+
+  /* Leaving req==2 to req==1 must clear kill_prev_hands_on_req so next req==2 picks a fresh base */
+  bool changed = false;
+  for (int trial = 0; trial < 20; trial++) {
+    const uint32_t ts = 20000U + (uint32_t)trial * 20000U;
+    fsd_tesla_nag_on_das(&st, FSD_AP_ACTIVE_FSD, 1U, ts);
+    FsdCanPacket pi = make_0x370_raw(2050U, 0U, (uint8_t)trial, ts);
+    ASSERT_TRUE(!fsd_tesla_nag_transform_0x370(&st, FSD_NAG_MODE_KILL, &pi));
+    ASSERT_EQ(st.kill_prev_hands_on_req, 0U);
+
+    fsd_tesla_nag_on_das(&st, FSD_AP_ACTIVE_FSD, 2U, ts + 10000U);
+    FsdCanPacket pa = make_0x370_raw(2050U, 0U, (uint8_t)(trial + 1), ts + 10000U);
+    ASSERT_TRUE(fsd_tesla_nag_transform_0x370(&st, FSD_NAG_MODE_KILL, &pa));
+    if (st.kill_level2_base_raw != first_base) {
+      changed = true;
+    }
+  }
+  ASSERT_TRUE(changed);
 }
 
 static void test_kill_real_hands_passthrough(void) {
@@ -122,6 +167,9 @@ static void test_sl_smoothstep_and_carrier(void) {
   ASSERT_EQ(fsd_nag_smoothstep_q15(0U), 0U);
   ASSERT_EQ(fsd_nag_smoothstep_q15(FSD_SL_Q15), FSD_SL_Q15);
   ASSERT_EQ(fsd_nag_smoothstep_q15(FSD_SL_Q15 / 2U), FSD_SL_Q15 / 2U); /* symmetric midpoint */
+  ASSERT_EQ(fsd_nag_lerp_raw(2050, 1950, FSD_SL_Q15 / 2U), 2000);
+  ASSERT_EQ(fsd_nag_lerp_raw(2050, 2049, FSD_SL_Q15 / 2U), 2049); /* negative half rounds away from 0 */
+  ASSERT_EQ(fsd_nag_lerp_raw(2050, 2051, FSD_SL_Q15 / 2U), 2051); /* positive half rounds away from 0 */
 
   FsdTeslaNagState st;
   fsd_tesla_nag_reset(&st);
@@ -149,8 +197,8 @@ static void test_sl_motion_confirm_and_phases(void) {
     fsd_tesla_nag_on_speed(&st, moving_speed_raw(), ts);
     FsdCanPacket p = make_0x370_raw(2050U, 0U, (uint8_t)i, ts);
     const bool mod = fsd_tesla_nag_transform_0x370(&st, FSD_NAG_MODE_SL, &p);
-    if (i < 29 && mod) {
-      injected_before_confirm++; /* < 300 ms: still confirming motion, no inject */
+    if (i < 30 && mod) {
+      injected_before_confirm++; /* < 300 ms (0..290 ms): still confirming motion, no inject */
     }
     switch (st.sl_phase) {
       case FSD_SL_WAIT: saw_wait = true; break;
@@ -256,8 +304,97 @@ static void test_sl_u32_micros_wrap_stability(void) {
   ASSERT_TRUE(st.now_ms >= 3000U); /* ~4 s of accumulated time */
 }
 
-/* Coop steering must never see the synthetic nag torque: on_rx consumes the real frame first. */
-static void test_nag_does_not_disturb_last_epas(void) {
+/* Idle gap and intermediate speeds must never bypass the contiguous 300 ms motion confirmation. */
+static void test_sl_idle_gap_and_intermediate_speed_reset(void) {
+  FsdTeslaNagState st;
+  fsd_tesla_nag_reset(&st);
+  const uint32_t dt = 10000U;
+  uint32_t ts = 1000U;
+
+  /* Run 200 ms of moving speed, then drop to intermediate 0.40 kph (raw=505 -> kph_x100=40) */
+  for (int i = 0; i < 20; i++) {
+    fsd_tesla_nag_on_das(&st, FSD_AP_ACTIVE_FSD, 3U, ts);
+    fsd_tesla_nag_on_speed(&st, moving_speed_raw(), ts);
+    FsdCanPacket p = make_0x370_raw(2050U, 0U, (uint8_t)i, ts);
+    ASSERT_TRUE(!fsd_tesla_nag_transform_0x370(&st, FSD_NAG_MODE_SL, &p));
+    ts += dt;
+  }
+  ASSERT_TRUE(st.sl_move_ms > 0U && st.sl_move_ms < FSD_SL_MOVE_CONFIRM_MS);
+  fsd_tesla_nag_on_das(&st, FSD_AP_ACTIVE_FSD, 3U, ts);
+  fsd_tesla_nag_on_speed(&st, 505U, ts); /* 0.40 kph: between stop (0.16) and move (0.64) */
+  FsdCanPacket p_mid = make_0x370_raw(2050U, 0U, 1U, ts);
+  ASSERT_TRUE(!fsd_tesla_nag_transform_0x370(&st, FSD_NAG_MODE_SL, &p_mid));
+  ASSERT_EQ(st.sl_move_ms, 0U);
+  ts += dt;
+
+  /* Confirm motion normally, then trigger an AP-off / hands-on idle gap of 5 seconds */
+  for (int i = 0; i < 40; i++) {
+    fsd_tesla_nag_on_das(&st, FSD_AP_ACTIVE_FSD, 3U, ts);
+    fsd_tesla_nag_on_speed(&st, moving_speed_raw(), ts);
+    FsdCanPacket p = make_0x370_raw(2050U, 0U, (uint8_t)i, ts);
+    (void)fsd_tesla_nag_transform_0x370(&st, FSD_NAG_MODE_SL, &p);
+    ts += dt;
+  }
+  ASSERT_TRUE(st.sl_moving_confirmed);
+  fsd_tesla_nag_on_das(&st, FSD_AP_AVAILABLE, 0U, ts);
+  FsdCanPacket p_off = make_0x370_raw(2050U, 0U, 2U, ts);
+  ASSERT_TRUE(!fsd_tesla_nag_transform_0x370(&st, FSD_NAG_MODE_SL, &p_off));
+
+  /* 5 s later, AP re-engages while moving: first frame must NOT immediately inject */
+  ts += 5000000U;
+  fsd_tesla_nag_on_das(&st, FSD_AP_ACTIVE_FSD, 3U, ts);
+  fsd_tesla_nag_on_speed(&st, moving_speed_raw(), ts);
+  FsdCanPacket p_re = make_0x370_raw(2050U, 0U, 3U, ts);
+  ASSERT_TRUE(!fsd_tesla_nag_transform_0x370(&st, FSD_NAG_MODE_SL, &p_re));
+  ASSERT_EQ(st.sl_move_ms, 0U);
+  ASSERT_TRUE(!st.sl_moving_confirmed);
+}
+
+/* Correction phase ramps smoothly (no step jump at 65%) and ramp-in/out stay continuous. */
+static void test_sl_smooth_correction_and_continuity(void) {
+  FsdTeslaNagState st;
+  fsd_tesla_nag_reset(&st);
+  st.event_rng_state = 0x13579BDFU;
+  st.carrier_rng_state = 0x2468ACE1U;
+
+  uint32_t ts = 1000U;
+  const uint32_t dt = 10000U;
+  uint16_t prev_raw = 2050U;
+  uint8_t prev_phase = FSD_SL_IDLE;
+  bool saw_corr_ramp = false;
+  int max_step_during_ramp = 0;
+
+  for (int i = 0; i < 6000; i++) {
+    if ((i % 40) == 0) {
+      fsd_tesla_nag_on_das(&st, FSD_AP_ACTIVE_FSD, 3U, ts);
+    }
+    fsd_tesla_nag_on_speed(&st, moving_speed_raw(), ts);
+    FsdCanPacket p = make_0x370_raw(2050U, 0U, (uint8_t)i, ts);
+    const bool mod = fsd_tesla_nag_transform_0x370(&st, FSD_NAG_MODE_SL, &p);
+    if (mod) {
+      const uint16_t cur = torque_raw_of(&p);
+      if ((prev_phase == FSD_SL_RAMP_IN) || (prev_phase == FSD_SL_INTERACT) || (prev_phase == FSD_SL_RAMP_OUT)) {
+        const int diff = (cur > prev_raw) ? (int)(cur - prev_raw) : (int)(prev_raw - cur);
+        if (diff > max_step_during_ramp) {
+          max_step_during_ramp = diff;
+        }
+        if ((prev_phase == FSD_SL_INTERACT) && st.sl_do_corr && (cur != (uint16_t)st.sl_peak_raw) &&
+            (cur != (uint16_t)st.sl_corr_raw)) {
+          saw_corr_ramp = true;
+        }
+      }
+      prev_raw = cur;
+      prev_phase = st.sl_phase;
+    }
+    ts += dt;
+  }
+  ASSERT_TRUE(saw_corr_ramp);
+  /* 100 Hz smoothstep over >= 245 ms / <= 218 raw span has <= ~15 raw/step; a step jump would be > 150 */
+  ASSERT_TRUE(max_step_during_ramp < 25);
+}
+
+/* Armed FSM: on_rx consumes real 0x370 untouched; valid frames rewrite Bus 0->2 copy; invalid QF never rewrites. */
+static void test_nag_armed_isolation_and_rx_validity(void) {
   FsdHybridConfig cfg = fsd_config_default_m3();
   cfg.enabled = 1U;
   cfg.nag_mode = FSD_NAG_MODE_KILL;
@@ -266,18 +403,42 @@ static void test_nag_does_not_disturb_last_epas(void) {
 
   FsdHybridContext ctx;
   fsd_hybrid_init(&ctx, &cfg);
-  fsd_tesla_nag_on_das(&ctx.nag, FSD_AP_ACTIVE_FSD, 3U, 1000U);
+  TestBusSim sim = {0};
+  sim_arm_to_passthrough_at_speed(&ctx, &sim, 15.0f);
+  ASSERT_EQ(ctx.state, HYBRID_STATE_PASSTHROUGH);
 
-  /* Real 0x370 reports zero driver torque. process_rx_and_fwd runs on_rx (real) then transforms. */
-  FsdCanPacket p = make_0x370(0.0f, 0.0f, 0U, FSD_EAC_AVAILABLE, 0U, false, true, 0U, 1000U);
-  (void)fsd_hybrid_process_rx_and_fwd(&ctx, &p);
-  ASSERT_NEAR(ctx.last_epas.torque_nm, 0.0f, 0.001f); /* real torque, not the injected bias */
+  /* Drive DAS_status = ACTIVE_FSD, hands_on_state = 3 (VISUAL) */
+  sim.now_us += 20000U;
+  FsdCanPacket das = make_0x39b(FSD_AP_ACTIVE_FSD, 0U, 3U, 0U, 0U, 80U, (uint8_t)(sim.cnt_39b++ & 0x0FU), sim.now_us);
+  ASSERT_EQ(fsd_hybrid_process_rx_and_fwd(&ctx, &das), (int)FSD_BUS_PARTY);
+  sim.now_us += 10000U;
+
+  /* Valid real 0x370 (zero torque, hands=0, sas_qf=true): forwarded Bus 0->2 copy is rewritten, last_epas stays real */
+  const uint8_t c1 = (uint8_t)(sim.cnt_370++ & 0x0FU);
+  FsdCanPacket p = make_0x370(0.0f, 0.0f, 0U, FSD_EAC_ACTIVE, 0U, false, true, c1, sim.now_us);
+  const int dest = fsd_hybrid_process_rx_and_fwd(&ctx, &p);
+  ASSERT_EQ(dest, (int)FSD_BUS_AP_PARTY);
+  ASSERT_NEAR(ctx.last_epas.torque_nm, 0.0f, 0.001f);
+  ASSERT_EQ(ctx.last_epas.hands_on_level, 0U);
+  ASSERT_EQ((p.data[4] >> 6U) & 0x03U, 1U);        /* forwarded copy carries HO1 */
+  ASSERT_TRUE(torque_raw_of(&p) >= 2276U && torque_raw_of(&p) <= 2280U);
+  ASSERT_EQ(p.data[6] & 0x0FU, c1);                 /* OEM rolling counter preserved */
+  ASSERT_TRUE(fsd_tesla_verify_checksum(&p));
+
+  /* Invalid-QF 0x370 (sas_qf_valid=false): fails RX validation and MUST NOT be rewritten */
+  sim.now_us += 10000U;
+  const uint8_t c2 = (uint8_t)(sim.cnt_370++ & 0x0FU);
+  FsdCanPacket bad_qf = make_0x370(0.0f, 0.0f, 0U, FSD_EAC_ACTIVE, 0U, false, false, c2, sim.now_us);
+  const FsdCanPacket before = bad_qf;
+  ASSERT_EQ(fsd_hybrid_process_rx_and_fwd(&ctx, &bad_qf), (int)FSD_BUS_AP_PARTY);
+  ASSERT_EQ(memcmp(&before, &bad_qf, sizeof(bad_qf)), 0);
 }
 
 int main(void) {
   test_kill_triggers_and_bounds();
   test_kill_inactive_requests();
-  test_kill_counter_increments();
+  test_counter_continuity_on_transitions();
+  test_kill_rerandomizes_after_leaving_level2();
   test_kill_real_hands_passthrough();
   test_kill_hw4_2hz_freshness();
   test_off_mode_never_touches();
@@ -286,7 +447,9 @@ int main(void) {
   test_sl_stop_and_stale_pause();
   test_sl_real_hands_resets();
   test_sl_u32_micros_wrap_stability();
-  test_nag_does_not_disturb_last_epas();
+  test_sl_idle_gap_and_intermediate_speed_reset();
+  test_sl_smooth_correction_and_continuity();
+  test_nag_armed_isolation_and_rx_validity();
   printf("test_tesla_nag: all passed\n");
   return 0;
 }

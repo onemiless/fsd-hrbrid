@@ -227,19 +227,21 @@ def nag_view(live):
   info = live.get("info") if isinstance(live.get("info"), dict) else {}
   desired = nc.get("desired") if nc.get("desired") in common.NAG_MODES else None
   if live.get("stale") or not live.get("connected") or st is None or "flags" not in st:
-    return {"mode": None, "desired": desired, "actual": None, "pending": False, "kind": "unknown", "locked": False}
+    return {"mode": None, "desired": desired, "actual": None, "pending": False, "kind": "unknown",
+            "locked": False, "lock_label": None}
   flags = int(st.get("flags") or 0)
   actual = "kill" if (flags & (1 << 8)) else ("sl" if (flags & (1 << 9)) else "off")
   if str(info.get("fw_version") or "").startswith("fsd-hybrid-m2a") or nc.get("last_gate") == 2:
     return {"mode": actual, "desired": desired, "actual": actual, "pending": False, "kind": "locked",
-            "locked": True}  # M2a image: 0xA5 refuses nag_mode != 0 (DISABLED_IN_ROUTE1)
+            "locked": True, "lock_label": "M2A LOCK"}  # M2a image: 0xA5 refuses nag_mode != 0 (DISABLED_IN_ROUTE1)
   if nc.get("last_gate") == 3:
     return {"mode": actual, "desired": desired, "actual": actual, "pending": False, "kind": "locked",
-            "locked": True}
+            "locked": True, "lock_label": "CFG ERROR"}
   pending = desired is not None and desired != actual
   mode = desired if pending else actual
   kind = "pending" if pending else ("on" if actual in ("kill", "sl") else "off")
-  return {"mode": mode, "desired": desired, "actual": actual, "pending": pending, "kind": kind, "locked": False}
+  return {"mode": mode, "desired": desired, "actual": actual, "pending": pending, "kind": kind,
+          "locked": False, "lock_label": None}
 
 
 class FrameCache:
@@ -832,15 +834,17 @@ driverBtn.onclick=async()=>{
  if(!r.ok)throw Error(r.status)}catch(e){alert("Driver view: "+e.message)}finally{driverBtn.disabled=false;pollLive(GEN)}};
 let NAG=null;
 function nagBtns(L){NAG=(L&&L.nag_view)||null;const v=NAG,kb=$("killNag"),sb=$("slNag");
- const unk=!v||v.kind==="unknown",lock=!!(v&&v.locked),cur=v?v.mode:null;
+ const unk=!v||v.kind==="unknown",lock=!!(v&&v.locked),lockLbl=(v&&v.lock_label)||"M2A LOCK";
  kb.disabled=sb.disabled=unk||lock;
  function set(btn,name,mode){let label,cls="";
   if(unk){label=name+": --"}
-  else if(lock){label="M2A LOCK";cls="locked"}
+  else if(lock){label=lockLbl;cls="locked"}
   else if(v.pending&&v.desired===mode){label="→"+name+" (P)";cls="pending"}
-  else if(cur===mode){label=name+": ON";cls="on"}
+  else if(v.pending&&v.actual===mode&&v.desired==="off"){label=name+"→OFF (P)";cls="pending"}
+  else if(v.actual===mode){label=name+": ON";cls="on"}
   else{label=name+": OFF"}
-  btn.textContent=label;btn.className=cls;btn.title=cls==="locked"?"M2a image: nag disabled":name+" (applies when parked)"}
+  btn.textContent=label;btn.className=cls;
+  btn.title=cls==="locked"?(lockLbl==="CFG ERROR"?"Config rejected by Panda":"M2a image: nag disabled"):name+" (applies when parked)"}
  set(kb,"KillNag","kill");set(sb,"SLNag","sl")}
 function nagClick(mode){return async()=>{if(!NAG||S.mode!=="live")return;const want=NAG.mode===mode?"off":mode;
  const msg=want==="off"?"Disable Tesla nag (applies when parked)?":"Enable Tesla "+(want==="kill"?"KillNag":"SLNag")+" — mutually exclusive (applies when parked)?";

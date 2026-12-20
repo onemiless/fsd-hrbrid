@@ -95,6 +95,7 @@ typedef struct {
   uint32_t last_tx_ts_us;
 
   /* Panda-side Tesla hands-on nag (only rewrites the forwarded Bus 0 -> Bus 2 copy of 0x370) */
+  bool last_epas_rx_valid;
   FsdTeslaNagState nag;
 } FsdHybridContext;
 
@@ -488,7 +489,9 @@ static inline void fsd_hybrid_on_rx(FsdHybridContext *ctx, const FsdCanPacket *p
   if ((pkt->bus == FSD_BUS_PARTY) && (pkt->addr == FSD_CAN_ID_EPAS_SYS_STATUS) && (pkt->len == 8U)) {
     FsdEpasStatusMsg epas = {0};
     (void)fsd_decode_epas_status(pkt, &epas);
+    ctx->last_epas_rx_valid = false;
     if (fsd_safety_rx_check(&ctx->safety, pkt, epas.sas_qf_valid)) {
+      ctx->last_epas_rx_valid = true;
       ctx->last_epas = epas;
       if ((epas.eac_status == FSD_EAC_FAULT) || epas.steering_fault) {
         if (fsd_hybrid_want_relay_intercept(ctx)) {
@@ -789,7 +792,12 @@ static inline int fsd_hybrid_fwd_transform(FsdHybridContext *ctx, FsdCanPacket *
    */
   if ((dest_bus == (int)FSD_BUS_AP_PARTY) && (pkt->extended == 0U) && (pkt->bus == FSD_BUS_PARTY) &&
       (pkt->addr == FSD_CAN_ID_EPAS_SYS_STATUS) && (pkt->len == 8U)) {
-    (void)fsd_tesla_nag_transform_0x370(&ctx->nag, ctx->cfg.nag_mode, pkt);
+    if (ctx->last_epas_rx_valid) {
+      (void)fsd_tesla_nag_transform_0x370(&ctx->nag, ctx->cfg.nag_mode, pkt);
+    } else {
+      ctx->nag.kill_prev_hands_on_req = 0U;
+      fsd_tesla_nag_sl_clear(&ctx->nag);
+    }
     return dest_bus;
   }
 

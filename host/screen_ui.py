@@ -537,6 +537,22 @@ def toggle_nag(data_dir, vm, target_mode, log=print):
   return new
 
 
+def nag_button_state(vm, short, mode):
+  """Compute (label, color) for one Card 3 nag switch, keeping actual firmware state visible while pending."""
+  nag = vm["nag_view"]
+  if vm["nag_kind"] == "unknown":
+    return f"{short} --", C_DIM
+  if vm["nag_locked"]:
+    return nag.get("lock_label") or "M2A LOCK", C_DIM
+  if nag["pending"] and nag["desired"] == mode:
+    return f"->{short}(P)", C_AMBER
+  if nag["pending"] and nag["actual"] == mode and nag["desired"] == "off":
+    return f"{short}->OFF(P)", C_AMBER
+  if nag["actual"] == mode:
+    return f"{short} ON", C_GREEN
+  return f"{short} OFF", C_BLUE
+
+
 def hit_rect(x, y, rect, pad=0):
   rx, ry, rw, rh = rect
   return (rx - pad) <= x <= (rx + rw + pad) and (ry - pad) <= y <= (ry + rh + pad)
@@ -795,21 +811,10 @@ class RaylibDashboard:
     self._text(f"{vm['can_rx_total']}  ({vm['harness']})", x3 + 210, ry + 162, 40, C_TEXT, self.font_mono)
 
     # Card 3 footer: mutually exclusive Tesla nag switches
-    nag = vm["nag_view"]
-    def _nag_label(short, mode):
-      if vm["nag_kind"] == "unknown":
-        return f"{short} --", C_DIM
-      if vm["nag_locked"]:
-        return "M2A LOCK", C_DIM
-      if nag["pending"] and nag["desired"] == mode:
-        return f"->{short}(P)", C_AMBER
-      if nag["mode"] == mode:
-        return f"{short} ON", C_GREEN
-      return f"{short} OFF", C_BLUE
     kx, kyy, kw, kh = self.layout["kill_nag_btn"]
     sxx, syy, sw2, sh2 = self.layout["sl_nag_btn"]
-    k_lbl, k_col = _nag_label("KILL", "kill")
-    s_lbl, s_col = _nag_label("SL", "sl")
+    k_lbl, k_col = nag_button_state(vm, "KILL", "kill")
+    s_lbl, s_col = nag_button_state(vm, "SL", "sl")
     self._pill(k_lbl, kx + ox, kyy + oy, kw, kh, k_col, C_CARD_ALT, size=30)
     self._pill(s_lbl, sxx + ox, syy + oy, sw2, sh2, s_col, C_CARD_ALT, size=30)
 

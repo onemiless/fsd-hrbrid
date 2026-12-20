@@ -84,6 +84,7 @@ typedef struct {
 
   /* SLNag state */
   uint8_t sl_phase;
+  bool sl_moving_confirmed;
   uint32_t sl_phase_ms;
   uint32_t sl_move_ms;
   uint32_t sl_wait_ms;
@@ -91,10 +92,12 @@ typedef struct {
   uint32_t sl_interact_ms;
   uint32_t sl_ramp_out_ms;
   uint32_t sl_refractory_ms;
-  int32_t sl_base_raw;      /* ramp-in start raw */
-  int32_t sl_peak_raw;      /* interact target raw */
-  int32_t sl_corr_raw;      /* correction target raw */
-  int32_t sl_rampout_base;  /* ramp-out start raw */
+  int32_t sl_base_raw;       /* ramp-in start raw */
+  int32_t sl_peak_raw;       /* interact target raw */
+  int32_t sl_corr_raw;       /* correction target raw */
+  int32_t sl_rampout_base;   /* ramp-out start raw */
+  int32_t sl_rampout_target; /* ramp-out carrier target raw */
+  uint16_t sl_output_raw;    /* last injected SL torque raw (0 when none) */
   bool sl_do_corr;
   uint32_t event_rng_state;
   uint32_t carrier_rng_state;
@@ -111,12 +114,18 @@ static inline void fsd_tesla_nag_reset(FsdTeslaNagState *st) {
   }
 }
 
-/* Clear only the SL runtime (phase + motion confirm); RNG/time/tracking stay. */
+/* Clear SL runtime (phase, motion confirm, and tick baseline so idle gaps cannot skip confirmation). */
 static inline void fsd_tesla_nag_sl_clear(FsdTeslaNagState *st) {
   st->sl_phase = (uint8_t)FSD_SL_IDLE;
+  st->sl_moving_confirmed = false;
   st->sl_phase_ms = 0U;
   st->sl_move_ms = 0U;
   st->sl_do_corr = false;
+  st->sl_output_raw = 0U;
+  st->sl_rampout_target = FSD_NAG_CENTER_RAW;
+  st->time_init = false;
+  st->last_us = 0U;
+  st->us_rem = 0U;
 }
 
 static inline void fsd_tesla_nag_on_das(FsdTeslaNagState *st, uint8_t ap_state, uint8_t hands_on_state,
@@ -166,14 +175,18 @@ static inline uint32_t fsd_nag_smoothstep_q15(uint32_t x) {
   return (uint32_t)(num / ((uint64_t)FSD_SL_Q15 * (uint64_t)FSD_SL_Q15));
 }
 
-/* Rounded + clamped linear interpolate base -> target by s (Q15). */
+/* Rounded + clamped linear interpolate base -> target by s (Q15); portable C99 (no negative shift). */
 static inline int32_t fsd_nag_lerp_raw(int32_t base, int32_t target, uint32_t s_q15) {
-  const int32_t d = target - base;
-  const int32_t off = (int32_t)(((int64_t)d * (int64_t)s_q15 + (int64_t)(FSD_SL_Q15 / 2U)) >> 15);
+  if (s_q15 >= FSD_SL_Q15) {
+    return fsd_clampi(target, 0, FSD_NAG_RAW_MAX);
+  }
+  const int64_t scaled = (int64_t)(target - base) * (int64_t)s_q15;
+  const int32_t off = (scaled >= 0) ? (int32_t)((scaled + (int64_t)(FSD_SL_Q15 / 2U)) / (int64_t)FSD_SL_Q15)
+                                    : (int32_t)((scaled - (int64_t)(FSD_SL_Q15 / 2U)) / (int64_t)FSD_SL_Q15);
   return fsd_clampi(base + off, 0, FSD_NAG_RAW_MAX);
 }
 
-/* Monotonic millisecond tick, wrap-safe through fsd_elapsed_us(). */
+/* Monotonic millisecond tick, wrap-safe through fsd_elapsed_us() and widened remainder sum. */
 static inline void fsd_nag_tick_time(FsdTeslaNagState *st, uint32_t now_us) {
   if (!st->time_init) {
     st->last_us = now_us;
@@ -182,9 +195,9 @@ static inline void fsd_nag_tick_time(FsdTeslaNagState *st, uint32_t now_us) {
   }
   const uint32_t dt_us = fsd_elapsed_us(now_us, st->last_us);
   st->last_us = now_us;
-  const uint32_t total = st->us_rem + dt_us;
-  st->now_ms += total / 1000U;
-  st->us_rem = total % 1000U;
+  const uint64_t total = (uint64_t)st->us_rem + (uint64_t)dt_us;
+  st->now_ms += (uint32_t)(total / 1000U);
+  st->us_rem = (uint32_t)(total % 1000U);
 }
 
 /* Carrier output for WAIT / REFRACTORY: deadband passthrough, else opposite sign with extra magnitude. */
@@ -227,36 +240,46 @@ static inline FsdSlResult fsd_nag_step_sl(FsdTeslaNagState *st, uint16_t source_
   const bool stop_sample = (!speed_valid) || (!speed_fresh) || (speed_x100 <= FSD_SL_STOP_THRESH_KPH_X100);
 
   if (stop_sample) {
+    fsd_tesla_nag_sl_clear(st);
     st->sl_phase = (uint8_t)FSD_SL_PAUSED;
-    st->sl_move_ms = 0U;
     return res;
   }
-  if (moving_sample && (st->sl_move_ms < FSD_SL_MOVE_CONFIRM_MS)) {
+  if (!st->sl_moving_confirmed) {
+    if (!moving_sample) {
+      /* Intermediate speed before confirmation resets the contiguous 300 ms motion window. */
+      fsd_tesla_nag_sl_clear(st);
+      st->sl_phase = (uint8_t)FSD_SL_PAUSED;
+      return res;
+    }
     st->sl_move_ms += dt_ms;
+    if (st->sl_move_ms < FSD_SL_MOVE_CONFIRM_MS) {
+      st->sl_phase = (uint8_t)FSD_SL_PAUSED;
+      return res;  /* passthrough until 300 ms of contiguous qualifying motion */
+    }
+    st->sl_moving_confirmed = true;
+    st->sl_phase = (uint8_t)FSD_SL_IDLE;
   }
-  const bool confirmed = st->sl_move_ms >= FSD_SL_MOVE_CONFIRM_MS;
 
   st->sl_phase_ms += dt_ms;
 
   switch (st->sl_phase) {
     case FSD_SL_IDLE:
     case FSD_SL_PAUSED:
-      if (!confirmed) {
-        return res;  /* passthrough until motion is confirmed */
-      }
       fsd_nag_begin_wait(st);
       res.inject = true;
       res.raw = fsd_nag_carrier(st, source_raw);
+      st->sl_output_raw = res.raw;
       return res;
 
     case FSD_SL_WAIT:
       res.inject = true;
       res.raw = fsd_nag_carrier(st, source_raw);
+      st->sl_output_raw = res.raw;
       if (st->sl_phase_ms >= st->sl_wait_ms) {
         st->sl_phase = (uint8_t)FSD_SL_RAMP_IN;
         st->sl_phase_ms = 0U;
         st->sl_ramp_in_ms = fsd_nag_rng_range(&st->event_rng_state, FSD_SL_RAMP_IN_MIN_MS, FSD_SL_RAMP_IN_MAX_MS);
-        st->sl_base_raw = (int32_t)source_raw;
+        st->sl_base_raw = (st->sl_output_raw != 0U) ? (int32_t)st->sl_output_raw : (int32_t)source_raw;
         {
           const int32_t dir = (fsd_nag_rng(&st->event_rng_state, 100U) < FSD_SL_NEG_BIAS_PCT) ? -1 : 1;
           const int32_t peak_amp = (int32_t)fsd_nag_rng_range(&st->event_rng_state, FSD_SL_PEAK_MIN, FSD_SL_PEAK_MAX);
@@ -274,6 +297,7 @@ static inline FsdSlResult fsd_nag_step_sl(FsdTeslaNagState *st, uint16_t source_
       const uint32_t s = fsd_nag_smoothstep_q15((uint32_t)(((uint64_t)e * FSD_SL_Q15) / dur));
       res.inject = true;
       res.raw = (uint16_t)fsd_nag_lerp_raw(st->sl_base_raw, st->sl_peak_raw, s);
+      st->sl_output_raw = res.raw;
       if (st->sl_phase_ms >= dur) {
         st->sl_phase = (uint8_t)FSD_SL_INTERACT;
         st->sl_phase_ms = 0U;
@@ -285,16 +309,21 @@ static inline FsdSlResult fsd_nag_step_sl(FsdTeslaNagState *st, uint16_t source_
     case FSD_SL_INTERACT: {
       int32_t out = st->sl_peak_raw;
       const uint32_t corr_start = (st->sl_interact_ms * 65U) / 100U;
-      if (st->sl_do_corr && (st->sl_phase_ms >= corr_start)) {
-        out = st->sl_corr_raw;
+      if (st->sl_do_corr && (st->sl_phase_ms > corr_start) && (corr_start < st->sl_interact_ms)) {
+        const uint32_t corr_dur = st->sl_interact_ms - corr_start;
+        const uint32_t corr_e = ((st->sl_phase_ms - corr_start) < corr_dur) ? (st->sl_phase_ms - corr_start) : corr_dur;
+        const uint32_t s = fsd_nag_smoothstep_q15((uint32_t)(((uint64_t)corr_e * FSD_SL_Q15) / corr_dur));
+        out = fsd_nag_lerp_raw(st->sl_peak_raw, st->sl_corr_raw, s);
       }
       res.inject = true;
       res.raw = (uint16_t)out;
+      st->sl_output_raw = res.raw;
       if (st->sl_phase_ms >= st->sl_interact_ms) {
         st->sl_phase = (uint8_t)FSD_SL_RAMP_OUT;
         st->sl_phase_ms = 0U;
         st->sl_ramp_out_ms = fsd_nag_rng_range(&st->event_rng_state, FSD_SL_RAMP_OUT_MIN_MS, FSD_SL_RAMP_OUT_MAX_MS);
-        st->sl_rampout_base = out;
+        st->sl_rampout_base = st->sl_do_corr ? st->sl_corr_raw : st->sl_peak_raw;
+        st->sl_rampout_target = (int32_t)fsd_nag_carrier(st, source_raw);
       }
       return res;
     }
@@ -304,7 +333,8 @@ static inline FsdSlResult fsd_nag_step_sl(FsdTeslaNagState *st, uint16_t source_
       const uint32_t e = (st->sl_phase_ms < dur) ? st->sl_phase_ms : dur;
       const uint32_t s = fsd_nag_smoothstep_q15((uint32_t)(((uint64_t)e * FSD_SL_Q15) / dur));
       res.inject = true;
-      res.raw = (uint16_t)fsd_nag_lerp_raw(st->sl_rampout_base, FSD_NAG_CENTER_RAW, s);
+      res.raw = (uint16_t)fsd_nag_lerp_raw(st->sl_rampout_base, st->sl_rampout_target, s);
+      st->sl_output_raw = res.raw;
       if (st->sl_phase_ms >= dur) {
         st->sl_phase = (uint8_t)FSD_SL_REFRACTORY;
         st->sl_phase_ms = 0U;
@@ -317,6 +347,7 @@ static inline FsdSlResult fsd_nag_step_sl(FsdTeslaNagState *st, uint16_t source_
     case FSD_SL_REFRACTORY:
       res.inject = true;
       res.raw = fsd_nag_carrier(st, source_raw);
+      st->sl_output_raw = res.raw;
       if (st->sl_phase_ms >= st->sl_refractory_ms) {
         fsd_nag_begin_wait(st);
       }
@@ -330,33 +361,38 @@ static inline FsdSlResult fsd_nag_step_sl(FsdTeslaNagState *st, uint16_t source_
 
 /*
  * Rewrite the forwarded Bus 0 -> Bus 2 copy of 0x370 for the active nag mode. Returns true when the
- * packet was modified (checksum resealed), false to forward it untouched.
+ * packet was modified (OEM rolling counter preserved, checksum resealed), false to forward untouched.
  */
 static inline bool fsd_tesla_nag_transform_0x370(FsdTeslaNagState *st, uint8_t nag_mode, FsdCanPacket *pkt) {
   if (nag_mode == (uint8_t)FSD_NAG_MODE_OFF) {
+    st->kill_prev_hands_on_req = 0U;
     fsd_tesla_nag_sl_clear(st);
     return false;
   }
   if ((pkt->extended != 0U) || (pkt->bus != FSD_BUS_PARTY) || (pkt->addr != FSD_CAN_ID_EPAS_SYS_STATUS) ||
       (pkt->len != 8U) || !fsd_tesla_verify_checksum(pkt)) {
+    st->kill_prev_hands_on_req = 0U;
     fsd_tesla_nag_sl_clear(st);
     return false;
   }
 
   const uint8_t hands_on_level = (uint8_t)((pkt->data[4] >> 6U) & 0x03U);
   if (hands_on_level != 0U) {
+    st->kill_prev_hands_on_req = 0U;
     fsd_tesla_nag_sl_clear(st);
     return false;
   }
 
   const bool das_fresh = st->das_seen && (fsd_elapsed_us(pkt->ts_us, st->das_ts_us) <= FSD_NAG_DAS_STALE_US);
   if (!das_fresh || !fsd_is_ap_active_state(st->das_ap_state)) {
+    st->kill_prev_hands_on_req = 0U;
     fsd_tesla_nag_sl_clear(st);
     return false;
   }
 
   const uint8_t hands_on_req = st->das_hands_on_state;
   if ((hands_on_req < 2U) || (hands_on_req > 4U)) {
+    st->kill_prev_hands_on_req = 0U;
     fsd_tesla_nag_sl_clear(st);
     return false;
   }
@@ -378,6 +414,7 @@ static inline bool fsd_tesla_nag_transform_0x370(FsdTeslaNagState *st, uint8_t n
     st->kill_prev_hands_on_req = hands_on_req;
     fsd_tesla_nag_sl_clear(st);
   } else {  /* FSD_NAG_MODE_SL */
+    st->kill_prev_hands_on_req = 0U;
     const uint16_t source_raw = (uint16_t)(((uint16_t)(pkt->data[2] & 0x0FU) << 8U) | pkt->data[3]);
     const bool speed_fresh = st->speed_seen &&
                              (fsd_elapsed_us(pkt->ts_us, st->speed_ts_us) <= FSD_NAG_SPEED_STALE_US);
@@ -388,10 +425,10 @@ static inline bool fsd_tesla_nag_transform_0x370(FsdTeslaNagState *st, uint8_t n
     out_raw = r.raw;
   }
 
+  /* Preserve the OEM rolling counter verbatim (inline relay forwarding has no duplicate original). */
   pkt->data[2] = (uint8_t)((pkt->data[2] & 0xF0U) | ((out_raw >> 8U) & 0x0FU));
   pkt->data[3] = (uint8_t)(out_raw & 0xFFU);
   pkt->data[4] = (uint8_t)((pkt->data[4] & 0x3FU) | 0x40U);  /* EPAS3S_handsOnLevel = 1 */
-  pkt->data[6] = (uint8_t)((pkt->data[6] & 0xF0U) | (((pkt->data[6] & 0x0FU) + 1U) & 0x0FU));
   pkt->data[7] = fsd_tesla_compute_checksum(pkt);
   return true;
 }

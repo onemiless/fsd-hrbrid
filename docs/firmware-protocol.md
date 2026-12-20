@@ -142,8 +142,8 @@ bytes 6..  : payload, len = dlc_to_len[DLC] = {0..8,12,16,20,24,32,48,64}
 ### Config upload sequence (parked only)
 
 1. Build the `FsdHybridConfig` (96 B), set `magic` / `version` (2), and compute `crc32` over
-   bytes `[0..87]`.
-2. For `off = 0, 2, … 90`, send `0xA4` with `p1 = off` and `p2 = cfg[off] | cfg[off+1] << 8`.
+   bytes `[0..91]`.
+2. For `off = 0, 2, … 94`, send `0xA4` with `p1 = off` and `p2 = cfg[off] | cfg[off+1] << 8`.
    Each reply must be `0`.
 3. Send `0xA5`. Reply `0` means the config is active. Verify it with `0xA3` chunks 0 and 1.
 

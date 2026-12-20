@@ -2172,7 +2172,12 @@ class TestCoopToggle(unittest.TestCase):
     self.assertEqual(web_ui.nag_view(dict(base, status={"flags": 1 << 9}))["mode"], "sl")
     self.assertEqual(web_ui.nag_view(dict(base, stale=True))["kind"], "unknown")
     self.assertTrue(web_ui.nag_view(dict(base, info={"fw_version": "fsd-hybrid-m2a"}))["locked"])
-    self.assertEqual(web_ui.nag_view(dict(base, nag_control={"desired": "sl", "last_gate": 3}))["kind"], "locked")
+    self.assertEqual(web_ui.nag_view(dict(base, info={"fw_version": "fsd-hybrid-m2a"}))["lock_label"], "M2A LOCK")
+    cfg_err = web_ui.nag_view(dict(base, nag_control={"desired": "sl", "last_gate": 3}))
+    self.assertEqual((cfg_err["kind"], cfg_err["locked"], cfg_err["lock_label"]), ("locked", True, "CFG ERROR"))
+    # Pending OFF while firmware is still active must preserve actual mode for UI display
+    pend_off = web_ui.nag_view(dict(base, status={"flags": 1 << 8}, nag_control={"desired": "off"}))
+    self.assertEqual((pend_off["actual"], pend_off["desired"], pend_off["pending"]), ("kill", "off", True))
     # df33a2a fix: a last_coop_exit timestamp in the future never yields a negative age
     common.atomic_write_json(self.dir / common.DRIVER_VIEW_FILE, True)
     live = {"connected": True, "status": {"flags": 0}, "snapshot_mono_ns": 1000,
@@ -2218,6 +2223,7 @@ class TestCoopToggle(unittest.TestCase):
       self.assertIn('id="killNag"', html)
       self.assertIn('id="slNag"', html)
       self.assertIn("/api/nag", html)
+      self.assertIn("→OFF (P)", html)
       self.assertIn("L&&L.driver_view", html)  # df33a2a fix: toggle driver view offline
     finally:
       srv.shutdown()
@@ -2252,6 +2258,17 @@ class TestCoopToggle(unittest.TestCase):
     locked = su.build_view_model(dict(live, info={"fw_version": "fsd-hybrid-m2a"}), {})
     self.assertIsNone(su.toggle_nag(self.dir, locked, "kill", logs.append))
     self.assertEqual(common.read_nag_control(self.dir)["desired_nag"], "off")   # unchanged
+    self.assertEqual(su.nag_button_state(locked, "KILL", "kill")[0], "M2A LOCK")
+    cfg_err_vm = su.build_view_model(dict(live, nag_control={"desired": "kill", "last_gate": 3}), {})
+    self.assertEqual(su.nag_button_state(cfg_err_vm, "KILL", "kill")[0], "CFG ERROR")
+    # Pending OFF while kill is active in firmware: KILL shows KILL->OFF(P), SL shows SL OFF
+    pend_off_vm = su.build_view_model(dict(live, status={"flags": 1 << 8}, nag_control={"desired": "off"}), {})
+    self.assertEqual(su.nag_button_state(pend_off_vm, "KILL", "kill")[0], "KILL->OFF(P)")
+    self.assertEqual(su.nag_button_state(pend_off_vm, "SL", "sl")[0], "SL OFF")
+    # Pending cross-switch kill -> sl: KILL still shows KILL ON, SL shows ->SL(P)
+    pend_sw_vm = su.build_view_model(dict(live, status={"flags": 1 << 8}, nag_control={"desired": "sl"}), {})
+    self.assertEqual(su.nag_button_state(pend_sw_vm, "KILL", "kill")[0], "KILL ON")
+    self.assertEqual(su.nag_button_state(pend_sw_vm, "SL", "sl")[0], "->SL(P)")
 
 
 if __name__ == "__main__":
