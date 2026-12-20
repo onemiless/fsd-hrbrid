@@ -25,7 +25,7 @@ typedef struct {
   float deadzone_nm;              /* Driver torque deadzone (default 0.5 Nm) */
   float coop_max_torque_nm;       /* Torque corresponding to full coop authority (default 2.5 Nm) */
   float disengage_torque_nm;      /* Hard exit torque; driver wins immediately (default 4.5 Nm) */
-  float coop_max_lat_accel_mps2;  /* Target lateral accel at full coop torque (default 1.5 m/s^2) */
+  float coop_max_lat_accel_mps2;  /* Target lateral accel at full coop torque (default 2.0 m/s^2) */
 
   float slew_gain_away_deg_s_nm;  /* Slew rate gain moving away from FSD (deg/s/Nm) */
   float slew_gain_center_deg_s_nm;/* Slew rate gain returning toward FSD (deg/s/Nm) */
@@ -77,8 +77,8 @@ static inline FsdHybridConfig fsd_config_default_m3(void) {
     .deadzone_nm = 0.5f,
     .coop_max_torque_nm = 2.5f,
     .disengage_torque_nm = 4.5f,
-    .coop_max_lat_accel_mps2 = 1.5f,
-    .slew_gain_away_deg_s_nm = 100.0f,
+    .coop_max_lat_accel_mps2 = 2.0f,
+    .slew_gain_away_deg_s_nm = 125.0f,
     .slew_gain_center_deg_s_nm = 125.0f,
     .min_return_rate_deg_s = 3.0f,
     .return_snap_deg = 0.1f,

@@ -31,13 +31,19 @@ FSD_FFI_EXPORT uint32_t fsd_ffi_telemetry_crc_offset(void) {
   return (uint32_t)offsetof(FsdTelemetryV1, crc32);
 }
 
-/* enabled_m3 != 0: M3 lateral coop defaults; 0: M2 strict pass-through defaults */
-FSD_FFI_EXPORT void *fsd_ffi_create(int enabled_m3) {
+/* Offline profiles: 0 pass-through, 1 M3 defaults, 2 M3.2.2 baseline. */
+FSD_FFI_EXPORT void *fsd_ffi_create(int profile) {
   FsdHybridContext *ctx = (FsdHybridContext *)malloc(sizeof(FsdHybridContext));
   if (ctx == NULL) {
     return NULL;
   }
-  const FsdHybridConfig cfg = (enabled_m3 != 0) ? fsd_config_default_m3() : fsd_config_default_passthrough();
+  FsdHybridConfig cfg = (profile != 0) ? fsd_config_default_m3() : fsd_config_default_passthrough();
+  if (profile == 2) {
+    /* Preserve the M3.2.2 response for offline A/B comparisons. */
+    cfg.coop_max_lat_accel_mps2 = 1.5f;
+    cfg.slew_gain_away_deg_s_nm = 100.0f;
+    fsd_config_seal(&cfg);
+  }
   fsd_hybrid_init(ctx, &cfg);
   return ctx;
 }

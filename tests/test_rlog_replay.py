@@ -314,6 +314,22 @@ class TestRlogReplay(unittest.TestCase):
         self.assertLessEqual(s["max_applied_override_deg"], 5.0 + 0.1)
         self.assertLessEqual(s["max_delta_out_deg"], 5.0)         # EPAS per-frame limit
 
+    def test_slgame_response_keeps_m3_limits(self):
+        log = self.tmp / "response.csv"
+        write_csv(log, generate(12.0))
+        args = ("--inject-torque-nm", "1.2", "--inject-start-s", "4", "--inject-end-s", "7")
+        rc, base = run_tool(log, "--baseline-322", *args)
+        self.assertEqual(rc, 0)
+        rc, ref = run_tool(log, *args)
+        self.assertEqual(rc, 0, ref["violations"])
+        self.assertEqual(base["mode"], "baseline_322")
+        self.assertEqual(ref["mode"], "m3")
+        self.assertGreater(ref["max_override_deg"], base["max_override_deg"])
+        self.assertLessEqual(ref["max_override_deg"], 5.0)
+        self.assertEqual(ref["final_state"], "PASSTHROUGH")
+        self.assertEqual(ref["guard_violations"], 0)
+        self.assertEqual(ref["iso_violations"], 0)
+
     def test_4_guard_segments_never_modified(self):
         def scenario(t):
             sig = highway(t)

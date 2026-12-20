@@ -337,17 +337,18 @@ def expected_dest(bus, relay_intercepting):
 
 # --------------------------------------------------------------------------- replay
 
-def replay(frames, lib, enabled_m3=True, inject=None, out_csv=None, voltage_mv=12000, out_steer_csv=None):
+def replay(frames, lib, enabled_m3=True, inject=None, out_csv=None, voltage_mv=12000, out_steer_csv=None,
+           baseline_322=False):
     """Replay frames through the core; return the invariant summary dict.
 
     inject: optional (torque_nm, start_s, end_s).
     """
-    ctx = lib.fsd_ffi_create(1 if enabled_m3 else 0)
+    ctx = lib.fsd_ffi_create(2 if baseline_322 else int(enabled_m3))
     if not ctx:
         raise MemoryError("fsd_ffi_create failed")
 
     s = {
-        "mode": "m3" if enabled_m3 else "passthrough_only",
+        "mode": "baseline_322" if baseline_322 else "m3" if enabled_m3 else "passthrough_only",
         "frames": 0, "duration_s": 0.0, "ts_wraps": 0,
         "x488_total": 0, "x488_bit_exact": 0, "x488_modified": 0,
         "x488_modified_bad_checksum": 0, "x488_modified_counter_changed": 0,
@@ -638,8 +639,11 @@ def main(argv=None):
     ap.add_argument("log", help="CAN log (.csv / .jsonl / .canlog)")
     ap.add_argument("--format", choices=["auto", "csv", "jsonl", "canlog"], default="auto")
     ap.add_argument("--lib", help="prebuilt libfsd_hybrid.so (default: auto-build .build/libfsd_hybrid.so)")
-    ap.add_argument("--passthrough-only", action="store_true",
-                    help="M2 config (coop disabled): every 0x488 must be bit-exact")
+    mode = ap.add_mutually_exclusive_group()
+    mode.add_argument("--baseline-322", action="store_true",
+                      help="compare against M3.2.2 response (1.5 m/s², 100 deg/s/Nm)")
+    mode.add_argument("--passthrough-only", action="store_true",
+                      help="M2 config (coop disabled): every 0x488 must be bit-exact")
     ap.add_argument("--inject-torque-nm", type=float, help="synthetic driver torque in 0x370 (left-positive Nm)")
     ap.add_argument("--inject-start-s", type=float, default=0.0)
     ap.add_argument("--inject-end-s", type=float, default=math.inf)
@@ -648,6 +652,8 @@ def main(argv=None):
     ap.add_argument("--out-steer-csv", help="export 50 Hz per-0x488 FsdSteerEventV1 decision stream")
     args = ap.parse_args(argv)
 
+    if args.baseline_322 and args.lib:
+        ap.error("--baseline-322 requires the in-tree library")
     if args.inject_torque_nm is not None and not math.isfinite(args.inject_torque_nm):
         ap.error("--inject-torque-nm must be finite")
     try:
@@ -657,7 +663,7 @@ def main(argv=None):
             inject = (args.inject_torque_nm, args.inject_start_s, args.inject_end_s)
         summary = replay(read_frames(args.log, args.format), lib, enabled_m3=not args.passthrough_only,
                          inject=inject, out_csv=args.out_csv, voltage_mv=args.voltage_mv,
-                         out_steer_csv=args.out_steer_csv)
+                         out_steer_csv=args.out_steer_csv, baseline_322=args.baseline_322)
     except (OSError, ValueError, KeyError, RuntimeError, subprocess.CalledProcessError) as e:
         print(f"rlog_replay: error: {e}", file=sys.stderr)
         return 2
