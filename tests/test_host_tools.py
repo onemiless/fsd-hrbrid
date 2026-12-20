@@ -1807,5 +1807,198 @@ class TestTrimAgnos(unittest.TestCase):
         self.assertIn("systemctl stop magic.service", calls)
 
 
+class TestCoopToggle(unittest.TestCase):
+  """M3 hybrid runtime toggle: coop_control.json -> monitor_daemon -> parked-only 0xA4/0xA5."""
+
+  def setUp(self):
+    self.tmp = tempfile.TemporaryDirectory()
+    self.dir = Path(self.tmp.name)
+    os.environ.pop("FSD_LIVE_STATE", None)
+
+  def tearDown(self):
+    self.tmp.cleanup()
+
+  @staticmethod
+  def cfg_writes(p):
+    return [r for r in p.requests if r[1] in (0xA4, 0xA5)]
+
+  def test_set_coop_enabled_against_mock(self):
+    p = pc.MockPanda(6)
+    t = pc.MockTransport(p)
+    self.assertEqual(pc.set_coop_enabled(t, True), 0)
+    cfg = protocol.CONFIG.unpack(p.config)
+    self.assertEqual((cfg["enabled"], cfg["deadzone_nm"]), (1, 0.5))  # only `enabled` changes
+    self.assertTrue(p.status["flags"] & (1 << 3))
+    self.assertEqual([r[1] for r in self.cfg_writes(p)], [0xA4] * 46 + [0xA5])
+    self.assertEqual(pc.set_coop_enabled(t, False), 0)
+    self.assertEqual(protocol.CONFIG.unpack(p.config)["enabled"], 0)
+    self.assertFalse(p.status["flags"] & (1 << 3))
+
+    p.requests.clear()
+    p.maint_unlocked = False  # driving: the first staged word is refused, nothing else is sent
+    self.assertEqual(pc.set_coop_enabled(t, True), 1)
+    self.assertEqual([r[1] for r in self.cfg_writes(p)], [0xA4])
+    self.assertEqual(protocol.CONFIG.unpack(p.config)["enabled"], 0)
+
+    p.maint_unlocked, p.allow_m3_coop = True, False  # M2a image
+    self.assertEqual(pc.set_coop_enabled(t, True), 2)
+    self.assertEqual(protocol.CONFIG.unpack(p.config)["enabled"], 0)
+    self.assertEqual(pc.set_coop_enabled(t, False), 0)  # pass-through stays accepted
+
+  def test_mock_commit_rejects_bad_crc(self):
+    p = pc.MockPanda(6)
+    t = pc.MockTransport(p)
+    self.assertEqual(t.control_in(0xA4, 6, 0x0001, 1), b"\x00")  # enabled = 1, stale CRC
+    self.assertEqual(t.control_in(0xA4, 3, 0, 1), b"\x03")       # odd offset
+    self.assertEqual(t.control_in(0xA5, 0, 0, 1), b"\x03")
+    self.assertEqual(protocol.CONFIG.unpack(p.config)["enabled"], 0)
+
+  def daemon(self, p, logs=None):
+    clk = FakeClock()
+    d = md.MonitorDaemon(self.dir, open_fn=lambda: pc.MockTransport(p), min_free_mb=0, clock_fn=clk,
+                         log=(logs.append if logs is not None else lambda m: None))
+    d.connect()
+    return d, clk
+
+  def steps(self, d, clk, n=4):
+    for _ in range(n):
+      d.step()
+      clk.advance(md.STATUS_PERIOD_S)
+
+  def test_monitor_waits_for_park_then_applies(self):
+    p = pc.MockPanda(6)
+    p.maint_unlocked = False
+    d, clk = self.daemon(p)
+    self.steps(d, clk)
+    cc = d.live.snapshot()["coop_control"]
+    self.assertEqual((cc["desired"], cc["actual"], cc["pending"]), (None, False, False))
+
+    common.write_coop_control(self.dir, True, "test")
+    self.steps(d, clk, 6)
+    self.assertEqual(self.cfg_writes(p), [])  # driving: no 0xA4/0xA5 at all
+    cc = d.live.snapshot()["coop_control"]
+    self.assertEqual((cc["desired"], cc["actual"], cc["pending"], cc["maint_unlocked"]), (True, False, True, False))
+    self.assertEqual((cc["last_gate"], cc["last_gate_name"], cc["source"]), (1, "LOCKED_DRIVING", "test"))
+
+    p.maint_unlocked = True
+    p.status["flags"] |= 1 << 4
+    self.steps(d, clk, 1)
+    snap = d.live.snapshot()
+    cc = snap["coop_control"]
+    self.assertEqual((cc["actual"], cc["pending"], cc["last_gate"], cc["last_gate_name"]), (True, False, 0, "OK"))
+    self.assertTrue(snap["status"]["flags"] & (1 << 3))  # status re-read right after the commit
+    n = len(self.cfg_writes(p))
+    self.assertEqual(n, 47)
+    self.steps(d, clk, 4)
+    self.assertEqual(len(self.cfg_writes(p)), n)  # in sync: nothing more is sent
+
+    d.disconnect()
+    cc = d.live.snapshot()["coop_control"]
+    self.assertEqual((cc["desired"], cc["actual"], cc["pending"], cc["last_gate"]), (True, None, False, None))
+
+  def test_monitor_latches_disabled_in_route1(self):
+    p = pc.MockPanda(6)
+    p.allow_m3_coop = False
+    p.status["flags"] |= 1 << 4
+    common.write_coop_control(self.dir, True, "test")
+    d, clk = self.daemon(p)
+    self.steps(d, clk, 6)
+    self.assertEqual(len(self.cfg_writes(p)), 47)  # one attempt, then latched
+    cc = d.live.snapshot()["coop_control"]
+    self.assertEqual((cc["pending"], cc["last_gate"], cc["last_gate_name"]), (True, 2, "DISABLED_IN_ROUTE1"))
+    time.sleep(0.01)  # a new request (new updated_wall_s) retries once
+    common.write_coop_control(self.dir, True, "test")
+    self.steps(d, clk, 4)
+    self.assertEqual(len(self.cfg_writes(p)), 94)
+    d.disconnect()
+    d.connect()  # reconnect clears the latch
+    self.steps(d, clk, 4)
+    self.assertEqual(len(self.cfg_writes(p)), 141)
+    d.disconnect()
+
+  def test_coop_view_labels(self):
+    st = {"flags": 0}
+    base = {"connected": True, "status": st, "info": {"fw_version": "fsd-hybrid-m3"}}
+    lab = lambda **kw: web_ui.coop_view(dict(base, **kw))["label"]  # noqa: E731
+    self.assertEqual(lab(), "PASS ONLY")
+    self.assertEqual(lab(status={"flags": 8}), "COOP ON")
+    self.assertEqual(lab(coop_control={"desired": True}), "-> COOP (P)")
+    self.assertEqual(lab(status={"flags": 8}, coop_control={"desired": False}), "-> PASS (P)")
+    self.assertEqual(lab(info={"fw_version": "fsd-hybrid-m2a"}), "M2A LOCK")
+    self.assertEqual(lab(coop_control={"desired": True, "last_gate": 2}), "M2A LOCK")
+    self.assertEqual(lab(connected=False), "MODE --")
+
+  def test_screen_mode_button_and_toggle(self):
+    layout = su.compute_layout(2160, 1080)
+    self.assertEqual(layout["mode_btn"], (514, 26, 280, 100))
+    mx, my, mw, mh = layout["mode_btn"]
+    self.assertTrue(su.hit_rect(mx + 5, my + 5, layout["mode_btn"], pad=8))
+    self.assertFalse(su.hit_rect(mx + 5, my + 5, layout["page_btn"], pad=16))
+    self.assertFalse(su.hit_rect(layout["page_btn"][0] + 5, my + 5, layout["mode_btn"], pad=8))
+    self.assertFalse(su.hit_rect(496 - 16, my + 5, layout["mode_btn"], pad=8))  # STATE pill ends at x=496
+
+    live = {"connected": True, "status": {"flags": 8}, "info": {"fw_version": "fsd-hybrid-m3"},
+            "coop_control": {"desired": None}}
+    vm = su.build_view_model(live, {})
+    self.assertEqual((vm["coop_label"], vm["coop_kind"], vm["coop_color"]), ("COOP ON", "on", su.C_GREEN))
+    logs = []
+    self.assertIs(su.toggle_coop(self.dir, vm, logs.append), False)  # effective desired = actual (on)
+    self.assertEqual(common.read_coop_control(self.dir)["desired_coop"], False)
+    self.assertEqual(common.read_coop_control(self.dir)["source"], "screen_ui")
+    self.assertIs(su.toggle_coop(self.dir, vm, logs.append), True)   # the file wins over the stale view
+    vm = su.build_view_model(dict(live, coop_control={"desired": False}), {})
+    self.assertEqual((vm["coop_label"], vm["coop_color"]), ("-> PASS (P)", su.C_AMBER))
+    locked = su.build_view_model(dict(live, info={"fw_version": "fsd-hybrid-m2a"}), {})
+    self.assertEqual(locked["coop_label"], "M2A LOCK")
+    self.assertIsNone(su.toggle_coop(self.dir, locked, logs.append))
+    self.assertEqual(common.read_coop_control(self.dir)["desired_coop"], True)
+
+  def test_web_post_api_coop(self):
+    live = {"connected": True, "snapshot_wall_s": None, "status": {"flags": 0},
+            "info": {"fw_version": "fsd-hybrid-m3"}, "coop_control": {"desired": True, "pending": True}}
+    srv = web_ui.make_server(self.dir, "127.0.0.1", 0, live_fn=lambda: dict(live, snapshot_wall_s=time.time()))
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+    def post(body, ctype="application/json", path="/api/coop"):
+      c = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+      c.request("POST", path, body=body, headers={"Content-Type": ctype})
+      r = c.getresponse()
+      out = (r.status, json.loads(r.read()))
+      c.close()
+      return out
+
+    try:
+      code, body = post(json.dumps({"enabled": False}))
+      self.assertEqual((code, body["ok"]), (200, True))
+      rec = common.read_coop_control(self.dir)
+      self.assertEqual((rec["desired_coop"], rec["source"]), (False, "web_ui"))
+      self.assertEqual(post(json.dumps({"enabled": True}))[0], 200)
+      self.assertTrue(common.read_coop_control(self.dir)["desired_coop"])
+      for bad in ('{"enabled": 1}', '{"enabled": "true"}', "[true]", "not json", "{}"):
+        self.assertEqual(post(bad)[0], 400, bad)
+      self.assertEqual(post('{"enabled": false}', ctype="text/plain")[0], 415)
+      self.assertEqual(post(json.dumps({"enabled": False, "pad": "x" * 2000}))[0], 413)
+      self.assertEqual(post('{"enabled": false}', path="/api/other")[0], 404)
+      self.assertTrue(common.read_coop_control(self.dir)["desired_coop"])  # rejected posts change nothing
+
+      c = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+      c.request("GET", "/api/live")
+      snap = json.loads(c.getresponse().read())
+      c.close()
+      self.assertEqual(snap["coop_control"]["desired"], True)
+      self.assertEqual(snap["coop_view"], {"label": "-> COOP (P)", "kind": "pending", "desired": True,
+                                           "actual": False})
+      c = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+      c.request("GET", "/")
+      html = c.getresponse().read().decode()
+      c.close()
+      self.assertIn('id="coop"', html)
+      self.assertIn("/api/coop", html)
+    finally:
+      srv.shutdown()
+      srv.server_close()
+
+
 if __name__ == "__main__":
   unittest.main()

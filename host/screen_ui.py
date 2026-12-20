@@ -69,6 +69,8 @@ C_DARK_GREEN = (20, 83, 45, 255)
 C_DARK_AMBER = (120, 53, 15, 255)
 C_DARK_BLUE = (12, 74, 110, 255)
 
+COOP_COLORS = {"on": C_GREEN, "off": C_BLUE, "pending": C_AMBER, "locked": C_DIM, "unknown": C_DIM}
+
 STATE_STYLE = {
   "BOOT_BYPASS": (C_AMBER, C_DARK_AMBER),
   "ARMING_WAIT": (C_AMBER, C_DARK_AMBER),
@@ -350,6 +352,7 @@ def build_view_model(live, sys_info, brightness_pct=65, max_chart_pts=240):
     can_fwd = [0, 0, 0]
 
   video_text, video_color = _video_summary(live.get("video"))
+  coop = web_ui.coop_view(live)
 
   # Chart series (bounded tail)
   tail = telem_list[-max(2, int(max_chart_pts)):]
@@ -397,6 +400,11 @@ def build_view_model(live, sys_info, brightness_pct=65, max_chart_pts=240):
     "mode_badge": "M3 COOP ARMED" if coop_enabled else "M2 PASS-THROUGH",
     "mode_short": "M3 COOP" if coop_enabled else "M2 PASS",
     "mode_color": C_GREEN if coop_enabled else C_BLUE,
+    "coop_enabled": coop_enabled,
+    "coop_desired": coop["desired"],
+    "coop_label": coop["label"],
+    "coop_kind": coop["kind"],
+    "coop_color": COOP_COLORS[coop["kind"]],
     "fw_ver": fw_ver,
     "hw_name": hw_name,
     "harness": harness,
@@ -463,10 +471,26 @@ def compute_layout(width, height):
   dim_x = sleep_x - gap - dim_w
   page_x = dim_x - gap - page_w
   return {
+    "mode_btn": (514, btn_y, 280, btn_h),  # header MODE pill, between the STATE pill and the HW text
     "page_btn": (page_x, btn_y, page_w, btn_h),
     "dim_btn": (dim_x, btn_y, dim_w, btn_h),
     "sleep_btn": (sleep_x, btn_y, sleep_w, btn_h),
   }
+
+
+def toggle_coop(data_dir, vm, log=print):
+  """MODE tap: persist the opposite of the effective desired mode for monitor_daemon (applied when parked).
+  Returns the new desired value, or None when the firmware is an M2a image."""
+  if vm.get("coop_kind") == "locked":
+    log("screen_ui: coop toggle ignored: M2a firmware is pass-through only")
+    return None
+  rec = common.read_coop_control(data_dir)
+  current = rec["desired_coop"] if rec else vm.get("coop_desired")
+  if current is None:
+    current = bool(vm.get("coop_enabled"))
+  common.write_coop_control(data_dir, not current, "screen_ui")
+  log(f"screen_ui: coop desired -> {'COOP' if not current else 'PASS'}")
+  return not current
 
 
 def hit_rect(x, y, rect, pad=0):
@@ -653,7 +677,8 @@ class RaylibDashboard:
     # ---- Top Header Bar (y=16..136, h=120)
     self._card(20 + ox, 16 + oy, w - 40, 120, fill=C_CARD_ALT, radius=0.14)
     self._pill(vm["state_label"], 36 + ox, 26 + oy, 460, 100, vm["state_fg"], vm["state_bg"], size=46)
-    self._pill(vm["mode_short"], 514 + ox, 26 + oy, 280, 100, vm["mode_color"], C_CARD, size=40)
+    mx, my, mw, mh = self.layout["mode_btn"]
+    self._pill(vm["coop_label"], mx + ox, my + oy, mw, mh, vm["coop_color"], C_CARD, size=40)
     self._text(f"{vm['hw_name']}  |  {vm['relay_text']}", 820 + ox, 54 + oy, 40, vm["relay_color"], self.font_bold)
 
     px, py, pw, ph = self.layout["page_btn"]
@@ -839,6 +864,11 @@ def run_screen_ui(data_dir, drm_sock=DRM_SOCK_PATH, drm_device=DRM_DEVICE_PATH, 
           pct = power.wake()
           rl.set_target_fps(max(2, int(fps)))
           log(f"screen_ui: woke OLED ({pct}%) at ({tx:.0f},{ty:.0f})")
+        elif hit_rect(tx, ty, dash.layout["mode_btn"], pad=8):
+          try:
+            toggle_coop(data_dir, build_view_model(live, sys_info), log)
+          except OSError as e:
+            log(f"screen_ui: coop toggle failed: {e}")
         elif hit_rect(tx, ty, dash.layout["page_btn"], pad=16):
           page = (page + 1) % 3
           mode_name = ("BOTH", "STEER", "SPEED")[page]

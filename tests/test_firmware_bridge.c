@@ -123,6 +123,13 @@ static const FsdFwHal mock_hal = {
 static void fw_reset(FsdFw *fw, uint8_t hw_type) {
   memset(&hw, 0, sizeof(hw));
   fsd_fw_init(fw, &mock_hal, hw_type);
+#if FSD_DEFAULT_COOP_ENABLED
+  /* Legacy suites assume the M2a pass-through boot; test_m3_default_boot_parked_toggle covers the M3 boot */
+  const FsdHybridConfig pt = fsd_config_default_passthrough();
+  fsd_hybrid_init(&fw->ctx, &pt);
+  fw->cfg_stage = fw->ctx.cfg;
+  fw->allow_m3_coop = false;
+#endif
 }
 
 /* ------------------------------------------------------------------ bus sim through the bridge */
@@ -690,7 +697,7 @@ static void test_control_protocol_round_trips(void) {
   ASSERT_EQ(ctrl(&fw, FSD_REQ_GET_UID, 0U, 0U, resp, sim.now_us), 12U);
   ASSERT_EQ(resp[11], 0x1BU);
   ASSERT_EQ(ctrl(&fw, FSD_REQ_GET_VERSION, 0U, 0U, resp, sim.now_us), strlen(FSD_FW_VERSION_STR));
-  ASSERT_EQ(memcmp(resp, "fsd-hybrid-m2a", 14U), 0);
+  ASSERT_EQ(memcmp(resp, FSD_FW_VERSION_STR, strlen(FSD_FW_VERSION_STR)), 0);
   ASSERT_EQ(ctrl(&fw, 0x42U, 0U, 0U, resp, sim.now_us), 0U); /* unknown: empty reply */
 }
 
@@ -1006,7 +1013,9 @@ static void test_m2a_passthrough_lock(void) {
   TestBusSim sim = {0};
   uint8_t resp[FSD_FW_CTRL_MAX_RESP];
   fw_reset(&fw, FSD_FW_HW_TYPE_DOS);
-  ASSERT_EQ(FSD_ALLOW_M3_COOP, 0);
+  if (!FSD_DEFAULT_COOP_ENABLED) {
+    ASSERT_EQ(FSD_ALLOW_M3_COOP, 0);
+  }
   ASSERT_TRUE(!fw.allow_m3_coop);
   fw_run(&fw, &sim, &CYC_PARKED, 40);
 
@@ -1061,6 +1070,80 @@ static void test_m2a_passthrough_lock(void) {
   ASSERT_EQ(fw.ctx.state, HYBRID_STATE_COOP_ACTIVE);
 }
 
+static uint8_t stage_commit(FsdFw *fw, const FsdHybridConfig *cfg, uint32_t now_us) {
+  uint8_t resp[FSD_FW_CTRL_MAX_RESP];
+  const uint8_t *src = (const uint8_t *)cfg;
+  for (uint16_t off = 0U; off < sizeof(*cfg); off += 2U) {
+    const uint16_t word = (uint16_t)(src[off] | (src[off + 1U] << 8U));
+    ASSERT_EQ(ctrl(fw, FSD_REQ_CONFIG_STAGE, off, word, resp, now_us), 1U);
+    if (resp[0] != FSD_HOST_OK) {
+      return resp[0];
+    }
+  }
+  ASSERT_EQ(ctrl(fw, FSD_REQ_CONFIG_COMMIT, 0U, 0U, resp, now_us), 1U);
+  return resp[0];
+}
+
+/* 15. M3 hybrid boot (FSD_DEFAULT_COOP_ENABLED) + parked runtime toggle 1 -> 0 -> 1; locked while driving */
+static void test_m3_default_boot_parked_toggle(void) {
+  FsdFw fw;
+  TestBusSim sim = {0};
+  memset(&hw, 0, sizeof(hw));
+  fsd_fw_init(&fw, &mock_hal, FSD_FW_HW_TYPE_DOS); /* the real boot path, no test override */
+  ASSERT_EQ(fw.allow_m3_coop, FSD_ALLOW_M3_COOP != 0);
+  ASSERT_EQ(fw.ctx.cfg.enabled, (FSD_DEFAULT_COOP_ENABLED != 0) ? 1U : 0U);
+  ASSERT_TRUE(fsd_config_validate(&fw.ctx.cfg));
+  ASSERT_EQ(fw.ctx.fault_mask, FSD_FAULT_NONE);
+  ASSERT_EQ(memcmp(&fw.cfg_stage, &fw.ctx.cfg, sizeof(fw.ctx.cfg)), 0);
+  if (FSD_PASSIVE_LISTEN_ONLY) {
+    ASSERT_EQ(strcmp(FSD_FW_VERSION_STR, "fsd-hybrid-m2a-listen"), 0);
+  } else if (FSD_ALLOW_M3_COOP) {
+    ASSERT_EQ(strcmp(FSD_FW_VERSION_STR, "fsd-hybrid-m3"), 0);
+  } else {
+    ASSERT_EQ(strcmp(FSD_FW_VERSION_STR, "fsd-hybrid-m2a"), 0);
+  }
+  if (!FSD_DEFAULT_COOP_ENABLED) { /* M2a build: emulate the M3 boot so the toggle path is still covered */
+    const FsdHybridConfig m3 = fsd_config_default_m3();
+    fsd_hybrid_init(&fw.ctx, &m3);
+    fw.cfg_stage = fw.ctx.cfg;
+    fw.allow_m3_coop = true;
+  }
+
+  fw_run(&fw, &sim, &CYC_PARKED, 40);
+  FsdFwStatusV1 st = fsd_fw_build_status(&fw, sim.now_us);
+  ASSERT_TRUE((st.flags & FSD_FW_FLAG_COOP_ENABLED) != 0U);
+  ASSERT_TRUE((st.flags & FSD_FW_FLAG_MAINT_UNLOCKED) != 0U);
+
+  FsdHybridConfig off = fw.ctx.cfg;
+  off.enabled = 0U;
+  fsd_config_seal(&off);
+  ASSERT_EQ(stage_commit(&fw, &off, sim.now_us), FSD_HOST_OK);
+  ASSERT_EQ(fw.ctx.cfg.enabled, 0U);
+  st = fsd_fw_build_status(&fw, sim.now_us);
+  ASSERT_TRUE((st.flags & FSD_FW_FLAG_COOP_ENABLED) == 0U);
+
+  FsdHybridConfig on = fw.ctx.cfg;
+  on.enabled = 1U;
+  fsd_config_seal(&on);
+  ASSERT_EQ(stage_commit(&fw, &on, sim.now_us), FSD_HOST_OK);
+  ASSERT_EQ(fw.ctx.cfg.enabled, 1U);
+  st = fsd_fw_build_status(&fw, sim.now_us);
+  ASSERT_TRUE((st.flags & FSD_FW_FLAG_COOP_ENABLED) != 0U);
+
+  /* Driving: the very first 0xA4 is refused and the active config is untouched */
+  Cycle ramp = CYC_IDLE_DRIVE;
+  for (int v = 1; v <= 20; v++) {
+    ramp.v = (float)v;
+    fw_run(&fw, &sim, &ramp, 5);
+  }
+  st = fsd_fw_build_status(&fw, sim.now_us);
+  ASSERT_TRUE((st.flags & FSD_FW_FLAG_MAINT_UNLOCKED) == 0U);
+  const uint32_t rejected = fw.ctx.host_stats.rejected_cnt;
+  ASSERT_EQ(stage_commit(&fw, &off, sim.now_us), FSD_HOST_ERR_LOCKED_DRIVING);
+  ASSERT_EQ(fw.ctx.host_stats.rejected_cnt, rejected + 1U);
+  ASSERT_EQ(fw.ctx.cfg.enabled, 1U);
+}
+
 /* 14. USB and SPI keep independent telemetry chunk staging */
 static void test_per_transport_telemetry_staging(void) {
   FsdFw fw;
@@ -1108,6 +1191,7 @@ int main(void) {
   test_rtr_dlc_and_brs_handling();
   test_m2a_passthrough_lock();
   test_per_transport_telemetry_staging();
+  test_m3_default_boot_parked_toggle();
   printf("test_firmware_bridge: OK\n");
   return 0;
 }

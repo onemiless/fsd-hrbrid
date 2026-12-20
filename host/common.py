@@ -2,6 +2,7 @@
 
 import fcntl
 import json
+import math
 import os
 import re
 import shutil
@@ -12,6 +13,7 @@ SESSIONS_DIR = "sessions"
 VIDEO_SESSIONS_DIR = "video_sessions"
 ACTIVE_SESSION_FILE = "active_session"
 VIDEO_STATUS_FILE = "video_status.json"
+COOP_CONTROL_FILE = "coop_control.json"  # user's desired coop mode; monitor_daemon applies it while parked
 QUIET_S = 120.0  # a directory with a file written in the last QUIET_S seconds is still in use
 SESSION_RE = re.compile(r"^\d{8}_\d{6}(?:_\d+)?$")
 PRUNE_LOCK_FILE = ".prune.lock"
@@ -47,6 +49,24 @@ def read_json(path, default=None):
       return json.load(f)
   except (OSError, ValueError):
     return default
+
+
+def write_coop_control(data_dir, desired, source):
+  """Persist the user's coop toggle; returns the written record."""
+  rec = {"desired_coop": bool(desired), "updated_wall_s": time.time(), "source": str(source)}
+  atomic_write_json(Path(data_dir) / COOP_CONTROL_FILE, rec)
+  return rec
+
+
+def read_coop_control(data_dir):
+  """The validated coop_control.json record, or None when missing or malformed."""
+  rec = read_json(Path(data_dir) / COOP_CONTROL_FILE)
+  if not isinstance(rec, dict) or not isinstance(rec.get("desired_coop"), bool):
+    return None
+  ts = rec.get("updated_wall_s")
+  return {"desired_coop": rec["desired_coop"],
+          "updated_wall_s": float(ts) if type(ts) in (int, float) and math.isfinite(ts) else None,
+          "source": str(rec.get("source", ""))}
 
 
 def read_active_session(data_dir):

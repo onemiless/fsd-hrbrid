@@ -13,6 +13,8 @@ Serves one self-contained HTML page (no CDN, fonts or packages; works offline) a
   GET /api/sessions/<id>/video/<file>     HTTP Range streaming; ?at_mono_ns=T returns the JPEG frame of
                                           an MJPEG-in-AVI segment closest at or before T
   GET /api/live_frame                     latest frame of the segment being recorded
+  POST /api/coop                          {"enabled": true|false}: desired coop mode (coop_control.json);
+                                          monitor_daemon applies it the next time the car is parked
 Binds 127.0.0.1 by default. From a PC: `adb forward tcp:8088 tcp:8088`, then open
 http://localhost:8088/ (or pass --host 0.0.0.0 to serve the LAN).
 """
@@ -45,6 +47,7 @@ MAX_POINTS = 5000
 MAX_WORKERS = 16
 REQUEST_TIMEOUT_S = 10.0
 LIVE_STALE_S = 3.0  # live_state.json older than this = monitor stopped or hung
+MAX_POST_BYTES = 1024
 
 
 def _sanitize(o):
@@ -137,6 +140,25 @@ def fresh_live(state, now_wall_s):
   else:
     state["stale"] = False
   return state
+
+
+def coop_view(live):
+  """Coop toggle label shared by the web page and the C3 screen. kind: on/off/pending/locked/unknown.
+  desired = coop_control.json's value (None = never set), actual = firmware COOP_ENABLED flag."""
+  cc = live.get("coop_control") if isinstance(live.get("coop_control"), dict) else {}
+  st = live.get("status") if isinstance(live.get("status"), dict) else None
+  info = live.get("info") if isinstance(live.get("info"), dict) else {}
+  desired = cc.get("desired") if isinstance(cc.get("desired"), bool) else None
+  if not live.get("connected") or st is None:
+    return {"label": "MODE --", "kind": "unknown", "desired": desired, "actual": None}
+  actual = bool(int(st.get("flags") or 0) & (1 << 3))  # STATUS_FLAG COOP_ENABLED
+  if str(info.get("fw_version") or "").startswith("fsd-hybrid-m2a") or cc.get("last_gate") == 2:
+    label, kind = "M2A LOCK", "locked"  # M2a image: 0xA5 refuses enabled != 0 (DISABLED_IN_ROUTE1)
+  elif desired is not None and desired != actual:
+    label, kind = ("-> COOP (P)" if desired else "-> PASS (P)"), "pending"  # applied once parked
+  else:
+    label, kind = ("COOP ON", "on") if actual else ("PASS ONLY", "off")
+  return {"label": label, "kind": kind, "desired": desired, "actual": actual}
 
 
 class FrameCache:
@@ -253,6 +275,7 @@ class Dashboard:
       state = common.read_json(common.live_state_path(self.data_dir), None)
     state = fresh_live(state, time.time())
     state["video"] = common.read_json(self.data_dir / common.VIDEO_STATUS_FILE, None)
+    state["coop_view"] = coop_view(state)
     return state
 
   def live_frame_path(self):
@@ -317,6 +340,35 @@ class Handler(BaseHTTPRequestHandler):
   def do_GET(self):
     try:
       self._route()
+    except (BrokenPipeError, ConnectionResetError):
+      pass
+    except Exception as e:  # noqa: BLE001 - never take the server down
+      try:
+        self._err(500, f"{type(e).__name__}: {e}")
+      except OSError:
+        pass
+
+  def do_POST(self):
+    try:
+      if urlsplit(self.path).path != "/api/coop":
+        return self._err(404, "not found")
+      # application/json forces a CORS preflight, so a foreign web page cannot flip the mode
+      if self.headers.get("Content-Type", "").split(";")[0].strip().lower() != "application/json":
+        return self._err(415, "Content-Type must be application/json")
+      try:
+        n = int(self.headers.get("Content-Length", ""))
+      except ValueError:
+        return self._err(411, "Content-Length required")
+      if not 0 < n <= MAX_POST_BYTES:
+        return self._err(413, f"body must be 1..{MAX_POST_BYTES} bytes")
+      try:
+        body = json.loads(self.rfile.read(n))
+      except ValueError:
+        return self._err(400, "invalid JSON")
+      if not isinstance(body, dict) or not isinstance(body.get("enabled"), bool):
+        return self._err(400, 'expected {"enabled": true|false}')
+      rec = common.write_coop_control(self.dash.data_dir, body["enabled"], "web_ui")
+      return self._json({"ok": True, "coop_control": rec})
     except (BrokenPipeError, ConnectionResetError):
       pass
     except Exception as e:  # noqa: BLE001 - never take the server down
@@ -503,10 +555,12 @@ td,th{padding:2px 6px;border-bottom:1px solid #262626;text-align:left}th{color:v
 .muted{color:var(--muted)}#hint{color:var(--muted);font-size:12px}
 #ctl{display:flex;gap:8px;align-items:center;margin-top:6px}#ctl input{flex:1}
 body.stale main{opacity:.4;filter:grayscale(1)}
+#coop.on{background:#0d4a1a;border-color:var(--good)}#coop.pending{border-color:var(--warn);color:var(--warn)}#coop.locked{opacity:.6}
 </style></head><body>
 <header><h1>fsd-hybrid monitor</h1>
 <button id="mLive" class="on">Live</button><button id="mReplay">Session replay</button>
 <select id="sess" hidden aria-label="Session"></select>
+<button id="coop" title="Coop steering mode (changes apply only while parked)">Mode: -</button>
 <span id="hint">Wheel = zoom · drag = pan · double-click = reset · click = move cursor</span></header>
 <div id="bar" aria-live="polite"></div>
 <main><section id="charts"></section>
@@ -654,6 +708,14 @@ let pollTimer=null,ctrl=null,GEN=0,lastLiveOkMs=0;
 function newGen(){clearTimeout(pollTimer);pollTimer=null;if(ctrl)ctrl.abort();ctrl=new AbortController();return ++GEN}
 async function getJSON(u,timeoutMs){const ac=new AbortController();const p=ctrl;const onA=()=>ac.abort();if(p){if(p.signal.aborted)ac.abort();else p.signal.addEventListener("abort",onA,{once:true})}const tm=timeoutMs?setTimeout(()=>ac.abort(),timeoutMs):null;try{const r=await fetch(u,{signal:ac.signal,cache:"no-store"});if(!r.ok)throw new Error(`${u}: ${r.status}`);return await r.json()}finally{if(tm)clearTimeout(tm);if(p)p.signal.removeEventListener("abort",onA)}}
 function aborted(e){return e&&e.name==="AbortError"}
+let COOP=null;
+function coopBtn(L){COOP=(L&&L.coop_view)||null;const b=$("coop"),v=COOP||{label:"MODE --",kind:"unknown"};
+ b.textContent="Mode: "+v.label;b.className=v.kind;b.disabled=v.kind==="locked";
+ b.title=v.kind==="pending"?"Waiting for Park to apply":v.kind==="locked"?"M2a firmware: pass-through only":"Coop steering mode (changes apply only while parked)"}
+$("coop").onclick=async()=>{const v=COOP||{};const want=!(v.desired??v.actual??false);
+ if(!confirm(want?"Enable cooperative steering (applies when parked)?":"Switch to pass-through only (applies when parked)?"))return;
+ try{const r=await fetch("/api/coop",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({enabled:want})});
+  if(!r.ok)throw new Error((await r.json()).error||r.status);$("coop").textContent="Mode: saved, waiting for monitor"}catch(e){alert("Mode change failed: "+e.message)}};
 function showStale(L){lastLiveOkMs=0;S.liveT=[];S.liveS=[];S.tc=S.sc=null;S.prevSt=S.barPrev=null;document.body.classList.add("stale");
  $("sig").innerHTML='<tr><td class="muted">DISCONNECTED / STALE: no live Panda data</td></tr>';$("can").innerHTML="";
  renderBar(null,videoBadge(L&&L.video));drawAll()}
@@ -661,7 +723,7 @@ function merge(buf,rows,keep){const last=buf.length?buf[buf.length-1].mono_ns:-1
  const cut=(buf.length?buf[buf.length-1].mono_ns:0)-keep*1e9;while(buf.length&&buf[0].mono_ns<cut)buf.shift()}
 setInterval(()=>{if(S.mode==="live"&&lastLiveOkMs>0&&Date.now()-lastLiveOkMs>3500){showStale(null);renderBar(null,badge("Web API","live feed stalled","crit"))}},1000);
 async function pollLive(g){if(S.mode!=="live"||g!==GEN)return;try{const L=await getJSON("/api/live",2500);if(S.mode!=="live"||g!==GEN)return;
-  if(!L.connected||L.stale||!L.status){showStale(L);liveVideo(L.video);return}
+  coopBtn(L);if(!L.connected||L.stale||!L.status){showStale(L);liveVideo(L.video);return}
   lastLiveOkMs=Date.now();document.body.classList.remove("stale");
   merge(S.liveT,L.telemetry,60);merge(S.liveS,L.steer_events,60);S.tc=rowsToCols(S.liveT);derive(S.tc);S.sc=rowsToCols(S.liveS);derive(S.sc);
   S.liveNow=L.mono_ns/1e9;S.t0=S.liveNow;S.cursor=null;if(S.follow!==false)fitView();

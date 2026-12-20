@@ -375,6 +375,8 @@ class MockPanda:
     self.steer = deque()          # packed FsdSteerEventV1
     self.mirror = bytearray()     # CANPacket_t wire stream
     self.config = protocol.CONFIG.pack({"deadzone_nm": 0.5})
+    self.cfg_stage = bytearray(self.config)
+    self.allow_m3_coop = True     # FSD_ALLOW_M3_COOP: False mimics an M2a image (0xA5 rejects enabled != 0)
     self.fan_pct = None
     self.pings = 0
     self.mirror_resets = 0
@@ -427,6 +429,26 @@ class MockPanda:
       return protocol.FW_STATUS.pack(self.status)
     if req == 0xA3:
       return self.config[64 * value:64 * value + 64] if value < 2 else b""
+    if req == 0xA4:  # same gate order as hybrid_bridge.h: maintenance lock, then offset check
+      if not self.maint_unlocked:
+        return b"\x01"
+      if value & 1 or value + 2 > len(self.config):
+        return b"\x03"
+      self.cfg_stage[value:value + 2] = struct.pack("<H", index)
+      return b"\x00"
+    if req == 0xA5:
+      stage, self.cfg_stage = bytes(self.cfg_stage), bytearray(self.config)
+      if not self.allow_m3_coop and stage[6]:  # stage[6] = FsdHybridConfig.enabled
+        return b"\x02"
+      if not self.maint_unlocked:
+        return b"\x01"
+      try:
+        cfg = protocol.CONFIG.unpack(stage)
+      except ProtocolError:
+        return b"\x03"
+      self.config, self.cfg_stage = stage, bytearray(stage)
+      self.status["flags"] = (self.status["flags"] & ~(1 << 3)) | ((1 << 3) if cfg["enabled"] else 0)
+      return b"\x00"
     if req == 0xA8:
       self.micros = (self.micros + 1000) & 0xFFFFFFFF
       return struct.pack("<I", self.micros)
@@ -555,6 +577,28 @@ def open_transport(kind="auto", pids=(APP_PID, BOOTSTUB_PID), uid=None):
   if kind == "spi":
     return _open_spi(pids, uid, SUPPORTED_HW)
   raise ValueError(f"unknown transport {kind!r}")
+
+
+# ------------------------------------------------------------------ parked-only coop toggle
+
+def _gate(r):
+  if len(r) != 1:
+    raise ProtocolError(f"gate reply: {len(r)} bytes, expected 1")
+  return r[0]
+
+
+def set_coop_enabled(transport, enabled):
+  """Flip FsdHybridConfig.enabled through the firmware's parked-only 0xA3 -> 0xA4 x46 -> 0xA5 path.
+  Returns the gate code (0 OK, 1 LOCKED_DRIVING, 2 DISABLED_IN_ROUTE1, 3 UNKNOWN_CMD); stops at the
+  first refused word. Deliberately not a PandaMonitorClient method: that client stays read-only."""
+  cfg = protocol.CONFIG.unpack(transport.control_in(0xA3, 0, 0, 64) + transport.control_in(0xA3, 1, 0, 28))
+  cfg["enabled"] = 1 if enabled else 0
+  data = protocol.CONFIG.pack(cfg)
+  for off in range(0, len(data), 2):
+    gate = _gate(transport.control_in(0xA4, off, struct.unpack_from("<H", data, off)[0], 1))
+    if gate:
+      return gate
+  return _gate(transport.control_in(0xA5, 0, 0, 1))
 
 
 # ------------------------------------------------------------------ read-only monitor client

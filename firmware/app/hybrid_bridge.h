@@ -35,8 +35,22 @@
 #define FSD_PASSIVE_LISTEN_ONLY 0
 #endif
 
+/*
+ * Boot-time coop default (M3 builds only): 1 boots with cfg.enabled = 1. The host can still toggle
+ * it at runtime through the parked-only 0xA4/0xA5 config gate; config changes stay RAM-only.
+ */
+#ifndef FSD_DEFAULT_COOP_ENABLED
+#define FSD_DEFAULT_COOP_ENABLED 0
+#endif
+
+#if (FSD_DEFAULT_COOP_ENABLED != 0) && ((FSD_ALLOW_M3_COOP == 0) || (FSD_PASSIVE_LISTEN_ONLY != 0))
+#error "FSD_DEFAULT_COOP_ENABLED requires FSD_ALLOW_M3_COOP=1 and FSD_PASSIVE_LISTEN_ONLY=0"
+#endif
+
 #if FSD_PASSIVE_LISTEN_ONLY
 #define FSD_FW_VERSION_STR "fsd-hybrid-m2a-listen"
+#elif FSD_ALLOW_M3_COOP
+#define FSD_FW_VERSION_STR "fsd-hybrid-m3"
 #else
 #define FSD_FW_VERSION_STR "fsd-hybrid-m2a"
 #endif
@@ -206,13 +220,13 @@ static inline void fsd_fw_put_u32(uint8_t *dst, uint32_t v) {
   dst[3] = (uint8_t)(v >> 24U);
 }
 
-/* M2 bringup: always boot bit-exact pass-through (cfg.enabled = 0); config changes are RAM-only */
+/* Boot pass-through (cfg.enabled = 0) unless FSD_DEFAULT_COOP_ENABLED; config changes are RAM-only */
 static inline void fsd_fw_init(FsdFw *fw, const FsdFwHal *hal, uint8_t hw_type) {
   memset(fw, 0, sizeof(*fw));
   fw->hal = *hal;
   fw->hw_type = hw_type;
   fw->allow_m3_coop = (FSD_ALLOW_M3_COOP != 0);
-  const FsdHybridConfig cfg = fsd_config_default_passthrough();
+  const FsdHybridConfig cfg = (FSD_DEFAULT_COOP_ENABLED != 0) ? fsd_config_default_m3() : fsd_config_default_passthrough();
   fsd_hybrid_init(&fw->ctx, &cfg);
   fw->cfg_stage = fw->ctx.cfg;
 }

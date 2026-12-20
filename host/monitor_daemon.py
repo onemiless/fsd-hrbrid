@@ -1,4 +1,4 @@
-"""Headless read-only Panda monitor + session logger for the C3/C3X 845 (Python 3 stdlib only).
+"""Headless Panda monitor + session logger for the C3/C3X 845 (Python 3 stdlib only).
 
   python3 -m host.monitor_daemon [--data-dir /data/fsd-hybrid] [--transport auto|usb|spi] [--uid UID]
       [--host 127.0.0.1] [--port 8088 | --no-http] [--min-free-mb 1024] [--alive-ping]
@@ -11,6 +11,8 @@ Per Panda connection it records <data-dir>/sessions/<YYYYMMDD_HHMMSS>/:
   status.jsonl        2 Hz FsdFwStatusV1 and per-bus CAN health snapshots
   session.json        metadata + clock anchor
 The Panda never depends on this process: a crash, restart or unplug changes nothing on the CAN side.
+Its only write is the user's coop toggle (<data-dir>/coop_control.json), applied through the firmware's
+parked-only 0xA4/0xA5 config gate and attempted only while the Panda reports MAINT_UNLOCKED.
 """
 
 import argparse
@@ -44,6 +46,15 @@ LIVE_TELEM_S = 60
 LIVE_FILE_TELEM = 100   # last 10 s of telemetry in the live file
 LIVE_FILE_STEER = 100   # last 2 s of steer events in the live file
 MAX_CAN_ADDRS = 256
+FLAG_COOP_ENABLED = 1 << 3
+FLAG_MAINT_UNLOCKED = 1 << 4
+
+
+def coop_idle(rec=None):
+  rec = rec or {}
+  return {"desired": rec.get("desired_coop"), "actual": None, "pending": False, "maint_unlocked": None,
+          "last_gate": None, "last_gate_name": None, "updated_wall_s": rec.get("updated_wall_s"),
+          "source": rec.get("source")}
 
 
 def clock():
@@ -141,6 +152,7 @@ class LiveState:
     self.errors = {"protocol": 0, "transport": 0, "can_checksum": 0}
     self.can = {}       # (bus, addr) -> [count, last_mono_ns, data_hex, hz]
     self.can_total = [0, 0, 0]
+    self.coop_control = coop_idle()
 
   def add_can(self, mono_ns, f):
     if f.bus < 3:
@@ -169,6 +181,9 @@ class LiveState:
     self.steer.clear()
     self.can = {}
     self.can_total = [0, 0, 0]
+    cc = self.coop_control
+    self.coop_control = coop_idle({"desired_coop": cc["desired"], "updated_wall_s": cc["updated_wall_s"],
+                                   "source": cc["source"]})
 
   def snapshot(self, telem_n=None, steer_n=None):
     with self.lock:
@@ -182,7 +197,8 @@ class LiveState:
               "can_health": self.can_health if self.connected else None,
               "errors": dict(self.errors), "can_summary": {"rx_total": list(self.can_total), "messages": can},
               "disconnected_at_mono_ns": self.disconnected_at_mono_ns, "mono_ns": mono, "wall_ns": wall,
-              "snapshot_mono_ns": mono, "snapshot_wall_s": wall / 1e9}
+              "snapshot_mono_ns": mono, "snapshot_wall_s": wall / 1e9,
+              "coop_control": dict(self.coop_control)}
 
 
 class MonitorDaemon:
@@ -202,6 +218,7 @@ class MonitorDaemon:
     self.parser = protocol.CanStreamParser()
     self.next = {}
     self.bad_records = 0
+    self.coop_latched = None  # (request key, gate) the firmware refused for good on this link
 
   # ---- connection
   def connect(self):
@@ -225,6 +242,7 @@ class MonitorDaemon:
       self.live.session = self.session.id if self.session else None
     self.next = {"quota": now[0] / 1e9 + QUOTA_PERIOD_S}  # connect() just checked it
     self.bad_records = 0
+    self.coop_latched = None
     self.log(f"monitor: connected {info} session={self.live.session}")
 
   def disconnect(self):
@@ -352,6 +370,7 @@ class MonitorDaemon:
           except protocol.ProtocolError:
             self._record_error()
             health.append(None)
+        st = self._sync_coop(c, st)
         t = self.clock()
         with live.lock:
           live.status = dict(st, mono_ns=t[0], wall_ns=t[1])
@@ -374,6 +393,43 @@ class MonitorDaemon:
         self.session = None
         with live.lock:
           live.session = None
+
+  def _sync_coop(self, c, st):
+    """Push coop_control.json's desired mode to the Panda, only while it reports MAINT_UNLOCKED (parked):
+    while driving nothing is sent, so the firmware's host_rejected_cnt never counts this loop. Returns
+    the status to publish (re-read after a successful commit)."""
+    rec = common.read_coop_control(self.data_dir)
+    cc = coop_idle(rec)
+    desired = cc["desired"]
+    cc["actual"] = bool(st["flags"] & FLAG_COOP_ENABLED)
+    cc["maint_unlocked"] = bool(st["flags"] & FLAG_MAINT_UNLOCKED)
+    if desired is not None and desired != cc["actual"]:
+      key = (desired, cc["updated_wall_s"])
+      gate = 1  # LOCKED_DRIVING: wait for Park without touching the gate
+      if self.coop_latched is not None and self.coop_latched[0] == key:
+        gate = self.coop_latched[1]
+      elif cc["maint_unlocked"]:
+        try:
+          gate = pc.set_coop_enabled(c._t, desired)
+        except protocol.ProtocolError:
+          self._record_error()
+          gate = None
+        self.log(f"monitor: coop -> {'ON' if desired else 'OFF'}: gate {gate}")
+        if gate == 0:
+          try:
+            st = protocol.describe_status(c.get_status())
+          except protocol.ProtocolError:
+            self._record_error()
+          cc["actual"] = bool(st["flags"] & FLAG_COOP_ENABLED)
+          cc["maint_unlocked"] = bool(st["flags"] & FLAG_MAINT_UNLOCKED)
+        elif gate in (2, 3):  # permanent for this request (M2a image / bad config): no retry loop
+          self.coop_latched = (key, gate)
+      cc["last_gate"] = gate
+      cc["last_gate_name"] = protocol.GATE_NAMES.get(gate) if gate is not None else None
+      cc["pending"] = desired != cc["actual"]
+    with self.live.lock:
+      self.live.coop_control = cc
+    return st
 
   def write_live(self):
     try:
