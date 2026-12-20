@@ -6,6 +6,7 @@ import math
 import os
 import re
 import shutil
+import threading
 import time
 from pathlib import Path
 
@@ -37,7 +38,7 @@ def live_state_path(data_dir):
 
 def atomic_write_json(path, obj):
   path = Path(path)
-  tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+  tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
   with open(tmp, "w") as f:
     json.dump(obj, f, separators=(",", ":"), allow_nan=False, default=str)
   os.replace(tmp, path)

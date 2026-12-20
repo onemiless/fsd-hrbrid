@@ -481,8 +481,8 @@ def compute_layout(width, height):
 def toggle_coop(data_dir, vm, log=print):
   """MODE tap: persist the opposite of the effective desired mode for monitor_daemon (applied when parked).
   Returns the new desired value, or None when the firmware is an M2a image."""
-  if vm.get("coop_kind") == "locked":
-    log("screen_ui: coop toggle ignored: M2a firmware is pass-through only")
+  if vm["coop_kind"] in ("locked", "unknown"):
+    log(f"screen_ui: coop toggle ignored: {vm['coop_label']}")
     return None
   rec = common.read_coop_control(data_dir)
   current = rec["desired_coop"] if rec else vm.get("coop_desired")

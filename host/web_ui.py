@@ -149,11 +149,13 @@ def coop_view(live):
   st = live.get("status") if isinstance(live.get("status"), dict) else None
   info = live.get("info") if isinstance(live.get("info"), dict) else {}
   desired = cc.get("desired") if isinstance(cc.get("desired"), bool) else None
-  if not live.get("connected") or st is None:
+  if live.get("stale") or not live.get("connected") or st is None or "flags" not in st:
     return {"label": "MODE --", "kind": "unknown", "desired": desired, "actual": None}
   actual = bool(int(st.get("flags") or 0) & (1 << 3))  # STATUS_FLAG COOP_ENABLED
   if str(info.get("fw_version") or "").startswith("fsd-hybrid-m2a") or cc.get("last_gate") == 2:
     label, kind = "M2A LOCK", "locked"  # M2a image: 0xA5 refuses enabled != 0 (DISABLED_IN_ROUTE1)
+  elif cc.get("last_gate") == 3:
+    label, kind = "CFG ERROR", "locked"
   elif desired is not None and desired != actual:
     label, kind = ("-> COOP (P)" if desired else "-> PASS (P)"), "pending"  # applied once parked
   else:
@@ -560,7 +562,7 @@ body.stale main{opacity:.4;filter:grayscale(1)}
 <header><h1>fsd-hybrid monitor</h1>
 <button id="mLive" class="on">Live</button><button id="mReplay">Session replay</button>
 <select id="sess" hidden aria-label="Session"></select>
-<button id="coop" title="Coop steering mode (changes apply only while parked)">Mode: -</button>
+<button disabled id="coop" title="Coop steering mode (changes apply only while parked)">Mode: -</button>
 <span id="hint">Wheel = zoom · drag = pan · double-click = reset · click = move cursor</span></header>
 <div id="bar" aria-live="polite"></div>
 <main><section id="charts"></section>
@@ -710,13 +712,13 @@ async function getJSON(u,timeoutMs){const ac=new AbortController();const p=ctrl;
 function aborted(e){return e&&e.name==="AbortError"}
 let COOP=null;
 function coopBtn(L){COOP=(L&&L.coop_view)||null;const b=$("coop"),v=COOP||{label:"MODE --",kind:"unknown"};
- b.textContent="Mode: "+v.label;b.className=v.kind;b.disabled=v.kind==="locked";
- b.title=v.kind==="pending"?"Waiting for Park to apply":v.kind==="locked"?"M2a firmware: pass-through only":"Coop steering mode (changes apply only while parked)"}
-$("coop").onclick=async()=>{const v=COOP||{};const want=!(v.desired??v.actual??false);
+ b.textContent="Mode: "+v.label;b.className=v.kind;b.disabled=v.kind==="locked"||v.kind==="unknown";
+ b.title=v.kind==="pending"?"Waiting for Park to apply":v.kind==="locked"?v.label:"Coop steering mode (changes apply only while parked)"}
+$("coop").onclick=async()=>{if(!COOP||S.mode!=="live")return;const want=!(COOP.desired??COOP.actual);
  if(!confirm(want?"Enable cooperative steering (applies when parked)?":"Switch to pass-through only (applies when parked)?"))return;
  try{const r=await fetch("/api/coop",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({enabled:want})});
   if(!r.ok)throw new Error((await r.json()).error||r.status);$("coop").textContent="Mode: saved, waiting for monitor"}catch(e){alert("Mode change failed: "+e.message)}};
-function showStale(L){lastLiveOkMs=0;S.liveT=[];S.liveS=[];S.tc=S.sc=null;S.prevSt=S.barPrev=null;document.body.classList.add("stale");
+function showStale(L){coopBtn(null);lastLiveOkMs=0;S.liveT=[];S.liveS=[];S.tc=S.sc=null;S.prevSt=S.barPrev=null;document.body.classList.add("stale");
  $("sig").innerHTML='<tr><td class="muted">DISCONNECTED / STALE: no live Panda data</td></tr>';$("can").innerHTML="";
  renderBar(null,videoBadge(L&&L.video));drawAll()}
 function merge(buf,rows,keep){const last=buf.length?buf[buf.length-1].mono_ns:-1;for(const r of rows||[])if(r.mono_ns>last)buf.push(r);
@@ -748,7 +750,7 @@ async function openSession(id){if(!id)return;const g=newGen();S.session=id;const
  S.cursor=S.bounds[0];
  S.sessBadges=badge("Session",id)+badge("Firmware",meta.fw_version||"-")+badge("Telemetry rows",t.rows)+badge("Steer events",s.rows)+badge("Video clips",v.length);
  drawAll();showVideo()}
-function setMode(m){const g=newGen();document.body.classList.remove("stale");S.mode=m;S.playing=false;$("play").textContent="Play";$("mLive").classList.toggle("on",m==="live");$("mReplay").classList.toggle("on",m==="replay");
+function setMode(m){coopBtn(null);const g=newGen();document.body.classList.remove("stale");S.mode=m;S.playing=false;$("play").textContent="Play";$("mLive").classList.toggle("on",m==="live");$("mReplay").classList.toggle("on",m==="replay");
  $("sess").hidden=m!=="replay";$("cancard").hidden=m!=="live";$("ctl").style.display=m==="replay"?"flex":"none";S.follow=true;S.tc=S.sc=null;S.vidx=[];
  if(m==="live"){S.liveT=[];S.liveS=[];pollLive(g)}else loadSessions(g).catch(e=>{if(!aborted(e)&&g===GEN)renderBar(null,badge("Web API",e.message,"crit"))})}
 $("mLive").onclick=()=>setMode("live");$("mReplay").onclick=()=>setMode("replay");$("sess").onchange=e=>openSession(e.target.value);

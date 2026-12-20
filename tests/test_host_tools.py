@@ -1916,11 +1916,26 @@ class TestCoopToggle(unittest.TestCase):
     self.assertEqual(len(self.cfg_writes(p)), 141)
     d.disconnect()
 
+  def test_concurrent_coop_writes(self):
+    from concurrent.futures import ThreadPoolExecutor
+    barrier = threading.Barrier(2)
+    replace = os.replace
+
+    def simultaneous_replace(src, dst):
+      barrier.wait(timeout=5)
+      replace(src, dst)
+
+    with mock.patch.object(os, "replace", simultaneous_replace), ThreadPoolExecutor(2) as pool:
+      list(pool.map(lambda v: common.write_coop_control(self.dir, v, "web_ui"), [False, True]))
+    self.assertIsNotNone(common.read_coop_control(self.dir))
+
   def test_coop_view_labels(self):
     st = {"flags": 0}
     base = {"connected": True, "status": st, "info": {"fw_version": "fsd-hybrid-m3"}}
     lab = lambda **kw: web_ui.coop_view(dict(base, **kw))["label"]  # noqa: E731
     self.assertEqual(lab(), "PASS ONLY")
+    self.assertEqual(lab(stale=True), "MODE --")
+    self.assertEqual(lab(coop_control={"desired": True, "last_gate": 3}), "CFG ERROR")
     self.assertEqual(lab(status={"flags": 8}), "COOP ON")
     self.assertEqual(lab(coop_control={"desired": True}), "-> COOP (P)")
     self.assertEqual(lab(status={"flags": 8}, coop_control={"desired": False}), "-> PASS (P)")
@@ -1942,6 +1957,8 @@ class TestCoopToggle(unittest.TestCase):
     vm = su.build_view_model(live, {})
     self.assertEqual((vm["coop_label"], vm["coop_kind"], vm["coop_color"]), ("COOP ON", "on", su.C_GREEN))
     logs = []
+    self.assertIsNone(su.toggle_coop(self.dir, su.build_view_model(dict(live, connected=False), {}), logs.append))
+    self.assertIsNone(common.read_coop_control(self.dir))
     self.assertIs(su.toggle_coop(self.dir, vm, logs.append), False)  # effective desired = actual (on)
     self.assertEqual(common.read_coop_control(self.dir)["desired_coop"], False)
     self.assertEqual(common.read_coop_control(self.dir)["source"], "screen_ui")
