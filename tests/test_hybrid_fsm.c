@@ -192,6 +192,29 @@ static void test_intervention_timeout_ramps_smoothly_and_latches(void) {
   ASSERT_EQ(ctx.state, HYBRID_STATE_COOP_ACTIVE);
 }
 
+static void test_ten_second_window_includes_brief_releases(void) {
+  FsdHybridConfig cfg = fsd_config_default_m3();
+  FsdHybridContext ctx;
+  TestBusSim sim = {0};
+  sim.now_us = UINT32_MAX - 5000000U;
+  fsd_hybrid_init(&ctx, &cfg);
+  sim_arm_to_passthrough_at_speed(&ctx, &sim, 2.0f);
+  for (int i = 0; i <= 500; i++) {
+    const float torque = ((i == 250) || (i == 499)) ? 0.0f : 1.5f;
+    sim_feed_healthy_cycle(&ctx, &sim, 2.0f, 0.0f, torque, 1U, FSD_EAC_ACTIVE,
+                           FSD_AP_ACTIVE_FSD, 2U, 4U, 0U, FSD_GEAR_D, 1U, 0.0f, FSD_STEER_CTRL_FSD, true, NULL, NULL);
+    if ((i % 5) == 0) {
+      fsd_hybrid_tick_10hz(&ctx, sim.now_us, true, 13800U);
+    }
+    ASSERT_EQ(ctx.force_return_latch, i == 500);
+    if (i == 498) { ASSERT_EQ(ctx.state, HYBRID_STATE_COOP_ACTIVE); }
+  }
+  ASSERT_EQ(ctx.state, HYBRID_STATE_COOP_RETURNING);
+  cfg.max_intervention_ms = 10001U;
+  fsd_config_seal(&cfg);
+  ASSERT_TRUE(!fsd_config_validate(&cfg));
+}
+
 static void test_high_g_oem_curve_passes_unmodified_without_fault(void) {
   const FsdHybridConfig cfg = fsd_config_default_m3();
   FsdHybridContext ctx;
@@ -496,6 +519,7 @@ int main(void) {
   test_m2_passthrough_mode_never_modifies_0x488();
   test_hw4_fsd_coop_active_return_and_hard_exits();
   test_intervention_timeout_ramps_smoothly_and_latches();
+  test_ten_second_window_includes_brief_releases();
   test_high_g_oem_curve_passes_unmodified_without_fault();
   test_unknown_proto_never_modifies();
   test_first_frame_rate_reference_is_last_tx();

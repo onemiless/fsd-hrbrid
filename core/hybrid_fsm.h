@@ -672,6 +672,7 @@ static inline FsdGuardReason fsd_hybrid_decide_0x488(FsdHybridContext *ctx, FsdC
     (fabsf(sc->angle_deg) >= (FSD_HIGH_G_WITHDRAW_OEM_FRAC * max_angle_deg)) ||
     (fabsf(sc->angle_deg + ctx->coop.angle_override_deg) >= (FSD_HIGH_G_WITHDRAW_OUT_FRAC * max_angle_deg));
 
+  const bool expired = fsd_elapsed_us(pkt->ts_us, ctx->coop.intervention_start_us) >= ctx->cfg.max_intervention_ms * 1000U;
   FsdGuardReason reason = FSD_GUARD_NONE;
   if (ctx->state == HYBRID_STATE_PASSTHROUGH) {
     if (!above_deadzone) {
@@ -695,7 +696,7 @@ static inline FsdGuardReason fsd_hybrid_decide_0x488(FsdHybridContext *ctx, FsdC
       reason = FSD_GUARD_HIGH_G_WITHDRAW;
     } else if (!above_deadzone) {
       ctx->state = HYBRID_STATE_COOP_RETURNING;
-    } else if (fsd_elapsed_us(pkt->ts_us, ctx->coop.intervention_start_us) >= (ctx->cfg.max_intervention_ms * 1000U)) {
+    } else if (expired) {
       ctx->force_return_latch = true;
       ctx->state = HYBRID_STATE_COOP_RETURNING;
       reason = FSD_GUARD_FORCE_RETURN;
@@ -704,9 +705,12 @@ static inline FsdGuardReason fsd_hybrid_decide_0x488(FsdHybridContext *ctx, FsdC
     if (near_limit) {
       ctx->force_return_latch = true;
       reason = FSD_GUARD_HIGH_G_WITHDRAW;
+    } else if (above_deadzone && expired) {
+      ctx->force_return_latch = true;
+      reason = FSD_GUARD_FORCE_RETURN;
     } else if (above_deadzone && !ctx->force_return_latch) {
+      /* Reapplying torque before zero offset is still the same intervention. */
       ctx->state = HYBRID_STATE_COOP_ACTIVE;
-      ctx->coop.intervention_start_us = pkt->ts_us;
     } else if (ctx->force_return_latch) {
       reason = FSD_GUARD_FORCE_RETURN;
     }
@@ -737,6 +741,9 @@ static inline FsdGuardReason fsd_hybrid_decide_0x488(FsdHybridContext *ctx, FsdC
 
   if (out_01deg != fsd_deg_to_01deg(out_deg)) {
     ctx->coop.limit_flags |= 4U;
+    /* Include the final integer limiter in dev-sp's saturation feedback. */
+    ctx->coop.angle_override_deg = fsd_coop_unwind_saturation(ctx->coop.angle_override_deg,
+                                                              out_deg - 0.1f * (float)out_01deg);
   }
 
   /* Defense-in-depth independent ISO 11270 check on the exact integer before modifying CAN payload */

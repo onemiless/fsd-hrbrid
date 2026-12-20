@@ -1164,7 +1164,7 @@ static void test_m3_default_boot_parked_toggle(void) {
   if (FSD_PASSIVE_LISTEN_ONLY) {
     ASSERT_EQ(strcmp(FSD_FW_VERSION_STR, "fsd-hybrid-m2a-listen"), 0);
   } else if (FSD_ALLOW_M3_COOP) {
-    ASSERT_EQ(strcmp(FSD_FW_VERSION_STR, "fsd-hybrid-m3.2.5"), 0);
+    ASSERT_EQ(strcmp(FSD_FW_VERSION_STR, "fsd-hybrid-m3.2.6"), 0);
   } else {
     ASSERT_EQ(strcmp(FSD_FW_VERSION_STR, "fsd-hybrid-m2a"), 0);
   }

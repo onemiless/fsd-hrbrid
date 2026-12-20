@@ -78,6 +78,25 @@ static void test_standstill_no_nan_and_anti_windup(void) {
 }
 
 
+static void test_return_compensates_opposing_plan(void) {
+  const FsdHybridConfig cfg = fsd_config_default_m3();
+  for (int sign = -1; sign <= 1; sign += 2) {
+    FsdCoopState st = {0};
+    fsd_coop_reset_with_tx_ref(&st, 0.0f, (float)sign * 12.0f);
+    st.angle_override_deg = st.out_angle_last_deg;
+    const float neutral = 12.0f / fsd_coop_torque_to_angle(&cfg, 2.0f);
+    const float expected = 12.0f - neutral * (125.0f * 0.02f + 1.0f / 2.0f);
+    (void)fsd_coop_step(&st, &cfg, (float)sign, 0.0f, 2.0f, 2.0f, true);
+    ASSERT_NEAR((float)sign * st.angle_override_deg, expected, 0.0001f);
+    for (int i = 0; i < 210; i++) {
+      (void)fsd_coop_step(&st, &cfg, (float)sign, 2.0f, 2.0f, 2.0f, true);
+      ASSERT_TRUE((float)sign * st.angle_override_deg >= 0.0f);
+    }
+    ASSERT_EQ(st.angle_override_deg, 0.0f);
+  }
+}
+
+
 static void test_nonfinite_config_and_verifier_rejected(void) {
   const float bad_vals[3] = {NAN, INFINITY, -INFINITY};
   for (int k = 0; k < 3; k++) {
@@ -139,6 +158,7 @@ static void test_integer_iso_verifier_dt_scaling(void) {
 
 int main(void) {
   test_deadzone_and_speed_caps();
+  test_return_compensates_opposing_plan();
   test_highway_coop_cap_and_smooth_return();
   test_same_direction_fsd_never_freezes_centering();
   test_standstill_no_nan_and_anti_windup();

@@ -173,7 +173,7 @@ static inline bool fsd_config_validate(const FsdHybridConfig *cfg) {
       return false;
     }
   }
-  if ((cfg->max_intervention_ms < 1000U) || (cfg->max_intervention_ms > 30000U) ||
+  if ((cfg->max_intervention_ms < 1000U) || (cfg->max_intervention_ms > 10000U) ||
       (cfg->arming_healthy_ms < 100U) || (cfg->arming_healthy_ms > 5000U)) {
     return false;
   }

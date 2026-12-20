@@ -115,38 +115,22 @@ static inline float fsd_coop_step(FsdCoopState *st, const FsdHybridConfig *cfg,
   const float torque_to_angle = fsd_coop_torque_to_angle(cfg, v_ego_mps);
   const float max_gain = FSD_MAX_ANGLE_RATE_DEG / FSD_STEER_DT_S / torque_range;
 
-  float target_override = 0.0f;
-  float override_torque = 0.0f;
-  float slew_step = 0.0f;
-
+  const float driver_dz = returning_only ? 0.0f : fsd_apply_deadzonef(driver_torque_nm, cfg->deadzone_nm);
+  const float neutral_torque = (fabsf(v_ego_mps) <= FSD_COOP_STANDSTILL_VEGO_MPS)
+                                 ? 0.0f : (st->angle_override_deg / torque_to_angle);
+  const float override_torque = driver_dz - neutral_torque;
+  const float err = driver_dz * torque_to_angle - st->angle_override_deg;
+  const float away_step = fabsf(override_torque) * fminf(cfg->slew_gain_away_deg_s_nm, max_gain) * FSD_STEER_DT_S;
+  const float center_step = fabsf(override_torque) * fminf(cfg->slew_gain_center_deg_s_nm, max_gain) * FSD_STEER_DT_S;
+  const float down_lim = (st->angle_override_deg > 0.0f) ? center_step : away_step;
+  const float up_lim = (st->angle_override_deg < 0.0f) ? center_step : away_step;
+  float slew_step = fsd_clampf(err, -down_lim, up_lim);
+  slew_step = fsd_coop_adjust_slew_for_fsd(slew_step, fsd_step, override_torque,
+                                          st->angle_override_deg, torque_range);
   if (returning_only) {
-    /* Smooth autonomous return to 0 override; guaranteed finite convergence */
-    const float neutral_torque = (fabsf(v_ego_mps) <= FSD_COOP_STANDSTILL_VEGO_MPS)
-                                   ? 0.0f
-                                   : (st->angle_override_deg / torque_to_angle);
-    override_torque = -neutral_torque;
-    const float prop_step = fabsf(override_torque) * fminf(cfg->slew_gain_center_deg_s_nm, max_gain) * FSD_STEER_DT_S;
-    const float min_step = cfg->min_return_rate_deg_s * FSD_STEER_DT_S;
-    const float center_step = fmaxf(prop_step, min_step);
-    const float err = -st->angle_override_deg;
-    slew_step = fsd_clampf(err, -center_step, center_step);
-  } else {
-    const float driver_dz = fsd_apply_deadzonef(driver_torque_nm, cfg->deadzone_nm);
-    const float neutral_torque = (fabsf(v_ego_mps) <= FSD_COOP_STANDSTILL_VEGO_MPS)
-                                   ? 0.0f
-                                   : (st->angle_override_deg / torque_to_angle);
-    target_override = driver_dz * torque_to_angle;
-    override_torque = driver_dz - neutral_torque;
-
-    const float err = target_override - st->angle_override_deg;
-    const float away_step = fabsf(override_torque) * fminf(cfg->slew_gain_away_deg_s_nm, max_gain) * FSD_STEER_DT_S;
-    const float center_step = fabsf(override_torque) * fminf(cfg->slew_gain_center_deg_s_nm, max_gain) * FSD_STEER_DT_S;
-
-    const float down_lim = (st->angle_override_deg > 0.0f) ? center_step : away_step;
-    const float up_lim = (st->angle_override_deg < 0.0f) ? center_step : away_step;
-    slew_step = fsd_clampf(err, -down_lim, up_lim);
-    slew_step = fsd_coop_adjust_slew_for_fsd(slew_step, fsd_step, override_torque,
-                                             st->angle_override_deg, torque_range);
+    /* Planner compensation may accelerate a return, never cross zero or stall it. */
+    const float step = fmaxf(fabsf(slew_step), cfg->min_return_rate_deg_s * FSD_STEER_DT_S);
+    slew_step = fsd_clampf(err, -step, step);
   }
 
   st->angle_override_deg += slew_step;
