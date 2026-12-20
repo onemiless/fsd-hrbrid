@@ -46,8 +46,9 @@ static uint32_t host_fan_age_s = HOST_FAN_TIMEOUT_S;
 
 // Interception is prohibited (harness_ready = false) until CAN1 + CAN3 initialized cleanly
 static bool g_party_active = false;
-static bool g_can_ready = false;
-static bool g_can_reinit_pending = false;  // incremental re-init: one controller per 10 Hz tick
+// main publishes these to the tick ISR. Without volatile, -Os can discard both startup stores.
+static volatile bool g_can_ready = false;
+static volatile bool g_can_reinit_pending = false;  // incremental re-init: one controller per 10 Hz tick
 static uint8_t g_can_reinit_next = 0U;
 static uint8_t g_can_reinit_ok = 0U;
 
@@ -329,7 +330,9 @@ int main(void) {
     fan_init();
   }
 
-  // M2 bringup default: bit-exact pass-through config (cfg.enabled = 0)
+  _Static_assert(_Generic(&g_can_ready, volatile bool *: 1, default: 0) &&
+                 _Generic(&g_can_reinit_pending, volatile bool *: 1, default: 0),
+                 "CAN startup state must be visible to the tick ISR");
   fsd_fw_init(&g_fw, &fw_hal, hw_type);
 
   // Bus 0 / 2 transceivers always on; bus 1 transceiver follows set_can_mode()
