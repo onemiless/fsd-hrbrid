@@ -412,7 +412,7 @@ static void test_sl_smooth_correction_and_continuity(void) {
             ASSERT_EQ(diff, 0);
             saw_first_refr = true;
             expect_first_refr = false;
-          } else if ((prev_phase == FSD_SL_REFRACTORY) && (st.sl_phase == FSD_SL_REFRACTORY)) {
+          } else if (prev_phase == FSD_SL_REFRACTORY) {
             ASSERT_TRUE(diff <= FSD_SL_CARRIER_STEP_MAX);
             saw_refr_walk = true;
           }
