@@ -1929,6 +1929,21 @@ class TestCoopToggle(unittest.TestCase):
       list(pool.map(lambda v: common.write_coop_control(self.dir, v, "web_ui"), [False, True]))
     self.assertIsNotNone(common.read_coop_control(self.dir))
 
+  def test_steering_view(self):
+    e = dict(mono_ns=3_000_000_000, driver_torque_cnm=120, steer_diag=0x8015,
+             orig_angle_01deg=-30, out_angle_01deg=118, dest_bus=0, guard_reason=0)
+    live = dict(connected=True, snapshot_mono_ns=e["mono_ns"], steer_events=[
+      dict(e, mono_ns=2_000_000_000, guard_reason=8), e])
+    view = web_ui.steering_view(live)
+    self.assertEqual((view["offset_deg"], view["hands"], view["limit"]), (14.8, 1, "CAP+FINAL"))
+    self.assertTrue(view["recent_takeover"])
+    self.assertIn("DRIVER_OVERRIDE", su.build_view_model(live, {})["steering_line"])
+    e.update(dest_bus=-1, steer_diag=0)
+    self.assertIsNone(web_ui.steering_view(live)["offset_deg"])
+    self.assertEqual(web_ui.steering_view(live)["limit"], "--")
+    self.assertIsNone(web_ui.steering_view(dict(live, stale=True)))
+    self.assertIsNone(web_ui.steering_view(dict(live, snapshot_mono_ns=4_000_000_000)))
+
   def test_coop_view_labels(self):
     st = {"flags": 0}
     base = {"connected": True, "status": st, "info": {"fw_version": "fsd-hybrid-m3"}}

@@ -142,6 +142,24 @@ def fresh_live(state, now_wall_s):
   return state
 
 
+def steering_view(live):
+  if not live.get("connected") or live.get("stale"):
+    return None
+  now = live.get("snapshot_mono_ns", 0)
+  events = live.get("steer_events") or []
+  if not events or not 0 <= now - events[-1]["mono_ns"] <= 500_000_000:
+    return None
+  e = events[-1]
+  diag = e.get("steer_diag", 0)
+  limits = [label for bit, label in enumerate(("CAP", "ISO", "FINAL")) if diag & (1 << bit)]
+  takeover = any(r["guard_reason"] == 8 and now - r["mono_ns"] <= 2_000_000_000 for r in reversed(events))
+  return {"torque_nm": e["driver_torque_cnm"] / 100,
+          "offset_deg": (e["out_angle_01deg"] - e["orig_angle_01deg"]) / 10 if e["dest_bus"] >= 0 else None,
+          "limit": ("+".join(limits) or "FREE") if diag & 0x8000 else "--",
+          "hands": (diag >> 4) & 3 if diag & 0x8000 else None,
+          "guard": protocol.GUARD_NAMES.get(e["guard_reason"], "UNKNOWN"), "recent_takeover": takeover}
+
+
 def coop_view(live):
   """Coop toggle label shared by the web page and the C3 screen. kind: on/off/pending/locked/unknown.
   desired = coop_control.json's value (None = never set), actual = firmware COOP_ENABLED flag."""
@@ -278,6 +296,7 @@ class Dashboard:
     state = fresh_live(state, time.time())
     state["video"] = common.read_json(self.data_dir / common.VIDEO_STATUS_FILE, None)
     state["coop_view"] = coop_view(state)
+    state["steering_view"] = steering_view(state)
     return state
 
   def live_frame_path(self):
@@ -683,6 +702,14 @@ function renderBar(st,extra,ps){const b=[];if(!st){$("bar").innerHTML=(S.mode===
  b.push(badge("CAN b0/b1/b2",rates));b.push(badge("Host rejected",st.host_rejected_cnt,st.host_rejected_cnt?"warn":""));
  b.push(badge("Mirror drops",st.rx_overflow_cnt,st.rx_overflow_cnt?"warn":""));$("bar").innerHTML=b.join("")+(extra||"")}
 function fmtDur(s){const h=Math.floor(s/3600),m=Math.floor(s%3600/60);return h?`${h}h${m}m`:`${m}m${s%60}s`}
+function steeringBadges(L){
+ const d=L.steering_view;
+ const tx=(L.can_health||[]).map(h=>h?.total_tx_lost_cnt??"-").join("/");
+ let b=tx&&L.status.hw_type===6?badge("TX error/arb",tx):"";
+ if(!d)return b+badge("Steering","No fresh 0x488");
+ b+=badge("Torque",d.torque_nm.toFixed(2)+" Nm")+badge("Offset",d.offset_deg==null?"DROP":d.offset_deg.toFixed(1)+" deg");
+ b+=badge("Limit",d.limit)+badge("Hands",d.hands??"-")+badge("Guard",d.guard);
+ return d.recent_takeover?b+badge("Last 2s","DRIVER_OVERRIDE","warn"):b}
 function videoBadge(v){if(!v)return badge("Video","recorder not running","warn");const ok=v.status==="recording";
  return badge("Video",v.status.replace(/_/g," "),ok?"good":"warn")}
 
@@ -729,7 +756,7 @@ async function pollLive(g){if(S.mode!=="live"||g!==GEN)return;try{const L=await 
   lastLiveOkMs=Date.now();document.body.classList.remove("stale");
   merge(S.liveT,L.telemetry,60);merge(S.liveS,L.steer_events,60);S.tc=rowsToCols(S.liveT);derive(S.tc);S.sc=rowsToCols(S.liveS);derive(S.sc);
   S.liveNow=L.mono_ns/1e9;S.t0=S.liveNow;S.cursor=null;if(S.follow!==false)fitView();
-  if(!S.prevSt||L.status.mono_ns!==S.prevSt.mono_ns){S.barPrev=S.prevSt;S.prevSt=L.status}renderBar(L.status,videoBadge(L.video),S.barPrev);
+  if(!S.prevSt||L.status.mono_ns!==S.prevSt.mono_ns){S.barPrev=S.prevSt;S.prevSt=L.status}renderBar(L.status,steeringBadges(L)+videoBadge(L.video),S.barPrev);
   liveVideo(L.video);liveCan(L.can_summary);drawAll()}catch(e){if(g!==GEN)return;if(aborted(e)&&ctrl&&ctrl.signal.aborted)return;showStale(null);renderBar(null,badge("Web API",aborted(e)?"request timed out":e.message,"crit"))}
  finally{if(g===GEN&&S.mode==="live"){clearTimeout(pollTimer);pollTimer=setTimeout(()=>pollLive(g),1000)}}}
 function liveVideo(v){const img=$("vimg");$("vvid").hidden=true;

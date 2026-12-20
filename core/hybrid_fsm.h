@@ -304,6 +304,10 @@ static inline void fsd_hybrid_emit_steer_event(FsdHybridContext *ctx, const FsdC
   evt.modified = modified ? 1U : 0U;
   evt.steer_proto = (uint8_t)ctx->steer_proto;
   evt.ctrl_type = ctrl_type;
+  evt.steer_diag = (uint16_t)(0x8000U | ((uint32_t)ctx->last_epas.hands_on_level << 4U));
+  if ((dest_bus >= 0) && (reason != FSD_GUARD_BAD_CHECKSUM)) {
+    evt.steer_diag |= ctx->coop.limit_flags;
+  }
   evt.orig_angle_01deg = fsd_sat_i16(orig_01deg);
   evt.out_angle_01deg = fsd_sat_i16(fsd_steering_phys_01deg(out_pkt));
   evt.override_01deg = fsd_sat_i16(fsd_finite_01deg(ctx->coop.angle_override_deg));
@@ -695,6 +699,10 @@ static inline FsdGuardReason fsd_hybrid_decide_0x488(FsdHybridContext *ctx, FsdC
   int32_t out_01deg = fsd_deg_to_01deg(out_deg);
   out_01deg = fsd_clampi(out_01deg, last_tx - (lim_delta_01deg - 1), last_tx + (lim_delta_01deg - 1));
   out_01deg = fsd_clampi(out_01deg, -(lim_angle_01deg - 1), lim_angle_01deg - 1);
+
+  if (out_01deg != fsd_deg_to_01deg(out_deg)) {
+    ctx->coop.limit_flags |= 4U;
+  }
 
   /* Defense-in-depth independent ISO 11270 check on the exact integer before modifying CAN payload */
   if (!fsd_iso_verify_angle_01deg(out_01deg, last_tx, dt_us, v_min)) {

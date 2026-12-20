@@ -82,7 +82,7 @@ TELEMETRY = Record("FsdTelemetryV1", "<HBBIIIHBB5f5f12BHBBIIII", _f(*TELEMETRY_F
 
 STEER_EVENT_FIELDS = (
   "magic", "version", "state", "seq", "ts_us", "counter", "guard_reason", "dest_bus", "modified",
-  "steer_proto", "ctrl_type", "reserved", "orig_angle_01deg", "out_angle_01deg", "override_01deg",
+  "steer_proto", "ctrl_type", "steer_diag", "orig_angle_01deg", "out_angle_01deg", "override_01deg",
   "meas_angle_01deg", "driver_torque_cnm", "v_ego_cms", "crc32")
 STEER_EVENT = Record("FsdSteerEventV1", "<HBBIIBBbBBBH5hHI", _f(*STEER_EVENT_FIELDS),
                      magic=0x4653, version=1, size=36)
@@ -114,7 +114,7 @@ def parse_can_health(data):
 
 # CSV columns written by the monitor daemon (all record fields except framing)
 TELEMETRY_CSV_FIELDS = [f for f in TELEMETRY_FIELDS if f not in ("magic", "version", "crc32")]
-STEER_EVENT_CSV_FIELDS = [f for f in STEER_EVENT_FIELDS if f not in ("magic", "version", "reserved", "crc32")]
+STEER_EVENT_CSV_FIELDS = [f for f in STEER_EVENT_FIELDS if f not in ("magic", "version", "crc32")]
 
 # ------------------------------------------------------------------ CANPacket_t wire stream
 

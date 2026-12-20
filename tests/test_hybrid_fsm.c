@@ -293,6 +293,8 @@ static void test_first_frame_rate_reference_is_last_tx(void) {
   ASSERT_TRUE(fabsf(sc.angle_deg) <= (max_d + 0.1f));
   ASSERT_EQ(ctx.last_tx_angle_01deg, sc.angle_can_01deg * -1);
   const FsdSteerEventV1 evt = last_steer_event(&ctx);
+  ASSERT_TRUE(fsd_steer_evt_verify(&evt));
+  ASSERT_EQ(evt.steer_diag & 0x8032U, 0x8012U);
   ASSERT_EQ(evt.orig_angle_01deg, 30);
   ASSERT_EQ(evt.out_angle_01deg, ctx.last_tx_angle_01deg);
   ASSERT_EQ(evt.modified, 1U);

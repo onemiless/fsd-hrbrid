@@ -212,7 +212,7 @@ bytes 6..  : payload, len = dlc_to_len[DLC] = {0..8,12,16,20,24,32,48,64}
 | 15 | u8 | modified |
 | 16 | u8 | steer_proto |
 | 17 | u8 | ctrl_type |
-| 18 | u16 | reserved |
+| 18 | u16 | steer_diag (M3.1): bit 15 valid, bits 0/1/2 offset cap / ISO clamp / final integer clamp, bits 4–5 sampled EPAS hands-on level. Older images return zero. |
 | 20 | i16 ×5 | orig_angle_01deg, out_angle_01deg, override_01deg, meas_angle_01deg, driver_torque_cnm (physical, left-positive) |
 | 30 | u16 | v_ego_cms |
 | 32 | u32 | crc32 over `[0..31]` |

@@ -353,6 +353,13 @@ def build_view_model(live, sys_info, brightness_pct=65, max_chart_pts=240):
 
   video_text, video_color = _video_summary(live.get("video"))
   coop = web_ui.coop_view(live)
+  decision = web_ui.steering_view(live)
+  steering_line = f"PROTO {steer_proto}   |   PEDAL {pedal_str}"
+  if decision:
+    delta = decision["offset_deg"]
+    offset = "DROP" if delta is None else f"{delta:+.1f}deg"
+    guard = "DRIVER_OVERRIDE <2s" if decision["recent_takeover"] else decision["guard"]
+    steering_line = f"DELTA {offset}  {decision['limit']}  {guard}"
 
   # Chart series (bounded tail)
   tail = telem_list[-max(2, int(max_chart_pts)):]
@@ -433,6 +440,7 @@ def build_view_model(live, sys_info, brightness_pct=65, max_chart_pts=240):
     "fsd_deg": fsd_deg,
     "out_deg": out_deg,
     "meas_deg": meas_deg,
+    "steering_line": steering_line,
     "torque_nm": torque_nm,
     "delta_deg": out_deg - fsd_deg,
     "modified_488": modified_488,
@@ -725,7 +733,7 @@ class RaylibDashboard:
     self._text("MEAS", x2 + 422, ry + 168, 32, C_MUTED, self.font_bold)
     self._text(f"{vm['meas_deg']:+6.1f}", x2 + 536, ry + 154, 60, C_TEXT, self.font_mono)
 
-    self._text(f"PROTO {vm['steer_proto']}   |   PEDAL {vm['pedal_str']}", x2 + 28, ry + 234, 30, C_MUTED, self.font_mono)
+    self._text(vm["steering_line"], x2 + 28, ry + 234, 24, C_MUTED, self.font_mono)
 
     # Card 3: SYSTEM (w=664)
     x3 = x2 + w2 + gap

@@ -15,6 +15,7 @@ typedef struct {
   float fsd_angle_last_deg;
   float out_angle_last_deg;
   float angle_override_deg;
+  uint8_t limit_flags;
   bool initialized;
   bool intervention_active;
   uint32_t intervention_start_us;
@@ -24,6 +25,7 @@ static inline void fsd_coop_reset(FsdCoopState *st, float current_angle_deg) {
   st->fsd_angle_last_deg = current_angle_deg;
   st->out_angle_last_deg = current_angle_deg;
   st->angle_override_deg = 0.0f;
+  st->limit_flags = 0U;
   st->initialized = true;
   st->intervention_active = false;
   st->intervention_start_us = 0U;
@@ -151,6 +153,7 @@ static inline float fsd_coop_step(FsdCoopState *st, const FsdHybridConfig *cfg,
 
   /* Enforce speed-dependent conservative override cap */
   const float cap_deg = fsd_coop_override_cap_deg(cfg, v_ego_mps);
+  st->limit_flags = fabsf(st->angle_override_deg) > cap_deg ? 1U : 0U;
   st->angle_override_deg = fsd_clampf(st->angle_override_deg, -cap_deg, cap_deg);
 
   if (returning_only && (fabsf(st->angle_override_deg) <= cfg->return_snap_deg)) {
@@ -163,6 +166,9 @@ static inline float fsd_coop_step(FsdCoopState *st, const FsdHybridConfig *cfg,
 
   /* Anti-windup on saturation */
   const float sat_error = raw_out - clamped_out;
+  if (sat_error != 0.0f) {
+    st->limit_flags |= 2U;
+  }
   st->angle_override_deg = fsd_coop_unwind_saturation(st->angle_override_deg, sat_error);
 
   st->out_angle_last_deg = clamped_out;

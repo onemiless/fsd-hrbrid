@@ -137,7 +137,7 @@ typedef struct {
   uint8_t modified;
   uint8_t steer_proto;
   uint8_t ctrl_type;              /* Normalized FsdSteerCtrlType */
-  uint16_t reserved;
+  uint16_t steer_diag; /* bit 15 valid, bits 0..2 cap/ISO/final clamp, bits 4..5 hands-on */
   int16_t orig_angle_01deg;
   int16_t out_angle_01deg;
   int16_t override_01deg;
@@ -250,7 +250,6 @@ static inline bool fsd_steer_ring_push(FsdSteerEventRing *ring, FsdSteerEventV1 
   }
   evt->magic = FSD_STEER_EVT_MAGIC;
   evt->version = FSD_STEER_EVT_VERSION;
-  evt->reserved = 0U;
   evt->seq = ++ring->seq_cnt;
   evt->crc32 = fsd_steer_evt_compute_crc(evt);
   ring->buf[head] = *evt;

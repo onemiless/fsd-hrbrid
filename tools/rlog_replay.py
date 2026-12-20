@@ -160,7 +160,7 @@ class SteerEvent(ctypes.Structure):
         ("modified", ctypes.c_uint8),
         ("steer_proto", ctypes.c_uint8),
         ("ctrl_type", ctypes.c_uint8),
-        ("reserved", ctypes.c_uint16),
+        ("steer_diag", ctypes.c_uint16),
         ("orig_angle_01deg", ctypes.c_int16),
         ("out_angle_01deg", ctypes.c_int16),
         ("override_01deg", ctypes.c_int16),
@@ -171,7 +171,7 @@ class SteerEvent(ctypes.Structure):
     ]
 
 
-STEER_CSV_FIELDS = [name for name, _ in SteerEvent._fields_ if name not in ("magic", "version", "reserved")]
+STEER_CSV_FIELDS = [name for name, _ in SteerEvent._fields_ if name not in ("magic", "version")]
 
 
 # --------------------------------------------------------------------------- build / load

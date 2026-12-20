@@ -12,7 +12,15 @@ static void test_deadzone_and_speed_caps(void) {
   /* Inside deadzone (0.4 Nm <= 0.5 Nm) -> zero override */
   const float out = fsd_coop_step(&st, &cfg, 2.0f, 0.4f, 20.0f, 20.0f, false);
   ASSERT_NEAR(out, 2.0f, 0.01f);
+  ASSERT_EQ(st.limit_flags, 0U);
   ASSERT_NEAR(st.angle_override_deg, 0.0f, 0.001f);
+  fsd_coop_reset(&st, 0.0f);
+  for (int i = 0; i < 10; i++) {
+    (void)fsd_coop_step(&st, &cfg, 0.0f, 2.0f, 0.5f, 0.5f, false);
+  }
+  ASSERT_TRUE((st.limit_flags & 1U) != 0U);
+  fsd_coop_reset(&st, 0.0f);
+  ASSERT_EQ(st.limit_flags, 0U);
 }
 
 static void test_highway_coop_cap_and_smooth_return(void) {
@@ -37,6 +45,7 @@ static void test_highway_coop_cap_and_smooth_return(void) {
     ASSERT_TRUE(fsd_iso_verify_angle_deg(out, prev_out, v_mps));
     prev_out = out;
   }
+  ASSERT_EQ(st.limit_flags, 0U);
   ASSERT_NEAR(st.angle_override_deg, 0.0f, 0.001f);
   ASSERT_NEAR(prev_out, 1.0f, 0.05f);
 }
