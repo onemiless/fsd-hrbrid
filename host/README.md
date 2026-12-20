@@ -178,3 +178,16 @@ bash /data/fsd-hybrid/host/scripts/rollback_openpilot.sh
 
 The script stops `comma.service`, the comma user's `tmux` session and every Panda user, restores
 `/data/continue.sh.openpilot.bak` and starts `comma.service` (`--no-restart` leaves it stopped). Recorded sessions stay in `/data/fsd-hybrid`.
+
+## Read-only driver view
+
+Tap **VIEW OFF** on the SYSTEM card or **Driver view** in Live mode. Both use the local
+`driver_view.json` preference (off by default). POST a JSON boolean object
+`{"enabled":true}` or `{"enabled":false}` to `/api/driver-view`. Read `driver_view` in
+`GET /api/live`. The display setting never writes Panda configuration, changes CAN forwarding
+or disables factory alerts. Normal session recording is independent of this setting.
+
+HANDS is the EPAS level. DAS shows the raw reminder state and its label. LAST COOP EXIT
+is the latest observed transition out of active/returning on this connection, not a diagnosis
+of why the vehicle ended FSD. Missing or expired signals display as unknown. Bus 1 / 3FD
+reports only recent frame activity. DMS remains unknown without a verified camera status.

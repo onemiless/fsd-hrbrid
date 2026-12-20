@@ -14,6 +14,7 @@ SESSIONS_DIR = "sessions"
 VIDEO_SESSIONS_DIR = "video_sessions"
 ACTIVE_SESSION_FILE = "active_session"
 VIDEO_STATUS_FILE = "video_status.json"
+DRIVER_VIEW_FILE = "driver_view.json"
 COOP_CONTROL_FILE = "coop_control.json"  # user's desired coop mode; monitor_daemon applies it while parked
 QUIET_S = 120.0  # a directory with a file written in the last QUIET_S seconds is still in use
 SESSION_RE = re.compile(r"^\d{8}_\d{6}(?:_\d+)?$")
@@ -50,6 +51,10 @@ def read_json(path, default=None):
       return json.load(f)
   except (OSError, ValueError):
     return default
+
+
+def driver_view_enabled(data_dir):
+  return read_json(Path(data_dir) / DRIVER_VIEW_FILE) is True
 
 
 def write_coop_control(data_dir, desired, source):

@@ -1992,6 +1992,34 @@ class TestCoopToggle(unittest.TestCase):
     self.assertIsNone(su.toggle_coop(self.dir, locked, logs.append))
     self.assertEqual(common.read_coop_control(self.dir)["desired_coop"], True)
 
+  def test_driver_view_is_passive_and_expires(self):
+    p = pc.MockPanda(6)
+    d, clk = self.daemon(p)
+    self.assertFalse(common.driver_view_enabled(self.dir))
+    common.atomic_write_json(self.dir / common.DRIVER_VIEW_FILE, True)
+    p.steer.extend([steer(1, state=3, guard_reason=0), steer(2, state=2, guard_reason=8)])
+    p.telemetry.append(telem(epas_hands_on_level=2, das_hands_on_state=4))
+    d.step()
+    for addr in range(md.MAX_CAN_ADDRS):
+      d.live.add_can(clk.mono, protocol.CanFrame(0, addr, bytes(8), False, False, False, False))
+    for bus, addr in md.DRIVER_SOURCES:
+      d.live.add_can(clk.mono, protocol.CanFrame(bus, addr, bytes(8), False, False, False, False))
+    live = dict(d.live.snapshot(), snapshot_mono_ns=clk.mono)
+    v = web_ui.driver_view(live, self.dir)
+    self.assertEqual((v["hands"], v["request_name"], v["last_exit"]["reason"]), (2, "CHIME 1", "DRIVER_OVERRIDE"))
+    self.assertTrue(v["bus1_3fd_recent"])
+    self.assertEqual(v["dms"], "UNKNOWN")
+    self.assertIsNone(web_ui.driver_view(dict(live, stale=True), self.dir)["last_exit"])
+    v = web_ui.driver_view(dict(live, snapshot_mono_ns=clk.mono + 3_000_000_000), self.dir)
+    self.assertEqual((v["hands"], v["request"], v["bus1_3fd_recent"]), (None, None, False))
+    self.assertFalse(self.cfg_writes(p))
+    self.assertIsNone(common.read_coop_control(self.dir))
+    self.assertFalse(su.hit_rect(1600, 185, su.compute_layout(2160, 1080)["mode_btn"], pad=8))
+    self.assertTrue(su.hit_rect(1800, 185, su.compute_layout(2160, 1080)["driver_btn"]))
+    d.disconnect()
+    self.assertEqual(d.live.driver_seen, {})
+    self.assertIsNone(d.live.last_coop_exit)
+
   def test_web_post_api_coop(self):
     live = {"connected": True, "snapshot_wall_s": None, "status": {"flags": 0},
             "info": {"fw_version": "fsd-hybrid-m3"}, "coop_control": {"desired": True, "pending": True}}
@@ -2008,6 +2036,13 @@ class TestCoopToggle(unittest.TestCase):
       return out
 
     try:
+      path = "/api/driver-view"
+      self.assertEqual(post('{"enabled": 1}', path=path)[0], 400)
+      self.assertEqual(post('{"enabled": true}', path=path), (200, {"ok": True, "enabled": True}))
+      self.assertTrue(su.load_live_snapshot(self.dir)["driver_view"]["enabled"])
+      self.assertIsNone(common.read_coop_control(self.dir))
+      self.assertEqual(post('{"enabled": false}', path=path)[0], 200)
+      self.assertFalse(common.driver_view_enabled(self.dir))
       code, body = post(json.dumps({"enabled": False}))
       self.assertEqual((code, body["ok"]), (200, True))
       rec = common.read_coop_control(self.dir)

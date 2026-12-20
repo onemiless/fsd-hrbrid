@@ -288,6 +288,7 @@ def load_live_snapshot(data_dir, now_wall_s=None):
   now = time.time() if now_wall_s is None else float(now_wall_s)
   raw = common.read_json(common.live_state_path(data_dir), None)
   live = web_ui.fresh_live(raw, now)
+  live["driver_view"] = web_ui.driver_view(live, data_dir)
   live["video"] = common.read_json(Path(data_dir) / common.VIDEO_STATUS_FILE, None)
   return live
 
@@ -446,6 +447,7 @@ def build_view_model(live, sys_info, brightness_pct=65, max_chart_pts=240):
     "fsd_deg": fsd_deg,
     "out_deg": out_deg,
     "meas_deg": meas_deg,
+    "driver_view": live.get("driver_view", {"enabled": False}),
     "steering_line": steering_line,
     "torque_nm": torque_nm,
     "delta_deg": out_deg - fsd_deg,
@@ -486,6 +488,7 @@ def compute_layout(width, height):
   page_x = dim_x - gap - page_w
   return {
     "mode_btn": (514, btn_y, 280, btn_h),  # header MODE pill, between the STATE pill and the HW text
+    "driver_btn": (width - 484, 164, 296, 54),
     "page_btn": (page_x, btn_y, page_w, btn_h),
     "dim_btn": (dim_x, btn_y, dim_w, btn_h),
     "sleep_btn": (sleep_x, btn_y, sleep_w, btn_h),
@@ -746,6 +749,10 @@ class RaylibDashboard:
     w3 = (w - 20 + ox) - x3
     self._card(x3, ry, w3, rh, radius=0.06)
     self._text("SYSTEM", x3 + 28, ry + 18, 34, C_MUTED, self.font_bold)
+    driver = vm["driver_view"]
+    bx, by, bw, bh = self.layout["driver_btn"]
+    self._pill("VIEW ON" if driver["enabled"] else "VIEW OFF", bx + ox, by + oy, bw, bh,
+               C_BLUE if driver["enabled"] else C_MUTED, C_CARD_ALT, size=32)
     if vm["aeb_active"]:
       self._pill("AEB!", x3 + w3 - 150, ry + 14, 124, 48, C_RED, C_DARK_RED, size=32)
 
@@ -795,11 +802,22 @@ class RaylibDashboard:
     )
     rl.draw_circle(int(58 + ox), int(by + 42), 13.0, self._col(hb_col))
     left_txt = f"IP {vm['ip']}  |  Web :8088  |  {vm['power_short']}  |  Disk {vm['disk_text']}"
-    self._text(left_txt, 92 + ox, by + 24, 34, C_TEXT, self.font_mono)
 
     right_txt = f"UP {vm['uptime_text']}  |  {vm['video_text'][:16]}  |  {vm['clock']}"
-    rw = self._measure(right_txt, 34, self.font_mono)
-    self._text(right_txt, (w - 46 - rw) + ox, by + 24, 34, C_MUTED, self.font_mono)
+    size = 34
+    if driver["enabled"]:
+      hands = driver["hands"] if driver["hands"] is not None else "--"
+      req = driver["request"] if driver["request"] is not None else "--"
+      seen = driver["bus1_3fd_recent"]
+      rx = "--" if seen is None else "RX" if seen else "STALE"
+      exit_event = driver["last_exit"]
+      reason = f"{exit_event['reason']} {exit_event['age_s']}s ago" if exit_event else "--"
+      left_txt = f"HANDS {hands}   DAS {req} {driver['request_name']}   DMS UNKNOWN   3FD {rx}"
+      right_txt = f"LAST COOP EXIT   {reason}"
+      size = 30
+    self._text(left_txt, 92 + ox, by + 24, size, C_TEXT, self.font_mono)
+    rw = self._measure(right_txt, size, self.font_mono)
+    self._text(right_txt, (w - 46 - rw) + ox, by + 24, size, C_MUTED, self.font_mono)
 
     rl.end_drawing()
 
@@ -883,6 +901,11 @@ def run_screen_ui(data_dir, drm_sock=DRM_SOCK_PATH, drm_device=DRM_DEVICE_PATH, 
             toggle_coop(data_dir, build_view_model(live, sys_info), log)
           except OSError as e:
             log(f"screen_ui: coop toggle failed: {e}")
+        elif hit_rect(tx, ty, dash.layout["driver_btn"]):
+          try:
+            common.atomic_write_json(Path(data_dir) / common.DRIVER_VIEW_FILE, not common.driver_view_enabled(data_dir))
+          except OSError as e:
+            log(f"screen_ui: driver view preference failed: {e}")
         elif hit_rect(tx, ty, dash.layout["page_btn"], pad=16):
           page = (page + 1) % 3
           mode_name = ("BOTH", "STEER", "SPEED")[page]

@@ -13,6 +13,7 @@ Serves one self-contained HTML page (no CDN, fonts or packages; works offline) a
   GET /api/sessions/<id>/video/<file>     HTTP Range streaming; ?at_mono_ns=T returns the JPEG frame of
                                           an MJPEG-in-AVI segment closest at or before T
   GET /api/live_frame                     latest frame of the segment being recorded
+  POST /api/driver-view                   {"enabled": true|false}: local read-only display preference
   POST /api/coop                          {"enabled": true|false}: desired coop mode (coop_control.json);
                                           monitor_daemon applies it the next time the car is parked
 Binds 127.0.0.1 by default. From a PC: `adb forward tcp:8088 tcp:8088`, then open
@@ -140,6 +141,37 @@ def fresh_live(state, now_wall_s):
   else:
     state["stale"] = False
   return state
+
+
+HANDS_REQUEST = {0: "NOT REQUIRED", 1: "DETECTED", 2: "NOT DETECTED", 3: "VISUAL", 4: "CHIME 1",
+                 5: "CHIME 2", 6: "SLOWING", 7: "STRUCK OUT", 8: "SUSPENDED", 15: "SNA"}
+
+
+def driver_view(live, data_dir):
+  if not common.driver_view_enabled(data_dir):
+    return {"enabled": False}
+  view = {"enabled": True, "hands": None, "request": None, "request_name": "UNKNOWN",
+          "dms": "UNKNOWN", "bus1_3fd_recent": None, "last_exit": None}
+  if not live.get("connected") or live.get("stale") or not live.get("status") or not live.get("snapshot_mono_ns"):
+    return view
+  now = live["snapshot_mono_ns"]
+  seen = live.get("driver_seen", {})
+
+  def recent(source, seconds):
+    return source in seen and 0 <= now - seen[source] <= seconds * 1e9
+
+  view["bus1_3fd_recent"] = recent("bus1_3fd", 2)
+  rows = live.get("telemetry")
+  if rows and 0 <= now - rows[-1]["mono_ns"] <= 500_000_000:
+    if recent("epas", 0.5):
+      view["hands"] = rows[-1]["epas_hands_on_level"]
+    if recent("das", 1.5):
+      view["request"] = rows[-1]["das_hands_on_state"]
+      view["request_name"] = HANDS_REQUEST.get(view["request"], "UNKNOWN")
+  event = live.get("last_coop_exit")
+  if event:
+    view["last_exit"] = {"reason": event["reason"], "age_s": (now - event["mono_ns"]) // 1_000_000_000}
+  return view
 
 
 def steering_view(live):
@@ -301,6 +333,7 @@ class Dashboard:
       state = common.read_json(common.live_state_path(self.data_dir), None)
     state = fresh_live(state, time.time())
     state["video"] = common.read_json(self.data_dir / common.VIDEO_STATUS_FILE, None)
+    state["driver_view"] = driver_view(state, self.data_dir)
     state["coop_view"] = coop_view(state)
     state["steering_view"] = steering_view(state)
     return state
@@ -377,7 +410,8 @@ class Handler(BaseHTTPRequestHandler):
 
   def do_POST(self):
     try:
-      if urlsplit(self.path).path != "/api/coop":
+      path = urlsplit(self.path).path
+      if path not in ("/api/coop", "/api/driver-view"):
         return self._err(404, "not found")
       # application/json forces a CORS preflight, so a foreign web page cannot flip the mode
       if self.headers.get("Content-Type", "").split(";")[0].strip().lower() != "application/json":
@@ -394,6 +428,9 @@ class Handler(BaseHTTPRequestHandler):
         return self._err(400, "invalid JSON")
       if not isinstance(body, dict) or not isinstance(body.get("enabled"), bool):
         return self._err(400, 'expected {"enabled": true|false}')
+      if path == "/api/driver-view":
+        common.atomic_write_json(self.dash.data_dir / common.DRIVER_VIEW_FILE, body["enabled"])
+        return self._json({"ok": True, "enabled": body["enabled"]})
       rec = common.write_coop_control(self.dash.data_dir, body["enabled"], "web_ui")
       return self._json({"ok": True, "coop_control": rec})
     except (BrokenPipeError, ConnectionResetError):
@@ -588,6 +625,7 @@ body.stale main{opacity:.4;filter:grayscale(1)}
 <button id="mLive" class="on">Live</button><button id="mReplay">Session replay</button>
 <select id="sess" hidden aria-label="Session"></select>
 <button disabled id="coop" title="Coop steering mode (changes apply only while parked)">Mode: -</button>
+<button disabled id="driverView" aria-pressed="false" title="Read-only driver signals on Web and OLED">Driver view: OFF</button>
 <span id="hint">Wheel = zoom · drag = pan · double-click = reset · click = move cursor</span></header>
 <div id="bar" aria-live="polite"></div>
 <main><section id="charts"></section>
@@ -746,6 +784,20 @@ let pollTimer=null,ctrl=null,GEN=0,lastLiveOkMs=0;
 function newGen(){clearTimeout(pollTimer);pollTimer=null;if(ctrl)ctrl.abort();ctrl=new AbortController();return ++GEN}
 async function getJSON(u,timeoutMs){const ac=new AbortController();const p=ctrl;const onA=()=>ac.abort();if(p){if(p.signal.aborted)ac.abort();else p.signal.addEventListener("abort",onA,{once:true})}const tm=timeoutMs?setTimeout(()=>ac.abort(),timeoutMs):null;try{const r=await fetch(u,{signal:ac.signal,cache:"no-store"});if(!r.ok)throw new Error(`${u}: ${r.status}`);return await r.json()}finally{if(tm)clearTimeout(tm);if(p)p.signal.removeEventListener("abort",onA)}}
 function aborted(e){return e&&e.name==="AbortError"}
+const driverBtn=$("driverView");
+function driverDisplay(v){
+ driverBtn.disabled=!v;driverBtn.setAttribute("aria-pressed",String(!!v?.enabled));
+ driverBtn.textContent="Driver view: "+(!v?"--":v.enabled?"ON":"OFF");driverBtn.classList.toggle("on",!!v?.enabled);
+ if(!v?.enabled)return "";
+ const exit=v.last_exit;
+ return badge("Hands",v.hands??"--")+badge("DAS",(v.request??"--")+" "+v.request_name)+badge("DMS",v.dms)
+  +badge("Bus 1 / 3FD",v.bus1_3fd_recent==null?"--":v.bus1_3fd_recent?"recent":"not recent")
+  +badge("Last coop exit",exit?exit.reason+" "+exit.age_s+"s ago":"--")}
+driverBtn.onclick=async()=>{
+ if(S.mode!=="live"||driverBtn.disabled)return;
+ const enabled=driverBtn.getAttribute("aria-pressed")!=="true";driverBtn.disabled=true;
+ try{const r=await fetch("/api/driver-view",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({enabled})});
+ if(!r.ok)throw Error(r.status)}catch(e){alert("Driver view: "+e.message)}};
 let COOP=null;
 function coopBtn(L){COOP=(L&&L.coop_view)||null;const b=$("coop"),v=COOP||{label:"MODE --",kind:"unknown"};
  b.textContent="Mode: "+v.label;b.className=v.kind;b.disabled=v.kind==="locked"||v.kind==="unknown";
@@ -754,7 +806,7 @@ $("coop").onclick=async()=>{if(!COOP||S.mode!=="live")return;const want=!(COOP.d
  if(!confirm(want?"Enable cooperative steering (applies when parked)?":"Switch to pass-through only (applies when parked)?"))return;
  try{const r=await fetch("/api/coop",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({enabled:want})});
   if(!r.ok)throw new Error((await r.json()).error||r.status);$("coop").textContent="Mode: saved, waiting for monitor"}catch(e){alert("Mode change failed: "+e.message)}};
-function showStale(L){coopBtn(null);lastLiveOkMs=0;S.liveT=[];S.liveS=[];S.tc=S.sc=null;S.prevSt=S.barPrev=null;document.body.classList.add("stale");
+function showStale(L){driverDisplay(null);coopBtn(null);lastLiveOkMs=0;S.liveT=[];S.liveS=[];S.tc=S.sc=null;S.prevSt=S.barPrev=null;document.body.classList.add("stale");
  $("sig").innerHTML='<tr><td class="muted">DISCONNECTED / STALE: no live Panda data</td></tr>';$("can").innerHTML="";
  renderBar(null,videoBadge(L&&L.video));drawAll()}
 function merge(buf,rows,keep){const last=buf.length?buf[buf.length-1].mono_ns:-1;for(const r of rows||[])if(r.mono_ns>last)buf.push(r);
@@ -765,7 +817,7 @@ async function pollLive(g){if(S.mode!=="live"||g!==GEN)return;try{const L=await 
   lastLiveOkMs=Date.now();document.body.classList.remove("stale");
   merge(S.liveT,L.telemetry,60);merge(S.liveS,L.steer_events,60);S.tc=rowsToCols(S.liveT);derive(S.tc);S.sc=rowsToCols(S.liveS);derive(S.sc);
   S.liveNow=L.mono_ns/1e9;S.t0=S.liveNow;S.cursor=null;if(S.follow!==false)fitView();
-  if(!S.prevSt||L.status.mono_ns!==S.prevSt.mono_ns){S.barPrev=S.prevSt;S.prevSt=L.status}renderBar(L.status,steeringBadges(L)+videoBadge(L.video),S.barPrev);
+  if(!S.prevSt||L.status.mono_ns!==S.prevSt.mono_ns){S.barPrev=S.prevSt;S.prevSt=L.status}renderBar(L.status,driverDisplay(L.driver_view)+steeringBadges(L)+videoBadge(L.video),S.barPrev);
   liveVideo(L.video);liveCan(L.can_summary);drawAll()}catch(e){if(g!==GEN)return;if(aborted(e)&&ctrl&&ctrl.signal.aborted)return;showStale(null);renderBar(null,badge("Web API",aborted(e)?"request timed out":e.message,"crit"))}
  finally{if(g===GEN&&S.mode==="live"){clearTimeout(pollTimer);pollTimer=setTimeout(()=>pollLive(g),1000)}}}
 function liveVideo(v){const img=$("vimg");$("vvid").hidden=true;
@@ -786,7 +838,7 @@ async function openSession(id){if(!id)return;const g=newGen();S.session=id;const
  S.cursor=S.bounds[0];
  S.sessBadges=badge("Session",id)+badge("Firmware",meta.fw_version||"-")+badge("Telemetry rows",t.rows)+badge("Steer events",s.rows)+badge("Video clips",v.length);
  drawAll();showVideo()}
-function setMode(m){coopBtn(null);const g=newGen();document.body.classList.remove("stale");S.mode=m;S.playing=false;$("play").textContent="Play";$("mLive").classList.toggle("on",m==="live");$("mReplay").classList.toggle("on",m==="replay");
+function setMode(m){driverDisplay(null);coopBtn(null);const g=newGen();document.body.classList.remove("stale");S.mode=m;S.playing=false;$("play").textContent="Play";$("mLive").classList.toggle("on",m==="live");$("mReplay").classList.toggle("on",m==="replay");
  $("sess").hidden=m!=="replay";$("cancard").hidden=m!=="live";$("ctl").style.display=m==="replay"?"flex":"none";S.follow=true;S.tc=S.sc=null;S.vidx=[];
  if(m==="live"){S.liveT=[];S.liveS=[];pollLive(g)}else loadSessions(g).catch(e=>{if(!aborted(e)&&g===GEN)renderBar(null,badge("Web API",e.message,"crit"))})}
 $("mLive").onclick=()=>setMode("live");$("mReplay").onclick=()=>setMode("replay");$("sess").onchange=e=>openSession(e.target.value);

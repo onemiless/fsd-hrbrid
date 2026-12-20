@@ -46,6 +46,7 @@ LIVE_TELEM_S = 60
 LIVE_FILE_TELEM = 100   # last 10 s of telemetry in the live file
 LIVE_FILE_STEER = 100   # last 2 s of steer events in the live file
 MAX_CAN_ADDRS = 256
+DRIVER_SOURCES = {(0, 0x370): "epas", (2, 0x39B): "das", (1, 0x3FD): "bus1_3fd"}
 FLAG_COOP_ENABLED = 1 << 3
 FLAG_MAINT_UNLOCKED = 1 << 4
 
@@ -153,11 +154,16 @@ class LiveState:
     self.can = {}       # (bus, addr) -> [count, last_mono_ns, data_hex, hz]
     self.can_total = [0, 0, 0]
     self.coop_control = coop_idle()
+    self.driver_seen = {}
+    self.last_coop_exit = None
 
   def add_can(self, mono_ns, f):
     if f.bus < 3:
       self.can_total[f.bus] += 1
     key = (f.bus, f.addr)
+    # The general CAN table can fill before the first low-frequency DAS frame.
+    if key in DRIVER_SOURCES and len(f.data) == 8 and not (f.returned or f.rejected or f.extended or f.fd):
+      self.driver_seen[DRIVER_SOURCES[key]] = mono_ns
     e = self.can.get(key)
     if e is None:
       if len(self.can) >= MAX_CAN_ADDRS:
@@ -179,6 +185,8 @@ class LiveState:
     self.can_health = None
     self.telemetry.clear()
     self.steer.clear()
+    self.driver_seen.clear()
+    self.last_coop_exit = None
     self.can = {}
     self.can_total = [0, 0, 0]
     cc = self.coop_control
@@ -198,6 +206,7 @@ class LiveState:
               "errors": dict(self.errors), "can_summary": {"rx_total": list(self.can_total), "messages": can},
               "disconnected_at_mono_ns": self.disconnected_at_mono_ns, "mono_ns": mono, "wall_ns": wall,
               "snapshot_mono_ns": mono, "snapshot_wall_s": wall / 1e9,
+              "driver_seen": dict(self.driver_seen), "last_coop_exit": self.last_coop_exit,
               "coop_control": dict(self.coop_control)}
 
 
@@ -338,6 +347,10 @@ class MonitorDaemon:
         t = self.clock()
         row = dict(e, mono_ns=t[0], wall_ns=t[1])
         with live.lock:
+          if live.steer and live.steer[-1]["state"] in (3, 4) and e["state"] not in (3, 4):
+            if ((e["seq"] - live.steer[-1]["seq"]) & 0xFFFFFFFF) == 1:
+              reason = protocol.GUARD_NAMES.get(e["guard_reason"], "UNKNOWN") if e["guard_reason"] else "RETURNED"
+              live.last_coop_exit = {"mono_ns": t[0], "reason": reason}
           live.steer.append(row)
         self._session_call(self.session and self.session.add_steer, t, e)
 
