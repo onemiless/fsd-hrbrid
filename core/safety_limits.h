@@ -192,7 +192,7 @@ static inline bool fsd_safety_rx_check(FsdSafetyMonitor *mon, const FsdCanPacket
   return valid;
 }
 
-static inline bool fsd_safety_update_speeds(FsdSafetyMonitor *mon, bool is_esp, float speed_mps) {
+static inline bool fsd_safety_update_speeds(FsdSafetyMonitor *mon, bool is_esp, float speed_mps, bool reverse) {
   if (is_esp) {
     mon->v_esp_mps = speed_mps;
     mon->v_esp_seen = true;
@@ -202,7 +202,9 @@ static inline bool fsd_safety_update_speeds(FsdSafetyMonitor *mon, bool is_esp, 
     fsd_window_update(&mon->v_ego_window, speed_mps);
   }
   if (mon->v_di_seen && mon->v_esp_seen) {
-    mon->speed_mismatch = fabsf(mon->v_esp_mps - mon->v_di_mps) > FSD_SPEED_MISMATCH_MAX_MPS;
+    /* ESP_B reports magnitude only. Keep signed DI for telemetry and the limiter window. */
+    const float comparable_di = reverse ? fabsf(mon->v_di_mps) : mon->v_di_mps;
+    mon->speed_mismatch = fabsf(mon->v_esp_mps - comparable_di) > FSD_SPEED_MISMATCH_MAX_MPS;
     if (mon->speed_mismatch) {
       mon->continuity_broken = true;
     }

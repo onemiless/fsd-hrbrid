@@ -32,7 +32,7 @@
    - Continuous single intervention timeout (`default 10.0 s`) → force ramp back to `0` (`COOP_RETURNING`) to prevent stuck bias.
 4. **Input integrity**:
    - All critical RX messages (`0x488`, `0x2B9`, `0x370`, `0x257`, `0x155`, `0x145`, `0x286`, `0x39B`) checked for checksum, rolling counter continuity (`max 5` wrong counters), quality flags (`ESP_wheelSpeedsQF`, `ESP_driverBrakeApply`, `EPAS3S_internalSASQF`), and timeout (`max(10 * period, 1.0 s)`).
-   - Dual speed check: `|v_di - v_esp| > 2.0 m/s` → `FAULT_BYPASS`.
+   - Dual speed check trips above 2.0 m/s. ESP supplies speed magnitude. Compare DI magnitude only with fresh checksum-valid R, or while still rolling backwards for at most one second after a verified R to D transition with fresh D. Otherwise DI stays signed. Reverse gear or backward travel blocks cooperative angle changes.
 5. **Host isolation**:
    - C3 Snapdragon 845 crash, reboot, hang, or SPI/USB flooding never triggers `FAULT_BYPASS` and never delays CAN forwarding.
    - Driving-time host writes (CAN TX, mode changes, reset, DFU, Flash config) are unconditionally rejected by `core/host_gate.h`.
@@ -43,7 +43,7 @@
 | :--- | :--- | :--- |
 | MCU hang / clock stall / power loss | STM32 IWDG / power rail drop | Hardware relay de-energizes -> mechanical direct wire pass-through |
 | Single corrupt `0x370` or `0x488` frame | Checksum / counter check | Reject corrupt sample; `0x488` passed unmodified; `>= 5` bad counters -> `FAULT_BYPASS` |
-| Speed sensor divergence (`DI` vs `ESP`) | `|v_di - v_esp| > 2.0 m/s` | Immediate `FAULT_BYPASS` (relay closed to OEM direct) |
+| Speed sensor divergence (`DI` vs `ESP`) | Speed difference over 2.0 m/s (see dual speed check above) | Immediate `FAULT_BYPASS` (relay closed to OEM direct) |
 | Sudden large `θ_fsd` jump during `COOP_ACTIVE` | `steer_angle_cmd_checks_vm` + `MAX_ANGLE_RATE = 5°/20ms` | Output clamped & anti-windup applied; if base OEM frame itself exits active state -> immediate `PASSTHROUGH` |
 | FSD computer rejects `internalSAS` vs `θ_fsd` delta (M3 empirical check) | `DAS_autopilotState` transitions to `8/9` (`ABORTING`/`ABORTED`) | `hybrid_fsm` immediately exits `COOP_ACTIVE` -> `PASSTHROUGH`; 845 `fsd-monitor` logs full trace for M4 analysis |
 | 845 attempts `pandad` hijack or CAN injection while driving | `core/host_gate.h` driving lock | Command rejected with `HOST_ERR_LOCKED_DRIVING`, counter incremented in telemetry, Panda unaffected |

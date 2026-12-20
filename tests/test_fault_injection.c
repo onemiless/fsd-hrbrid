@@ -40,6 +40,51 @@ static void test_speed_mismatch_triggers_fault_bypass(void) {
   ASSERT_TRUE(!fsd_hybrid_want_relay_intercept(&ctx));
 }
 
+static void test_reverse_speed_magnitude(void) {
+  const FsdHybridConfig cfg = fsd_config_default_m3();
+  for (int scenario = 0; scenario < 4; scenario++) {
+    FsdHybridContext ctx;
+    TestBusSim sim = {0};
+    fsd_hybrid_init(&ctx, &cfg);
+    sim_arm_to_passthrough_at_speed(&ctx, &sim, 0.0f);
+    const uint8_t gear = (scenario == 1) ? FSD_GEAR_D : FSD_GEAR_R;
+    FsdCanPacket g = make_0x118(gear, sim.cnt_118++ & 15U, sim.now_us);
+    fsd_hybrid_on_rx(&ctx, &g);
+    sim.now_us += scenario == 2 ? 150000U : 20000U;
+    FsdCanPacket di = make_0x257(-1.0222f, false, sim.cnt_257++ & 15U, sim.now_us);
+    FsdCanPacket esp = make_0x155(scenario == 3 ? 4.0f : 1.1111f, true, false, sim.cnt_155++ & 15U, sim.now_us);
+    fsd_hybrid_on_rx(&ctx, &di);
+    fsd_hybrid_on_rx(&ctx, &esp);
+    if (scenario == 0) {
+      ASSERT_EQ(ctx.state, HYBRID_STATE_PASSTHROUGH);
+      ASSERT_TRUE(ctx.safety.v_di_mps < 0.0f);
+      ctx.last_das_status.autopilot_state = FSD_AP_ACTIVE_FSD;
+      ctx.last_epas.eac_status = FSD_EAC_ACTIVE;
+      ctx.last_epas.torque_nm = 1.5f;
+      FsdCanPacket cmd = make_0x488(2.0f, FSD_STEER_CTRL_FSD, true, 0U, 0U, sim.now_us);
+      const FsdCanPacket orig = cmd;
+      ASSERT_EQ(fsd_hybrid_fwd_transform(&ctx, &cmd), FSD_BUS_PARTY);
+      ASSERT_EQ(memcmp(cmd.data, orig.data, 4U), 0);
+      ASSERT_EQ(ctx.state, HYBRID_STATE_PASSTHROUGH);
+      sim.now_us += 20000U;
+      g = make_0x118(FSD_GEAR_D, sim.cnt_118++ & 15U, sim.now_us);
+      fsd_hybrid_on_rx(&ctx, &g);
+      esp = make_0x155(1.1111f, true, false, sim.cnt_155++ & 15U, sim.now_us);
+      fsd_hybrid_on_rx(&ctx, &esp);
+      ASSERT_TRUE(ctx.rolling_from_reverse);
+      ASSERT_EQ(ctx.state, HYBRID_STATE_PASSTHROUGH);
+      ASSERT_EQ(fsd_hybrid_fwd_transform(&ctx, &cmd), FSD_BUS_PARTY);
+      ASSERT_EQ(memcmp(cmd.data, orig.data, 4U), 0);
+      di = make_0x257(0.0f, false, sim.cnt_257++ & 15U, sim.now_us);
+      fsd_hybrid_on_rx(&ctx, &di);
+      ASSERT_TRUE(!ctx.rolling_from_reverse);
+    } else {
+      ASSERT_EQ(ctx.state, HYBRID_STATE_FAULT_BYPASS);
+      ASSERT_TRUE((ctx.fault_mask & FSD_FAULT_SPEED_MISMATCH) != 0U);
+    }
+  }
+}
+
 static void test_five_wrong_counters_triggers_fault_bypass(void) {
   const FsdHybridConfig cfg = fsd_config_default_m3();
   FsdHybridContext ctx;
@@ -338,6 +383,7 @@ static void test_arming_gap_and_recovery_between_ticks_resets_window(void) {
 int main(void) {
   test_can_timeout_drops_to_physical_bypass();
   test_speed_mismatch_triggers_fault_bypass();
+  test_reverse_speed_magnitude();
   test_five_wrong_counters_triggers_fault_bypass();
   test_oem_ap_fault_epas_fault_and_ignition_cycle_recovery();
   test_corrupt_init_config_fails_safe();

@@ -74,6 +74,8 @@ typedef struct {
   FsdUiWarningMsg last_ui_warn;
 
   bool gear_fresh;
+  bool rolling_from_reverse;
+  uint32_t reverse_exit_us;
   uint32_t gear_last_ts_us;
   bool summon_active;
   bool summon_prev;
@@ -379,7 +381,9 @@ static inline FsdGuardReason fsd_hybrid_guard_check(FsdHybridContext *ctx, const
   if (!fsd_is_ap_active_state(ctx->last_das_status.autopilot_state)) {
     return FSD_GUARD_AP_INACTIVE;
   }
-  if (!fsd_is_steer_ctrl_coop_eligible(sc->logical_ctrl_type)) {
+  if ((ctx->last_di_sys.gear == FSD_GEAR_R) ||
+      (ctx->last_di_speed.speed_mps < -FSD_COOP_STANDSTILL_VEGO_MPS) ||
+      !fsd_is_steer_ctrl_coop_eligible(sc->logical_ctrl_type)) {
     return FSD_GUARD_CTRL_INELIGIBLE;
   }
   const bool epas_active = (ep->eac_status == FSD_EAC_ACTIVE) || (ep->eac_status == FSD_EAC_LKA);
@@ -398,6 +402,20 @@ static inline FsdGuardReason fsd_hybrid_guard_check(FsdHybridContext *ctx, const
     return FSD_GUARD_HIGH_G;
   }
   return FSD_GUARD_NONE;
+}
+
+static inline void fsd_hybrid_update_speed(FsdHybridContext *ctx, bool is_esp, float speed_mps, uint32_t now_us) {
+  const bool fresh = ctx->gear_fresh &&
+                     (fsd_elapsed_us(now_us, ctx->gear_last_ts_us) <= ctx->safety.slots[FSD_RX_SLOT_DI_SPEED].coop_fresh_us);
+  // The selector can reach D before the wheels stop rolling backwards.
+  if (!fresh || (ctx->last_di_speed.speed_mps >= -FSD_COOP_STANDSTILL_VEGO_MPS) ||
+      (fsd_elapsed_us(now_us, ctx->reverse_exit_us) > FSD_HOST_GEAR_FRESH_US)) {
+    ctx->rolling_from_reverse = false;
+  }
+  const bool reverse = fresh && ((ctx->last_di_sys.gear == FSD_GEAR_R) || ctx->rolling_from_reverse);
+  if (!fsd_safety_update_speeds(&ctx->safety, is_esp, speed_mps, reverse) && fsd_hybrid_want_relay_intercept(ctx)) {
+    fsd_hybrid_enter_fault(ctx, FSD_FAULT_SPEED_MISMATCH);
+  }
 }
 
 /*
@@ -436,7 +454,15 @@ static inline void fsd_hybrid_on_rx(FsdHybridContext *ctx, const FsdCanPacket *p
   /* Optional Bus 0 gear (0x118) for Park maintenance unlock */
   if ((pkt->bus == FSD_BUS_PARTY) && (pkt->addr == FSD_CAN_ID_DI_SYSTEM_STATUS) && (pkt->len == 8U)) {
     if (fsd_tesla_verify_checksum(pkt)) {
+      const uint8_t previous = ctx->last_di_sys.gear;
       (void)fsd_decode_di_system_status(pkt, &ctx->last_di_sys);
+      if (previous != ctx->last_di_sys.gear) {
+        ctx->rolling_from_reverse = (previous == FSD_GEAR_R) && (ctx->last_di_sys.gear == FSD_GEAR_D) &&
+                                    ctx->gear_fresh && (fsd_elapsed_us(pkt->ts_us, ctx->gear_last_ts_us) <=
+                                    ctx->safety.slots[FSD_RX_SLOT_DI_SPEED].coop_fresh_us) &&
+                                    (ctx->last_di_speed.speed_mps < -FSD_COOP_STANDSTILL_VEGO_MPS);
+        ctx->reverse_exit_us = pkt->ts_us;
+      }
       ctx->gear_fresh = true;
       ctx->gear_last_ts_us = pkt->ts_us;
     }
@@ -486,9 +512,7 @@ static inline void fsd_hybrid_on_rx(FsdHybridContext *ctx, const FsdCanPacket *p
     (void)fsd_decode_di_speed(pkt, &spd);
     if (fsd_safety_rx_check(&ctx->safety, pkt, true)) {
       ctx->last_di_speed = spd;
-      if (!fsd_safety_update_speeds(&ctx->safety, false, spd.speed_mps) && fsd_hybrid_want_relay_intercept(ctx)) {
-        fsd_hybrid_enter_fault(ctx, FSD_FAULT_SPEED_MISMATCH);
-      }
+      fsd_hybrid_update_speed(ctx, false, spd.speed_mps, pkt->ts_us);
     } else if (fsd_hybrid_want_relay_intercept(ctx) &&
                (ctx->safety.slots[FSD_RX_SLOT_DI_SPEED].wrong_counters >= FSD_MAX_WRONG_COUNTERS)) {
       fsd_hybrid_enter_fault(ctx, FSD_FAULT_RX_INVALID);
@@ -501,9 +525,7 @@ static inline void fsd_hybrid_on_rx(FsdHybridContext *ctx, const FsdCanPacket *p
     (void)fsd_decode_esp_b(pkt, &esp);
     if (fsd_safety_rx_check(&ctx->safety, pkt, esp.wheel_speeds_qf)) {
       ctx->last_esp_b = esp;
-      if (!fsd_safety_update_speeds(&ctx->safety, true, esp.speed_mps) && fsd_hybrid_want_relay_intercept(ctx)) {
-        fsd_hybrid_enter_fault(ctx, FSD_FAULT_SPEED_MISMATCH);
-      }
+      fsd_hybrid_update_speed(ctx, true, esp.speed_mps, pkt->ts_us);
     } else if (fsd_hybrid_want_relay_intercept(ctx) &&
                (ctx->safety.slots[FSD_RX_SLOT_ESP_B].wrong_counters >= FSD_MAX_WRONG_COUNTERS)) {
       fsd_hybrid_enter_fault(ctx, FSD_FAULT_RX_INVALID);
