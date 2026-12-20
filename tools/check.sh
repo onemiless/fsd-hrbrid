@@ -9,6 +9,7 @@ COMMON_FLAGS=(-std=c99 -O2 -I"${ROOT}" -Wall -Wextra -Werror -Wpedantic -Wshadow
 SANITIZER_FLAGS=(-fsanitize=address,undefined -fno-omit-frame-pointer)
 TESTS=(
   test_tesla_can
+  test_tesla_nag
   test_coop_steering
   test_hybrid_fsm
   test_host_isolation

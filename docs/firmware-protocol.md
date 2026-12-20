@@ -21,8 +21,9 @@ final XOR `0xFFFFFFFF`) over all bytes that come before the `crc32` field.
   firmware forwards CAN bit-exact. Config uploads live in RAM only and are lost on reset.
 - **M2a pass-through lock:** M2a images are built with `FSD_ALLOW_M3_COOP=0` (the
   `firmware/Makefile` default). `0xA5` then rejects any staged config with `enabled != 0`
-  with `2` (DISABLED_IN_ROUTE1, counted), even when parked, so an M2a image can never arm
-  cooperative steering. Only an M3 build (`make FSD_ALLOW_M3_COOP=1`) accepts it.
+  **or** `nag_mode != 0` with `2` (DISABLED_IN_ROUTE1, counted), even when parked, so an
+  M2a image can never arm cooperative steering or the Tesla hands-on nag. Only an M3 build
+  (`make FSD_ALLOW_M3_COOP=1`) accepts either.
 
 `FsdHostGateResult` (1 byte): `0` OK, `1` LOCKED_DRIVING, `2` DISABLED_IN_ROUTE1,
 `3` UNKNOWN_CMD (also used for an invalid argument or a config that fails validation).
@@ -120,9 +121,9 @@ bytes 6..  : payload, len = dlc_to_len[DLC] = {0..8,12,16,20,24,32,48,64}
 | `0xA0` | Telemetry read | `p1=0`: pop the next `FsdTelemetryV1` into this transport's staging buffer. `p1=1`: read the rest of the staged record. | `p1=0`: bytes `[0..63]`, or 0 bytes if the ring is empty (this also clears the staging buffer). `p1=1`: bytes `[64..91]` (28 B), or 0 bytes if nothing is staged. Re-reading `p1=1` returns the same bytes. |
 | `0xA1` | Steering event pop | – | `FsdSteerEventV1` (36 B), or 0 bytes if the ring is empty. |
 | `0xA2` | Status | – | `FsdFwStatusV1` (64 B). |
-| `0xA3` | Active config read | `p1` = chunk index | `FsdHybridConfig` bytes `[64*p1 ..]`: chunk 0 = 64 B, chunk 1 = 28 B, chunk ≥ 2 = 0 B. |
-| `0xA4` | Config stage word | `p1` = **byte offset** (even, `p1+2 ≤ 92`), `p2` = u16 value | gate. Writes `p2` (LE) into the staging buffer. A bad offset returns `3`. Locked returns `1` and stages nothing. |
-| `0xA5` | Config commit | – | gate. On M2a builds, a staged config with `enabled != 0` returns `2` (§1). Otherwise runs `fsd_hybrid_update_config_from_host(staged)`. A bad magic, version, CRC or range returns `3`. The staging buffer then resets to the active config. |
+| `0xA3` | Active config read | `p1` = chunk index | `FsdHybridConfig` bytes `[64*p1 ..]`: chunk 0 = 64 B, chunk 1 = 32 B, chunk ≥ 2 = 0 B. |
+| `0xA4` | Config stage word | `p1` = **byte offset** (even, `p1+2 ≤ 96`), `p2` = u16 value | gate. Writes `p2` (LE) into the staging buffer. A bad offset returns `3`. Locked returns `1` and stages nothing. |
+| `0xA5` | Config commit | – | gate. On M2a builds, a staged config with `enabled != 0` **or** `nag_mode != 0` returns `2` (§1). Otherwise runs `fsd_hybrid_update_config_from_host(staged)`. A bad magic, version, CRC or range returns `3`. The staging buffer then resets to the active config. |
 | `0xA8` | Microsecond timer | – | u32 LE (free-running TIM2, wraps every ~71.6 min). |
 | `0xB1` | Set fan power | `p1` = percent, clamped to 0..100 | gate (always `0`). |
 | `0xB2` | Fan RPM | – | u16 LE. |
@@ -140,7 +141,7 @@ bytes 6..  : payload, len = dlc_to_len[DLC] = {0..8,12,16,20,24,32,48,64}
 
 ### Config upload sequence (parked only)
 
-1. Build the `FsdHybridConfig` (92 B), set `magic` / `version`, and compute `crc32` over
+1. Build the `FsdHybridConfig` (96 B), set `magic` / `version` (2), and compute `crc32` over
    bytes `[0..87]`.
 2. For `off = 0, 2, … 90`, send `0xA4` with `p1 = off` and `p2 = cfg[off] | cfg[off+1] << 8`.
    Each reply must be `0`.
@@ -160,7 +161,7 @@ bytes 6..  : payload, len = dlc_to_len[DLC] = {0..8,12,16,20,24,32,48,64}
 | 6 | u8 | harness_status (0 NC, 1 normal, 2 flipped) |
 | 7 | u8 | relay_driven: the commanded relay coil state. Panda hardware has no relay-contact feedback pin, so this is **not** an electrical readback (see §6). |
 | 8 | u32 | fault_mask (`FsdFaultBits`: bit0 RX_INVALID, 1 RX_TIMEOUT, 2 SPEED_MISMATCH, 3 OEM_AP_FAULT, 4 EPAS_FAULT, 5 LIMITER_VIOLATION, 6 RELAY_MALFUNCTION, 7 INVALID_CONFIG, 8 FWD_TX_FAILURE) |
-| 12 | u16 | flags: bit0 relay engaged, 1 harness ready (harness present **and** CAN1 + CAN3 initialized), 2 ignition drive, 3 coop enabled (`cfg.enabled`), 4 maintenance unlocked, 5 host ping this second, 6 telemetry staged, 7 relay malfunction seen since boot |
+| 12 | u16 | flags: bit0 relay engaged, 1 harness ready (harness present **and** CAN1 + CAN3 initialized), 2 ignition drive, 3 coop enabled (`cfg.enabled`), 4 maintenance unlocked, 5 host ping this second, 6 telemetry staged, 7 relay malfunction seen since boot, 8 nag KILL (`cfg.nag_mode == 1`), 9 nag SL (`cfg.nag_mode == 2`) |
 | 14 | u16 | voltage_mv |
 | 16 | u32 | uptime_s |
 | 20 | u32 | rx_overflow_cnt (mirror drops) |
@@ -217,7 +218,7 @@ bytes 6..  : payload, len = dlc_to_len[DLC] = {0..8,12,16,20,24,32,48,64}
 | 30 | u16 | v_ego_cms |
 | 32 | u32 | crc32 over `[0..31]` |
 
-### `FsdHybridConfig` (92 B, magic `0x46534448` "FSDH", version 1)
+### `FsdHybridConfig` (96 B, magic `0x46534448` "FSDH", version 2)
 
 | Off | Type | Field |
 |---|---|---|
@@ -230,7 +231,9 @@ bytes 6..  : payload, len = dlc_to_len[DLC] = {0..8,12,16,20,24,32,48,64}
 | 60 | f32[5] | override_cap_deg |
 | 80 | u32 | max_intervention_ms |
 | 84 | u32 | arming_healthy_ms |
-| 88 | u32 | crc32 over `[0..87]` |
+| 88 | u8 | nag_mode (`FsdNagMode`: 0 OFF, 1 KILL, 2 SL; see `core/tesla_nag.h`) |
+| 89 | u8[3] | nag_reserved (must be 0) |
+| 92 | u32 | crc32 over `[0..91]` |
 
 Valid ranges are enforced by `fsd_config_validate()` in `core/config.h`.
 

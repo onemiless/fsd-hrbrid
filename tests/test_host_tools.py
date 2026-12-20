@@ -68,7 +68,7 @@ def steer(seq=1, **kw):
 class TestProtocol(unittest.TestCase):
   def test_sizes_and_roundtrip(self):
     for rec, size in ((protocol.FW_STATUS, 64), (protocol.TELEMETRY, 92), (protocol.STEER_EVENT, 36),
-                      (protocol.CONFIG, 92)):
+                      (protocol.CONFIG, 96)):
       self.assertEqual(rec.st.size, size)
       b = rec.pack({})
       self.assertEqual(len(b), size)
@@ -1829,7 +1829,7 @@ class TestCoopToggle(unittest.TestCase):
     cfg = protocol.CONFIG.unpack(p.config)
     self.assertEqual((cfg["enabled"], cfg["deadzone_nm"]), (1, 0.5))  # only `enabled` changes
     self.assertTrue(p.status["flags"] & (1 << 3))
-    self.assertEqual([r[1] for r in self.cfg_writes(p)], [0xA4] * 46 + [0xA5])
+    self.assertEqual([r[1] for r in self.cfg_writes(p)], [0xA4] * 48 + [0xA5])
     self.assertEqual(pc.set_coop_enabled(t, False), 0)
     self.assertEqual(protocol.CONFIG.unpack(p.config)["enabled"], 0)
     self.assertFalse(p.status["flags"] & (1 << 3))
@@ -1888,7 +1888,7 @@ class TestCoopToggle(unittest.TestCase):
     self.assertEqual((cc["actual"], cc["pending"], cc["last_gate"], cc["last_gate_name"]), (True, False, 0, "OK"))
     self.assertTrue(snap["status"]["flags"] & (1 << 3))  # status re-read right after the commit
     n = len(self.cfg_writes(p))
-    self.assertEqual(n, 47)
+    self.assertEqual(n, 49)
     self.steps(d, clk, 4)
     self.assertEqual(len(self.cfg_writes(p)), n)  # in sync: nothing more is sent
 
@@ -1903,17 +1903,17 @@ class TestCoopToggle(unittest.TestCase):
     common.write_coop_control(self.dir, True, "test")
     d, clk = self.daemon(p)
     self.steps(d, clk, 6)
-    self.assertEqual(len(self.cfg_writes(p)), 47)  # one attempt, then latched
+    self.assertEqual(len(self.cfg_writes(p)), 49)  # one attempt, then latched
     cc = d.live.snapshot()["coop_control"]
     self.assertEqual((cc["pending"], cc["last_gate"], cc["last_gate_name"]), (True, 2, "DISABLED_IN_ROUTE1"))
     time.sleep(0.01)  # a new request (new updated_wall_s) retries once
     common.write_coop_control(self.dir, True, "test")
     self.steps(d, clk, 4)
-    self.assertEqual(len(self.cfg_writes(p)), 94)
+    self.assertEqual(len(self.cfg_writes(p)), 98)
     d.disconnect()
     d.connect()  # reconnect clears the latch
     self.steps(d, clk, 4)
-    self.assertEqual(len(self.cfg_writes(p)), 141)
+    self.assertEqual(len(self.cfg_writes(p)), 147)
     d.disconnect()
 
   def test_concurrent_coop_writes(self):
@@ -2072,6 +2072,186 @@ class TestCoopToggle(unittest.TestCase):
     finally:
       srv.shutdown()
       srv.server_close()
+
+  # ---------------------------------------------------------------- Tesla nag (KillNag / SLNag)
+
+  def test_nag_control_file(self):
+    self.assertIsNone(common.read_nag_control(self.dir))
+    rec = common.write_nag_control(self.dir, "kill", "web_ui")
+    self.assertEqual((rec["desired_nag"], rec["source"]), ("kill", "web_ui"))
+    self.assertEqual(common.read_nag_control(self.dir)["desired_nag"], "kill")
+    with self.assertRaises(ValueError):
+      common.write_nag_control(self.dir, "bogus", "web_ui")
+    common.atomic_write_json(self.dir / common.NAG_CONTROL_FILE, {"desired_nag": "nope"})
+    self.assertIsNone(common.read_nag_control(self.dir))
+
+  def test_set_nag_mode_against_mock(self):
+    p = pc.MockPanda(6)
+    t = pc.MockTransport(p)
+    self.assertEqual(pc.set_nag_mode(t, 1), 0)
+    self.assertEqual(protocol.CONFIG.unpack(p.config)["nag_mode"], 1)
+    self.assertTrue(p.status["flags"] & (1 << 8))
+    self.assertFalse(p.status["flags"] & (1 << 9))
+    self.assertEqual([r[1] for r in self.cfg_writes(p)], [0xA4] * 48 + [0xA5])
+    self.assertEqual(pc.set_nag_mode(t, 2), 0)          # mutually exclusive
+    self.assertTrue(p.status["flags"] & (1 << 9))
+    self.assertFalse(p.status["flags"] & (1 << 8))
+    # one commit can set enabled + nag_mode together
+    self.assertEqual(pc.set_config_fields(t, enabled=1, nag_mode=1), 0)
+    cfg = protocol.CONFIG.unpack(p.config)
+    self.assertEqual((cfg["enabled"], cfg["nag_mode"]), (1, 1))
+    self.assertTrue(p.status["flags"] & (1 << 3) and p.status["flags"] & (1 << 8))
+
+  def test_monitor_syncs_nag_solo(self):
+    p = pc.MockPanda(6)
+    p.status["flags"] |= 1 << 4  # MAINT_UNLOCKED (parked)
+    common.write_nag_control(self.dir, "kill", "test")
+    d, clk = self.daemon(p)
+    self.steps(d, clk, 2)
+    self.assertEqual(len(self.cfg_writes(p)), 49)  # single parked commit
+    nc = d.live.snapshot()["nag_control"]
+    self.assertEqual((nc["desired"], nc["actual"], nc["pending"]), ("kill", "kill", False))
+    self.assertTrue(p.status["flags"] & (1 << 8))
+
+  def test_monitor_syncs_coop_and_nag_combined(self):
+    p = pc.MockPanda(6)
+    p.status["flags"] |= 1 << 4
+    common.write_coop_control(self.dir, True, "test")
+    common.write_nag_control(self.dir, "sl", "test")
+    d, clk = self.daemon(p)
+    self.steps(d, clk, 2)
+    self.assertEqual(len(self.cfg_writes(p)), 49)  # both fields in ONE commit, no double write
+    snap = d.live.snapshot()
+    self.assertEqual((snap["coop_control"]["actual"], snap["coop_control"]["pending"]), (True, False))
+    self.assertEqual((snap["nag_control"]["actual"], snap["nag_control"]["pending"]), ("sl", False))
+    self.assertTrue(snap["status"]["flags"] & (1 << 3) and snap["status"]["flags"] & (1 << 9))
+
+  def test_monitor_nag_waits_for_park_and_latches_m2a(self):
+    p = pc.MockPanda(6)
+    p.maint_unlocked = False
+    d, clk = self.daemon(p)
+    common.write_nag_control(self.dir, "kill", "test")
+    self.steps(d, clk, 4)
+    self.assertEqual(self.cfg_writes(p), [])  # driving: nothing sent
+    nc = d.live.snapshot()["nag_control"]
+    self.assertEqual((nc["desired"], nc["pending"], nc["last_gate_name"]), ("kill", True, "LOCKED_DRIVING"))
+
+    pm = pc.MockPanda(6)
+    pm.allow_m3_coop = False
+    pm.status["flags"] |= 1 << 4
+    common.write_nag_control(self.dir, "kill", "test")
+    d2, clk2 = self.daemon(pm)
+    self.steps(d2, clk2, 6)
+    self.assertEqual(len(self.cfg_writes(pm)), 49)  # one attempt, then latched
+    nc = d2.live.snapshot()["nag_control"]
+    self.assertEqual((nc["pending"], nc["last_gate"], nc["last_gate_name"]), (True, 2, "DISABLED_IN_ROUTE1"))
+
+  def test_fault_exit_records_last_coop_exit(self):
+    p = pc.MockPanda(6)
+    p.status["state"] = 3  # COOP_ACTIVE
+    d, clk = self.daemon(p)
+    self.steps(d, clk, 1)
+    self.assertIsNone(d.live.snapshot()["last_coop_exit"])
+    p.status["state"] = 5  # FAULT_BYPASS
+    p.status["fault_mask"] = 1 << 1  # RX_TIMEOUT
+    self.steps(d, clk, 1)
+    self.assertEqual(d.live.snapshot()["last_coop_exit"]["reason"], "RX_TIMEOUT")
+
+    pb = pc.MockPanda(6)
+    pb.status["state"] = 4  # COOP_RETURNING
+    d2, clk2 = self.daemon(pb)
+    self.steps(d2, clk2, 1)
+    pb.status["state"] = 0  # BOOT_BYPASS, no fault
+    self.steps(d2, clk2, 1)
+    self.assertEqual(d2.live.snapshot()["last_coop_exit"]["reason"], "BYPASS")
+
+  def test_nag_view_and_driver_view_age_clamp(self):
+    base = {"connected": True, "status": {"flags": 0}, "info": {"fw_version": "fsd-hybrid-m3"}}
+    self.assertEqual(web_ui.nag_view(dict(base, nag_control={"desired": "kill"}))["kind"], "pending")
+    self.assertEqual(web_ui.nag_view(dict(base, status={"flags": 1 << 8}))["actual"], "kill")
+    self.assertEqual(web_ui.nag_view(dict(base, status={"flags": 1 << 9}))["mode"], "sl")
+    self.assertEqual(web_ui.nag_view(dict(base, stale=True))["kind"], "unknown")
+    self.assertTrue(web_ui.nag_view(dict(base, info={"fw_version": "fsd-hybrid-m2a"}))["locked"])
+    self.assertEqual(web_ui.nag_view(dict(base, nag_control={"desired": "sl", "last_gate": 3}))["kind"], "locked")
+    # df33a2a fix: a last_coop_exit timestamp in the future never yields a negative age
+    common.atomic_write_json(self.dir / common.DRIVER_VIEW_FILE, True)
+    live = {"connected": True, "status": {"flags": 0}, "snapshot_mono_ns": 1000,
+            "telemetry": [], "driver_seen": {}, "last_coop_exit": {"reason": "BRAKE", "mono_ns": 5_000_000_000}}
+    self.assertEqual(web_ui.driver_view(live, self.dir)["last_exit"]["age_s"], 0)
+
+  def test_web_post_api_nag(self):
+    live = {"connected": True, "snapshot_wall_s": None, "status": {"flags": 1 << 8},
+            "info": {"fw_version": "fsd-hybrid-m3"}, "nag_control": {"desired": "kill"}}
+    srv = web_ui.make_server(self.dir, "127.0.0.1", 0, live_fn=lambda: dict(live, snapshot_wall_s=time.time()))
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+    def post(body, ctype="application/json", path="/api/nag"):
+      c = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+      c.request("POST", path, body=body, headers={"Content-Type": ctype})
+      r = c.getresponse()
+      out = (r.status, json.loads(r.read()))
+      c.close()
+      return out
+
+    try:
+      code, body = post(json.dumps({"mode": "kill"}))
+      self.assertEqual((code, body["ok"], body["nag_control"]["desired_nag"]), (200, True, "kill"))
+      self.assertEqual(common.read_nag_control(self.dir)["desired_nag"], "kill")
+      self.assertEqual(post(json.dumps({"mode": "sl"}))[0], 200)
+      self.assertEqual(common.read_nag_control(self.dir)["desired_nag"], "sl")
+      for bad in ('{"mode": "nope"}', '{"mode": 1}', "[true]", "not json", "{}"):
+        self.assertEqual(post(bad)[0], 400, bad)
+      self.assertEqual(post('{"mode": "off"}', ctype="text/plain")[0], 415)
+      self.assertEqual(post('{"mode": "off"}', path="/api/other")[0], 404)
+
+      c = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+      c.request("GET", "/api/live")
+      snap = json.loads(c.getresponse().read())
+      c.close()
+      self.assertEqual(snap["nag_view"]["actual"], "kill")
+
+      c = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+      c.request("GET", "/")
+      html = c.getresponse().read().decode()
+      c.close()
+      self.assertIn('id="killNag"', html)
+      self.assertIn('id="slNag"', html)
+      self.assertIn("/api/nag", html)
+      self.assertIn("L&&L.driver_view", html)  # df33a2a fix: toggle driver view offline
+    finally:
+      srv.shutdown()
+      srv.server_close()
+
+  def test_screen_nag_layout_and_toggle(self):
+    layout = su.compute_layout(2160, 1080)
+    self.assertEqual(layout["kill_nag_btn"], (1500, 374, 300, 54))
+    self.assertEqual(layout["sl_nag_btn"], (1816, 374, 300, 54))
+    # non-overlapping with each other and with driver / mode buttons
+    kx, ky = 1500 + 150, 374 + 27
+    self.assertTrue(su.hit_rect(kx, ky, layout["kill_nag_btn"], pad=6))
+    self.assertFalse(su.hit_rect(kx, ky, layout["sl_nag_btn"], pad=6))
+    self.assertFalse(su.hit_rect(kx, ky, layout["driver_btn"]))
+    self.assertFalse(su.hit_rect(kx, ky, layout["mode_btn"], pad=8))
+    sx = 1816 + 150
+    self.assertTrue(su.hit_rect(sx, ky, layout["sl_nag_btn"], pad=6))
+    self.assertFalse(su.hit_rect(sx, ky, layout["kill_nag_btn"], pad=6))
+
+    live = {"connected": True, "status": {"flags": 0}, "info": {"fw_version": "fsd-hybrid-m3"},
+            "nag_control": {"desired": None}}
+    vm = su.build_view_model(live, {})
+    self.assertEqual((vm["nag_kind"], vm["nag_mode"]), ("off", "off"))
+    logs = []
+    self.assertEqual(su.toggle_nag(self.dir, vm, "kill", logs.append), "kill")  # off -> kill
+    self.assertEqual(common.read_nag_control(self.dir)["desired_nag"], "kill")
+    vm = su.build_view_model(dict(live, nag_control={"desired": "kill"}), {})
+    self.assertEqual(su.toggle_nag(self.dir, vm, "sl", logs.append), "sl")      # kill -> sl (direct)
+    vm = su.build_view_model(dict(live, nag_control={"desired": "sl"}), {})
+    self.assertEqual(su.toggle_nag(self.dir, vm, "sl", logs.append), "off")     # sl -> off
+    self.assertEqual(common.read_nag_control(self.dir)["desired_nag"], "off")
+    locked = su.build_view_model(dict(live, info={"fw_version": "fsd-hybrid-m2a"}), {})
+    self.assertIsNone(su.toggle_nag(self.dir, locked, "kill", logs.append))
+    self.assertEqual(common.read_nag_control(self.dir)["desired_nag"], "off")   # unchanged
 
 
 if __name__ == "__main__":

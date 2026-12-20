@@ -641,8 +641,8 @@ static void test_control_protocol_round_trips(void) {
   /* 0xA3: config in 64 B chunks */
   ASSERT_EQ(ctrl(&fw, FSD_REQ_CONFIG_READ, 0U, 0U, resp, sim.now_us), 64U);
   memcpy(buf, resp, 64U);
-  ASSERT_EQ(ctrl(&fw, FSD_REQ_CONFIG_READ, 1U, 0U, resp, sim.now_us), 28U);
-  memcpy(&buf[64], resp, 28U);
+  ASSERT_EQ(ctrl(&fw, FSD_REQ_CONFIG_READ, 1U, 0U, resp, sim.now_us), 32U);
+  memcpy(&buf[64], resp, 32U);
   ASSERT_EQ(ctrl(&fw, FSD_REQ_CONFIG_READ, 2U, 0U, resp, sim.now_us), 0U);
   FsdHybridConfig rd;
   memcpy(&rd, buf, sizeof(rd));
@@ -1086,6 +1086,56 @@ static uint8_t stage_commit(FsdFw *fw, const FsdHybridConfig *cfg, uint32_t now_
   return resp[0];
 }
 
+/* 14b. Config v2 nag_mode: M2a rejects nag_mode != 0 even when parked; M3 accepts + flags bits 8/9 */
+static void test_nag_mode_config_v2(void) {
+  FsdFw fw;
+  TestBusSim sim = {0};
+
+  ASSERT_EQ(sizeof(FsdHybridConfig), 96U);
+  ASSERT_EQ(FSD_CONFIG_VERSION, 2U);
+
+  fw_reset(&fw, FSD_FW_HW_TYPE_DOS);
+  ASSERT_TRUE(!fw.allow_m3_coop);
+  fw_run(&fw, &sim, &CYC_PARKED, 40);
+
+  /* M2a: a pass-through config carrying nag_mode != 0 is rejected (strict pass-through) */
+  FsdHybridConfig nag_only = fsd_config_default_passthrough();
+  nag_only.nag_mode = FSD_NAG_MODE_KILL;
+  fsd_config_seal(&nag_only);
+  ASSERT_EQ(nag_only.enabled, 0U);
+  const uint32_t rejected = fw.ctx.host_stats.rejected_cnt;
+  ASSERT_EQ(stage_commit(&fw, &nag_only, sim.now_us), FSD_HOST_ERR_DISABLED_IN_ROUTE1);
+  ASSERT_EQ(fw.ctx.host_stats.rejected_cnt, rejected + 1U);
+  ASSERT_EQ(fw.ctx.cfg.nag_mode, FSD_NAG_MODE_OFF);
+
+  /* M3: nag modes commit and surface as status flags bits 8 (KILL) / 9 (SL), mutually exclusive */
+  fw.allow_m3_coop = true;
+  FsdHybridConfig kill = fsd_config_default_m3();
+  kill.nag_mode = FSD_NAG_MODE_KILL;
+  fsd_config_seal(&kill);
+  ASSERT_EQ(stage_commit(&fw, &kill, sim.now_us), FSD_HOST_OK);
+  ASSERT_EQ(fw.ctx.cfg.nag_mode, FSD_NAG_MODE_KILL);
+  FsdFwStatusV1 st = fsd_fw_build_status(&fw, sim.now_us);
+  ASSERT_TRUE((st.flags & FSD_FW_FLAG_NAG_KILL) != 0U);
+  ASSERT_TRUE((st.flags & FSD_FW_FLAG_NAG_SL) == 0U);
+
+  FsdHybridConfig sl = fsd_config_default_m3();
+  sl.nag_mode = FSD_NAG_MODE_SL;
+  fsd_config_seal(&sl);
+  ASSERT_EQ(stage_commit(&fw, &sl, sim.now_us), FSD_HOST_OK);
+  st = fsd_fw_build_status(&fw, sim.now_us);
+  ASSERT_TRUE((st.flags & FSD_FW_FLAG_NAG_SL) != 0U);
+  ASSERT_TRUE((st.flags & FSD_FW_FLAG_NAG_KILL) == 0U);
+
+  /* Out-of-range nag_mode fails validation on commit */
+  FsdHybridConfig bad = fsd_config_default_m3();
+  bad.nag_mode = 7U;
+  fsd_config_seal(&bad);
+  ASSERT_TRUE(!fsd_config_validate(&bad));
+  ASSERT_EQ(stage_commit(&fw, &bad, sim.now_us), FSD_HOST_ERR_UNKNOWN_CMD);
+  ASSERT_EQ(fw.ctx.cfg.nag_mode, FSD_NAG_MODE_SL); /* unchanged */
+}
+
 /* 15. M3 hybrid boot (FSD_DEFAULT_COOP_ENABLED) + parked runtime toggle 1 -> 0 -> 1; locked while driving */
 static void test_m3_default_boot_parked_toggle(void) {
   FsdFw fw;
@@ -1192,6 +1242,7 @@ int main(void) {
   test_can_not_ready_blocks_interception();
   test_rtr_dlc_and_brs_handling();
   test_m2a_passthrough_lock();
+  test_nag_mode_config_v2();
   test_per_transport_telemetry_staging();
   test_m3_default_boot_parked_toggle();
   printf("test_firmware_bridge: OK\n");

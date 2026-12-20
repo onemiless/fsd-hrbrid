@@ -37,6 +37,22 @@
    - C3 Snapdragon 845 crash, reboot, hang, or SPI/USB flooding never triggers `FAULT_BYPASS` and never delays CAN forwarding.
    - Driving-time host writes (CAN TX, mode changes, reset, DFU, Flash config) are unconditionally rejected by `core/host_gate.h`.
 
+## 3b. Tesla hands-on nag (`TeslaKillNag` / `TeslaSLNag`, `core/tesla_nag.h`)
+
+- 100% MCU-side; no host CAN TX or heartbeat dependence. The host (Web / C3) only picks a
+  mutually exclusive mode (`off` / `kill` / `sl`) through the same parked-only `0xA3`/`0xA4`/`0xA5`
+  config path as `coop_control`. Default at boot is `FSD_NAG_MODE_OFF`.
+- **Only the forwarded Bus 0 → Bus 2 copy of `0x370` (`EPAS3S_sysStatus`) is ever rewritten**, and
+  only after `fsd_hybrid_on_rx()` has consumed the untouched real `0x370`. Safety, `coop_steering`
+  and `ctx->last_epas` always see the genuine driver torque, never the synthetic nag bias.
+- `TeslaDisableDriverMonitoring` (`0x3FD`, Bus 1 TX) is **not** implemented; Bus 1 stays
+  `CAN_SILENT_BUS1_MASK`. Driver monitoring is left entirely to the car.
+- Injection gates (all must hold, else the copy is forwarded bit-exact): real `handsOnLevel == 0`,
+  `0x39B` fresh within 1.5 s (HW4 is 2 Hz) with `DAS_autopilotState` active, and
+  `DAS_handsOnRequired ∈ {2, 3, 4}`. SL additionally pauses at standstill / stale speed.
+- M2a pass-through images (`FSD_ALLOW_M3_COOP == 0`) reject any `nag_mode != 0` commit with
+  `DISABLED_IN_ROUTE1`, exactly like `enabled != 0`.
+
 ## 4. Failure Modes & Mitigations (FMEA)
 
 | Failure Mode | Detection | Immediate Action |

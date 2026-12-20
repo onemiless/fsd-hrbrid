@@ -16,6 +16,8 @@ ACTIVE_SESSION_FILE = "active_session"
 VIDEO_STATUS_FILE = "video_status.json"
 DRIVER_VIEW_FILE = "driver_view.json"
 COOP_CONTROL_FILE = "coop_control.json"  # user's desired coop mode; monitor_daemon applies it while parked
+NAG_CONTROL_FILE = "nag_control.json"    # user's desired nag mode; monitor_daemon applies it while parked
+NAG_MODES = ("off", "kill", "sl")
 QUIET_S = 120.0  # a directory with a file written in the last QUIET_S seconds is still in use
 SESSION_RE = re.compile(r"^\d{8}_\d{6}(?:_\d+)?$")
 PRUNE_LOCK_FILE = ".prune.lock"
@@ -71,6 +73,27 @@ def read_coop_control(data_dir):
     return None
   ts = rec.get("updated_wall_s")
   return {"desired_coop": rec["desired_coop"],
+          "updated_wall_s": float(ts) if type(ts) in (int, float) and math.isfinite(ts) else None,
+          "source": str(rec.get("source", ""))}
+
+
+def write_nag_control(data_dir, mode, source):
+  """Persist the user's nag mode ('off' | 'kill' | 'sl'); returns the written record."""
+  mode = str(mode)
+  if mode not in NAG_MODES:
+    raise ValueError(f"nag mode must be one of {NAG_MODES}, got {mode!r}")
+  rec = {"desired_nag": mode, "updated_wall_s": time.time(), "source": str(source)}
+  atomic_write_json(Path(data_dir) / NAG_CONTROL_FILE, rec)
+  return rec
+
+
+def read_nag_control(data_dir):
+  """The validated nag_control.json record, or None when missing or malformed."""
+  rec = read_json(Path(data_dir) / NAG_CONTROL_FILE)
+  if not isinstance(rec, dict) or rec.get("desired_nag") not in NAG_MODES:
+    return None
+  ts = rec.get("updated_wall_s")
+  return {"desired_nag": rec["desired_nag"],
           "updated_wall_s": float(ts) if type(ts) in (int, float) and math.isfinite(ts) else None,
           "source": str(rec.get("source", ""))}
 

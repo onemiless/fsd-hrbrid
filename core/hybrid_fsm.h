@@ -12,6 +12,7 @@
 #include "core/safety_limits.h"
 #include "core/telemetry.h"
 #include "core/tesla_can.h"
+#include "core/tesla_nag.h"
 
 typedef enum {
   HYBRID_STATE_BOOT_BYPASS = 0U,
@@ -92,6 +93,9 @@ typedef struct {
   int32_t last_tx_angle_01deg;
   bool last_tx_angle_valid;
   uint32_t last_tx_ts_us;
+
+  /* Panda-side Tesla hands-on nag (only rewrites the forwarded Bus 0 -> Bus 2 copy of 0x370) */
+  FsdTeslaNagState nag;
 } FsdHybridContext;
 
 #define FSD_HOST_LV_FRESH_US 1000000U
@@ -117,6 +121,7 @@ static inline void fsd_hybrid_enter_fault(FsdHybridContext *ctx, uint32_t fault_
   ctx->force_return_latch = false;
   ctx->pending_exit_guard = FSD_GUARD_NONE;
   ctx->last_0x488_modified = false;
+  fsd_tesla_nag_reset(&ctx->nag);
   fsd_coop_reset(&ctx->coop, ctx->last_epas.sas_deg);
 }
 
@@ -151,6 +156,7 @@ static inline void fsd_hybrid_init(FsdHybridContext *ctx, const FsdHybridConfig 
   ctx->lv_power_valid = false;
   ctx->ignition_off_confirmed = false;
   ctx->last_tx_angle_valid = false;
+  fsd_tesla_nag_reset(&ctx->nag);
 
   if ((cfg != NULL) && fsd_config_validate(cfg)) {
     ctx->cfg = *cfg;
@@ -214,6 +220,7 @@ static inline FsdHostGateResult fsd_hybrid_update_config_from_host(FsdHybridCont
   }
   ctx->cfg = *new_cfg;
   ctx->fault_mask &= ~((uint32_t)FSD_FAULT_INVALID_CONFIG);
+  fsd_tesla_nag_reset(&ctx->nag);
   fsd_hybrid_apply_proto_override(ctx);
   return FSD_HOST_OK;
 }
@@ -512,6 +519,8 @@ static inline void fsd_hybrid_on_rx(FsdHybridContext *ctx, const FsdCanPacket *p
     (void)fsd_decode_di_speed(pkt, &spd);
     if (fsd_safety_rx_check(&ctx->safety, pkt, true)) {
       ctx->last_di_speed = spd;
+      const uint16_t nag_speed_raw = (uint16_t)(((uint16_t)pkt->data[2] << 4U) | ((uint16_t)pkt->data[1] >> 4U));
+      fsd_tesla_nag_on_speed(&ctx->nag, nag_speed_raw, pkt->ts_us);
       fsd_hybrid_update_speed(ctx, false, spd.speed_mps, pkt->ts_us);
     } else if (fsd_hybrid_want_relay_intercept(ctx) &&
                (ctx->safety.slots[FSD_RX_SLOT_DI_SPEED].wrong_counters >= FSD_MAX_WRONG_COUNTERS)) {
@@ -596,6 +605,7 @@ static inline void fsd_hybrid_on_rx(FsdHybridContext *ctx, const FsdCanPacket *p
     (void)fsd_decode_das_status(pkt, &ds);
     if (fsd_safety_rx_check(&ctx->safety, pkt, true)) {
       ctx->last_das_status = ds;
+      fsd_tesla_nag_on_das(&ctx->nag, ds.autopilot_state, ds.hands_on_state, pkt->ts_us);
       if (fsd_is_ap_fault_state(ds.autopilot_state) && fsd_hybrid_want_relay_intercept(ctx)) {
         fsd_hybrid_enter_fault(ctx, FSD_FAULT_OEM_AP_FAULT);
       }
@@ -771,6 +781,18 @@ static inline int fsd_hybrid_fwd_transform(FsdHybridContext *ctx, FsdCanPacket *
   const int dest_bus = (pkt->bus == FSD_BUS_AP_PARTY) ? (int)FSD_BUS_PARTY
                      : (pkt->bus == FSD_BUS_PARTY)    ? (int)FSD_BUS_AP_PARTY
                                                       : FSD_BUS_DROP;
+
+  /*
+   * Tesla hands-on nag: rewrite only the forwarded Bus 0 -> Bus 2 copy of 0x370, after on_rx() has
+   * already fed the untouched real 0x370 into safety/coop. The real Bus 0 frame EPAS receives is
+   * never changed here, and Bus 1 is never touched.
+   */
+  if ((dest_bus == (int)FSD_BUS_AP_PARTY) && (pkt->extended == 0U) && (pkt->bus == FSD_BUS_PARTY) &&
+      (pkt->addr == FSD_CAN_ID_EPAS_SYS_STATUS) && (pkt->len == 8U)) {
+    (void)fsd_tesla_nag_transform_0x370(&ctx->nag, ctx->cfg.nag_mode, pkt);
+    return dest_bus;
+  }
+
   /* Only standard Bus 2 -> Bus 0 0x488 is ever eligible; extended frames route untouched */
   if ((dest_bus < 0) || !is_0x488) {
     return dest_bus;
@@ -878,6 +900,7 @@ static inline void fsd_hybrid_tick_10hz(FsdHybridContext *ctx, uint32_t now_us,
         ctx->state = HYBRID_STATE_BOOT_BYPASS;
         ctx->healthy_window_active = false;
         ctx->pending_exit_guard = FSD_GUARD_NONE;
+        fsd_tesla_nag_reset(&ctx->nag);
         fsd_coop_reset(&ctx->coop, 0.0f);
         break;
       }

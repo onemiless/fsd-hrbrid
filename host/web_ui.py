@@ -170,7 +170,7 @@ def driver_view(live, data_dir):
       view["request_name"] = HANDS_REQUEST.get(view["request"], "UNKNOWN")
   event = live.get("last_coop_exit")
   if event:
-    view["last_exit"] = {"reason": event["reason"], "age_s": (now - event["mono_ns"]) // 1_000_000_000}
+    view["last_exit"] = {"reason": event["reason"], "age_s": max(0, (now - event["mono_ns"]) // 1_000_000_000)}
   return view
 
 
@@ -217,6 +217,29 @@ def coop_view(live):
   else:
     label, kind = ("COOP ON", "on") if actual else ("PASS ONLY", "off")
   return {"label": label, "kind": kind, "desired": desired, "actual": actual}
+
+
+def nag_view(live):
+  """Nag toggle state shared by the web page and the C3 screen; mirrors coop_view.
+  mode/desired/actual are 'off'|'kill'|'sl'. kind: on (kill or sl active) / off / pending / locked / unknown."""
+  nc = live.get("nag_control") if isinstance(live.get("nag_control"), dict) else {}
+  st = live.get("status") if isinstance(live.get("status"), dict) else None
+  info = live.get("info") if isinstance(live.get("info"), dict) else {}
+  desired = nc.get("desired") if nc.get("desired") in common.NAG_MODES else None
+  if live.get("stale") or not live.get("connected") or st is None or "flags" not in st:
+    return {"mode": None, "desired": desired, "actual": None, "pending": False, "kind": "unknown", "locked": False}
+  flags = int(st.get("flags") or 0)
+  actual = "kill" if (flags & (1 << 8)) else ("sl" if (flags & (1 << 9)) else "off")
+  if str(info.get("fw_version") or "").startswith("fsd-hybrid-m2a") or nc.get("last_gate") == 2:
+    return {"mode": actual, "desired": desired, "actual": actual, "pending": False, "kind": "locked",
+            "locked": True}  # M2a image: 0xA5 refuses nag_mode != 0 (DISABLED_IN_ROUTE1)
+  if nc.get("last_gate") == 3:
+    return {"mode": actual, "desired": desired, "actual": actual, "pending": False, "kind": "locked",
+            "locked": True}
+  pending = desired is not None and desired != actual
+  mode = desired if pending else actual
+  kind = "pending" if pending else ("on" if actual in ("kill", "sl") else "off")
+  return {"mode": mode, "desired": desired, "actual": actual, "pending": pending, "kind": kind, "locked": False}
 
 
 class FrameCache:
@@ -335,6 +358,7 @@ class Dashboard:
     state["video"] = common.read_json(self.data_dir / common.VIDEO_STATUS_FILE, None)
     state["driver_view"] = driver_view(state, self.data_dir)
     state["coop_view"] = coop_view(state)
+    state["nag_view"] = nag_view(state)
     state["steering_view"] = steering_view(state)
     return state
 
@@ -411,7 +435,7 @@ class Handler(BaseHTTPRequestHandler):
   def do_POST(self):
     try:
       path = urlsplit(self.path).path
-      if path not in ("/api/coop", "/api/driver-view"):
+      if path not in ("/api/coop", "/api/driver-view", "/api/nag"):
         return self._err(404, "not found")
       # application/json forces a CORS preflight, so a foreign web page cannot flip the mode
       if self.headers.get("Content-Type", "").split(";")[0].strip().lower() != "application/json":
@@ -426,6 +450,11 @@ class Handler(BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(n))
       except ValueError:
         return self._err(400, "invalid JSON")
+      if path == "/api/nag":
+        if not isinstance(body, dict) or body.get("mode") not in common.NAG_MODES:
+          return self._err(400, 'expected {"mode": "off"|"kill"|"sl"}')
+        rec = common.write_nag_control(self.dash.data_dir, body["mode"], "web_ui")
+        return self._json({"ok": True, "nag_control": rec})
       if not isinstance(body, dict) or not isinstance(body.get("enabled"), bool):
         return self._err(400, 'expected {"enabled": true|false}')
       if path == "/api/driver-view":
@@ -620,12 +649,15 @@ td,th{padding:2px 6px;border-bottom:1px solid #262626;text-align:left}th{color:v
 #ctl{display:flex;gap:8px;align-items:center;margin-top:6px}#ctl input{flex:1}
 body.stale main{opacity:.4;filter:grayscale(1)}
 #coop.on{background:#0d4a1a;border-color:var(--good)}#coop.waiting,#coop.pending{border-color:var(--warn);color:var(--warn)}#coop.locked{opacity:.6}
+#killNag.on,#slNag.on{background:#0d4a1a;border-color:var(--good)}#killNag.pending,#slNag.pending{border-color:var(--warn);color:var(--warn)}#killNag.locked,#slNag.locked{opacity:.6}
 </style></head><body>
 <header><h1>fsd-hybrid monitor</h1>
 <button id="mLive" class="on">Live</button><button id="mReplay">Session replay</button>
 <select id="sess" hidden aria-label="Session"></select>
 <button disabled id="coop" title="Coop steering mode (changes apply only while parked)">Mode: -</button>
 <button disabled id="driverView" aria-pressed="false" title="Read-only driver signals on Web and OLED">Driver view: OFF</button>
+<button disabled id="killNag" title="Tesla hands-on KillNag (applies when parked)">KillNag: -</button>
+<button disabled id="slNag" title="Tesla hands-on SLNag (applies when parked)">SLNag: -</button>
 <span id="hint">Wheel = zoom · drag = pan · double-click = reset · click = move cursor</span></header>
 <div id="bar" aria-live="polite"></div>
 <main><section id="charts"></section>
@@ -797,7 +829,25 @@ driverBtn.onclick=async()=>{
  if(S.mode!=="live"||driverBtn.disabled)return;
  const enabled=driverBtn.getAttribute("aria-pressed")!=="true";driverBtn.disabled=true;
  try{const r=await fetch("/api/driver-view",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({enabled})});
- if(!r.ok)throw Error(r.status)}catch(e){alert("Driver view: "+e.message)}};
+ if(!r.ok)throw Error(r.status)}catch(e){alert("Driver view: "+e.message)}finally{driverBtn.disabled=false;pollLive(GEN)}};
+let NAG=null;
+function nagBtns(L){NAG=(L&&L.nag_view)||null;const v=NAG,kb=$("killNag"),sb=$("slNag");
+ const unk=!v||v.kind==="unknown",lock=!!(v&&v.locked),cur=v?v.mode:null;
+ kb.disabled=sb.disabled=unk||lock;
+ function set(btn,name,mode){let label,cls="";
+  if(unk){label=name+": --"}
+  else if(lock){label="M2A LOCK";cls="locked"}
+  else if(v.pending&&v.desired===mode){label="→"+name+" (P)";cls="pending"}
+  else if(cur===mode){label=name+": ON";cls="on"}
+  else{label=name+": OFF"}
+  btn.textContent=label;btn.className=cls;btn.title=cls==="locked"?"M2a image: nag disabled":name+" (applies when parked)"}
+ set(kb,"KillNag","kill");set(sb,"SLNag","sl")}
+function nagClick(mode){return async()=>{if(!NAG||S.mode!=="live")return;const want=NAG.mode===mode?"off":mode;
+ const msg=want==="off"?"Disable Tesla nag (applies when parked)?":"Enable Tesla "+(want==="kill"?"KillNag":"SLNag")+" — mutually exclusive (applies when parked)?";
+ if(!confirm(msg))return;
+ try{const r=await fetch("/api/nag",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({mode:want})});
+  if(!r.ok)throw new Error((await r.json()).error||r.status)}catch(e){alert("Nag change failed: "+e.message)}}}
+$("killNag").onclick=nagClick("kill");$("slNag").onclick=nagClick("sl");
 let COOP=null;
 function coopBtn(L){COOP=(L&&L.coop_view)||null;const b=$("coop"),v=COOP||{label:"MODE --",kind:"unknown"};
  b.textContent="Mode: "+v.label;b.className=v.kind;b.disabled=v.kind==="locked"||v.kind==="unknown";
@@ -806,14 +856,14 @@ $("coop").onclick=async()=>{if(!COOP||S.mode!=="live")return;const want=!(COOP.d
  if(!confirm(want?"Enable cooperative steering (applies when parked)?":"Switch to pass-through only (applies when parked)?"))return;
  try{const r=await fetch("/api/coop",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({enabled:want})});
   if(!r.ok)throw new Error((await r.json()).error||r.status);$("coop").textContent="Mode: saved, waiting for monitor"}catch(e){alert("Mode change failed: "+e.message)}};
-function showStale(L){driverDisplay(null);coopBtn(null);lastLiveOkMs=0;S.liveT=[];S.liveS=[];S.tc=S.sc=null;S.prevSt=S.barPrev=null;document.body.classList.add("stale");
+function showStale(L){driverDisplay(L&&L.driver_view);coopBtn(null);nagBtns(L);lastLiveOkMs=0;S.liveT=[];S.liveS=[];S.tc=S.sc=null;S.prevSt=S.barPrev=null;document.body.classList.add("stale");
  $("sig").innerHTML='<tr><td class="muted">DISCONNECTED / STALE: no live Panda data</td></tr>';$("can").innerHTML="";
  renderBar(null,videoBadge(L&&L.video));drawAll()}
 function merge(buf,rows,keep){const last=buf.length?buf[buf.length-1].mono_ns:-1;for(const r of rows||[])if(r.mono_ns>last)buf.push(r);
  const cut=(buf.length?buf[buf.length-1].mono_ns:0)-keep*1e9;while(buf.length&&buf[0].mono_ns<cut)buf.shift()}
 setInterval(()=>{if(S.mode==="live"&&lastLiveOkMs>0&&Date.now()-lastLiveOkMs>3500){showStale(null);renderBar(null,badge("Web API","live feed stalled","crit"))}},1000);
 async function pollLive(g){if(S.mode!=="live"||g!==GEN)return;try{const L=await getJSON("/api/live",2500);if(S.mode!=="live"||g!==GEN)return;
-  coopBtn(L);if(!L.connected||L.stale||!L.status){showStale(L);liveVideo(L.video);return}
+  coopBtn(L);nagBtns(L);if(!L.connected||L.stale||!L.status){showStale(L);liveVideo(L.video);return}
   lastLiveOkMs=Date.now();document.body.classList.remove("stale");
   merge(S.liveT,L.telemetry,60);merge(S.liveS,L.steer_events,60);S.tc=rowsToCols(S.liveT);derive(S.tc);S.sc=rowsToCols(S.liveS);derive(S.sc);
   S.liveNow=L.mono_ns/1e9;S.t0=S.liveNow;S.cursor=null;if(S.follow!==false)fitView();
@@ -838,7 +888,7 @@ async function openSession(id){if(!id)return;const g=newGen();S.session=id;const
  S.cursor=S.bounds[0];
  S.sessBadges=badge("Session",id)+badge("Firmware",meta.fw_version||"-")+badge("Telemetry rows",t.rows)+badge("Steer events",s.rows)+badge("Video clips",v.length);
  drawAll();showVideo()}
-function setMode(m){driverDisplay(null);coopBtn(null);const g=newGen();document.body.classList.remove("stale");S.mode=m;S.playing=false;$("play").textContent="Play";$("mLive").classList.toggle("on",m==="live");$("mReplay").classList.toggle("on",m==="replay");
+function setMode(m){driverDisplay(null);coopBtn(null);nagBtns(null);const g=newGen();document.body.classList.remove("stale");S.mode=m;S.playing=false;$("play").textContent="Play";$("mLive").classList.toggle("on",m==="live");$("mReplay").classList.toggle("on",m==="replay");
  $("sess").hidden=m!=="replay";$("cancard").hidden=m!=="live";$("ctl").style.display=m==="replay"?"flex":"none";S.follow=true;S.tc=S.sc=null;S.vidx=[];
  if(m==="live"){S.liveT=[];S.liveS=[];pollLive(g)}else loadSessions(g).catch(e=>{if(!aborted(e)&&g===GEN)renderBar(null,badge("Web API",e.message,"crit"))})}
 $("mLive").onclick=()=>setMode("live");$("mReplay").onclick=()=>setMode("replay");$("sess").onchange=e=>openSession(e.target.value);

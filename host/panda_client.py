@@ -438,7 +438,8 @@ class MockPanda:
       return b"\x00"
     if req == 0xA5:
       stage, self.cfg_stage = bytes(self.cfg_stage), bytearray(self.config)
-      if not self.allow_m3_coop and stage[6]:  # stage[6] = FsdHybridConfig.enabled
+      # stage[6] = enabled, stage[88] = nag_mode: M2a images reject either being non-zero
+      if not self.allow_m3_coop and (stage[6] or stage[88]):
         return b"\x02"
       if not self.maint_unlocked:
         return b"\x01"
@@ -446,8 +447,13 @@ class MockPanda:
         cfg = protocol.CONFIG.unpack(stage)
       except ProtocolError:
         return b"\x03"
+      if cfg["nag_mode"] not in (0, 1, 2) or list(cfg["nag_reserved"]) != [0, 0, 0]:
+        return b"\x03"
       self.config, self.cfg_stage = stage, bytearray(stage)
-      self.status["flags"] = (self.status["flags"] & ~(1 << 3)) | ((1 << 3) if cfg["enabled"] else 0)
+      flags = self.status["flags"] & ~((1 << 3) | (1 << 8) | (1 << 9))
+      flags |= (1 << 3) if cfg["enabled"] else 0
+      flags |= {1: (1 << 8), 2: (1 << 9)}.get(cfg["nag_mode"], 0)
+      self.status["flags"] = flags
       return b"\x00"
     if req == 0xA8:
       self.micros = (self.micros + 1000) & 0xFFFFFFFF
@@ -587,18 +593,28 @@ def _gate(r):
   return r[0]
 
 
-def set_coop_enabled(transport, enabled):
-  """Flip FsdHybridConfig.enabled through the firmware's parked-only 0xA3 -> 0xA4 x46 -> 0xA5 path.
+def set_config_fields(transport, **updates):
+  """Update one or more FsdHybridConfig fields in a single parked-only 0xA3 -> 0xA4 x48 -> 0xA5 commit.
   Returns the gate code (0 OK, 1 LOCKED_DRIVING, 2 DISABLED_IN_ROUTE1, 3 UNKNOWN_CMD); stops at the
   first refused word. Deliberately not a PandaMonitorClient method: that client stays read-only."""
-  cfg = protocol.CONFIG.unpack(transport.control_in(0xA3, 0, 0, 64) + transport.control_in(0xA3, 1, 0, 28))
-  cfg["enabled"] = 1 if enabled else 0
+  cfg = protocol.CONFIG.unpack(transport.control_in(0xA3, 0, 0, 64) + transport.control_in(0xA3, 1, 0, 32))
+  cfg.update(updates)
   data = protocol.CONFIG.pack(cfg)
   for off in range(0, len(data), 2):
     gate = _gate(transport.control_in(0xA4, off, struct.unpack_from("<H", data, off)[0], 1))
     if gate:
       return gate
   return _gate(transport.control_in(0xA5, 0, 0, 1))
+
+
+def set_coop_enabled(transport, enabled):
+  """Flip FsdHybridConfig.enabled only (see set_config_fields)."""
+  return set_config_fields(transport, enabled=1 if enabled else 0)
+
+
+def set_nag_mode(transport, mode_int):
+  """Set FsdHybridConfig.nag_mode (0 OFF / 1 KILL / 2 SL) only (see set_config_fields)."""
+  return set_config_fields(transport, nag_mode=int(mode_int))
 
 
 # ------------------------------------------------------------------ read-only monitor client
@@ -654,7 +670,7 @@ class PandaMonitorClient:
     return protocol.STEER_EVENT.unpack(r) if r else None
 
   def read_config(self):
-    return protocol.CONFIG.unpack(self._exact(0xA3, 64, 0) + self._exact(0xA3, 28, 1))
+    return protocol.CONFIG.unpack(self._exact(0xA3, 64, 0) + self._exact(0xA3, 32, 1))
 
   def get_can_health(self, bus):
     r = self._ctl(0xC2, bus, 0, 64)

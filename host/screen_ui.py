@@ -354,6 +354,7 @@ def build_view_model(live, sys_info, brightness_pct=65, max_chart_pts=240):
 
   video_text, video_color = _video_summary(live.get("video"))
   coop = web_ui.coop_view(live)
+  nag = web_ui.nag_view(live)
   decision = web_ui.steering_view(live)
   steering_line = f"PROTO {steer_proto}   |   PEDAL {pedal_str}"
   if connected and not stale and st and "harness_status" in st and not (flags & 2):
@@ -419,6 +420,13 @@ def build_view_model(live, sys_info, brightness_pct=65, max_chart_pts=240):
     "coop_label": coop["label"],
     "coop_kind": coop["kind"],
     "coop_color": COOP_COLORS[coop["kind"]],
+    "nag_view": nag,
+    "nag_kind": nag["kind"],
+    "nag_mode": nag.get("mode"),
+    "nag_desired": nag.get("desired"),
+    "nag_actual": nag.get("actual"),
+    "nag_pending": nag["pending"],
+    "nag_locked": nag["locked"],
     "fw_ver": fw_ver,
     "hw_name": hw_name,
     "harness": harness,
@@ -489,6 +497,9 @@ def compute_layout(width, height):
   return {
     "mode_btn": (514, btn_y, 280, btn_h),  # header MODE pill, between the STATE pill and the HW text
     "driver_btn": (width - 484, 164, 296, 54),
+    # Card 3 (SYSTEM) footer: mutually exclusive nag switches (x3 = 20+600+20+816+20 = 1476)
+    "kill_nag_btn": (width - 660, 374, 300, 54),
+    "sl_nag_btn": (width - 344, 374, 300, 54),
     "page_btn": (page_x, btn_y, page_w, btn_h),
     "dim_btn": (dim_x, btn_y, dim_w, btn_h),
     "sleep_btn": (sleep_x, btn_y, sleep_w, btn_h),
@@ -508,6 +519,22 @@ def toggle_coop(data_dir, vm, log=print):
   common.write_coop_control(data_dir, not current, "screen_ui")
   log(f"screen_ui: coop desired -> {'COOP' if not current else 'PASS'}")
   return not current
+
+
+def toggle_nag(data_dir, vm, target_mode, log=print):
+  """Card 3 nag tap: mutually exclusive. If the effective desired mode already equals target_mode write
+  'off', else write target_mode. Ignored when M2a-locked or unknown. Returns the new desired mode or None."""
+  if vm["nag_kind"] == "unknown" or vm["nag_locked"]:
+    log(f"screen_ui: nag toggle ignored: {vm['nag_kind']}")
+    return None
+  rec = common.read_nag_control(data_dir)
+  current = rec["desired_nag"] if rec else vm.get("nag_mode")
+  if current is None:
+    current = vm.get("nag_actual") or "off"
+  new = "off" if current == target_mode else target_mode
+  common.write_nag_control(data_dir, new, "screen_ui")
+  log(f"screen_ui: nag desired -> {new}")
+  return new
 
 
 def hit_rect(x, y, rect, pad=0):
@@ -758,14 +785,33 @@ class RaylibDashboard:
 
     ap_short = vm["ap_state"].replace("ACTIVE_", "")
     ap_col = C_GREEN if "ACTIVE" in vm["ap_state"] else C_TEXT
-    self._text("AP", x3 + 28, ry + 78, 34, C_MUTED, self.font_bold)
-    self._text(ap_short[:13], x3 + 210, ry + 70, 44, ap_col, self.font_mono)
+    self._text("AP", x3 + 28, ry + 68, 32, C_MUTED, self.font_bold)
+    self._text(ap_short[:13], x3 + 210, ry + 62, 40, ap_col, self.font_mono)
 
-    self._text("FAULT", x3 + 28, ry + 144, 34, C_MUTED, self.font_bold)
-    self._text(vm["faults_text"][:13], x3 + 210, ry + 136, 44, vm["faults_color"], self.font_mono)
+    self._text("FAULT", x3 + 28, ry + 118, 32, C_MUTED, self.font_bold)
+    self._text(vm["faults_text"][:13], x3 + 210, ry + 112, 40, vm["faults_color"], self.font_mono)
 
-    self._text("CAN RX", x3 + 28, ry + 210, 34, C_MUTED, self.font_bold)
-    self._text(f"{vm['can_rx_total']}  ({vm['harness']})", x3 + 210, ry + 202, 42, C_TEXT, self.font_mono)
+    self._text("CAN RX", x3 + 28, ry + 168, 32, C_MUTED, self.font_bold)
+    self._text(f"{vm['can_rx_total']}  ({vm['harness']})", x3 + 210, ry + 162, 40, C_TEXT, self.font_mono)
+
+    # Card 3 footer: mutually exclusive Tesla nag switches
+    nag = vm["nag_view"]
+    def _nag_label(short, mode):
+      if vm["nag_kind"] == "unknown":
+        return f"{short} --", C_DIM
+      if vm["nag_locked"]:
+        return "M2A LOCK", C_DIM
+      if nag["pending"] and nag["desired"] == mode:
+        return f"->{short}(P)", C_AMBER
+      if nag["mode"] == mode:
+        return f"{short} ON", C_GREEN
+      return f"{short} OFF", C_BLUE
+    kx, kyy, kw, kh = self.layout["kill_nag_btn"]
+    sxx, syy, sw2, sh2 = self.layout["sl_nag_btn"]
+    k_lbl, k_col = _nag_label("KILL", "kill")
+    s_lbl, s_col = _nag_label("SL", "sl")
+    self._pill(k_lbl, kx + ox, kyy + oy, kw, kh, k_col, C_CARD_ALT, size=30)
+    self._pill(s_lbl, sxx + ox, syy + oy, sw2, sh2, s_col, C_CARD_ALT, size=30)
 
     # ---- Row 2: Dual Side-by-Side (default) or Full-Width Live Curve Charts (y=456..966, h=510)
     s = vm["series"]
@@ -906,6 +952,16 @@ def run_screen_ui(data_dir, drm_sock=DRM_SOCK_PATH, drm_device=DRM_DEVICE_PATH, 
             common.atomic_write_json(Path(data_dir) / common.DRIVER_VIEW_FILE, not common.driver_view_enabled(data_dir))
           except OSError as e:
             log(f"screen_ui: driver view preference failed: {e}")
+        elif hit_rect(tx, ty, dash.layout["kill_nag_btn"], pad=6):
+          try:
+            toggle_nag(data_dir, build_view_model(live, sys_info), "kill", log)
+          except OSError as e:
+            log(f"screen_ui: nag toggle failed: {e}")
+        elif hit_rect(tx, ty, dash.layout["sl_nag_btn"], pad=6):
+          try:
+            toggle_nag(data_dir, build_view_model(live, sys_info), "sl", log)
+          except OSError as e:
+            log(f"screen_ui: nag toggle failed: {e}")
         elif hit_rect(tx, ty, dash.layout["page_btn"], pad=16):
           page = (page + 1) % 3
           mode_name = ("BOTH", "STEER", "SPEED")[page]

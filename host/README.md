@@ -191,3 +191,18 @@ HANDS is the EPAS level. DAS shows the raw reminder state and its label. LAST CO
 is the latest observed transition out of active/returning on this connection, not a diagnosis
 of why the vehicle ended FSD. Missing or expired signals display as unknown. Bus 1 / 3FD
 reports only recent frame activity. DMS remains unknown without a verified camera status.
+
+## Tesla hands-on nag switches (KillNag / SLNag)
+
+Two mutually exclusive switches select the Panda-side Tesla hands-on nag mode: **KillNag** and
+**SLNag** (both off = stock behaviour). Tap `KILL …` / `SL …` on the C3 SYSTEM card, or the
+**KillNag** / **SLNag** buttons in Live mode. Both write `nag_control.json` (`off` / `kill` / `sl`);
+POST `{"mode":"off"|"kill"|"sl"}` to `/api/nag` (same JSON content-type guard as `/api/coop`). Read
+`nag_view` in `GET /api/live`.
+
+Like `coop_control`, `monitor_daemon` applies the desired mode only while the Panda reports
+`MAINT_UNLOCKED` (parked), through the parked-only `0xA3`/`0xA4`/`0xA5` config commit; a coop and a
+nag change that land together are sent in a single commit. All nag logic runs on the Panda MCU: the
+switch never writes CAN itself. M2a pass-through images reject any non-`off` mode (`M2A LOCK`). The
+firmware only rewrites the forwarded Bus 0 → Bus 2 copy of `0x370`; it never touches Bus 1 and never
+sends `TeslaDisableDriverMonitoring`.

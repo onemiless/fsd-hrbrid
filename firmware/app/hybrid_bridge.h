@@ -118,6 +118,8 @@
 #define FSD_FW_FLAG_HOST_PING         (1U << 5)
 #define FSD_FW_FLAG_TELEM_STAGED      (1U << 6)
 #define FSD_FW_FLAG_RELAY_MALFUNCTION (1U << 7) /* Detected at least once since boot */
+#define FSD_FW_FLAG_NAG_KILL          (1U << 8) /* cfg.nag_mode == FSD_NAG_MODE_KILL */
+#define FSD_FW_FLAG_NAG_SL            (1U << 9) /* cfg.nag_mode == FSD_NAG_MODE_SL */
 
 #define FSD_FW_STATIC_ASSERT(cond, name) typedef char fsd_fw_assert_##name[(cond) ? 1 : -1]
 
@@ -166,6 +168,7 @@ FSD_FW_STATIC_ASSERT(sizeof(FsdFwStatusV1) == 64U, status_is_64_bytes);
 FSD_FW_STATIC_ASSERT(sizeof(FsdTelemetryV1) == 92U, telemetry_is_92_bytes);
 FSD_FW_STATIC_ASSERT(sizeof(FsdSteerEventV1) == 36U, steer_event_is_36_bytes);
 FSD_FW_STATIC_ASSERT((sizeof(FsdHybridConfig) % 2U) == 0U, config_is_word_aligned);
+FSD_FW_STATIC_ASSERT(sizeof(FsdHybridConfig) == 96U, config_is_96_bytes);
 
 typedef struct {
   FsdHybridContext ctx;
@@ -476,6 +479,8 @@ static inline FsdFwStatusV1 fsd_fw_build_status(FsdFw *fw, uint32_t now_us) {
     flags |= FSD_FW_FLAG_TELEM_STAGED;
   }
   if (fw->relay_malfunction_cnt > 0U)             { flags |= FSD_FW_FLAG_RELAY_MALFUNCTION; }
+  if (fw->ctx.cfg.nag_mode == (uint8_t)FSD_NAG_MODE_KILL) { flags |= FSD_FW_FLAG_NAG_KILL; }
+  if (fw->ctx.cfg.nag_mode == (uint8_t)FSD_NAG_MODE_SL)   { flags |= FSD_FW_FLAG_NAG_SL; }
 
   FsdFwStatusV1 st;
   memset(&st, 0, sizeof(st));
@@ -585,7 +590,8 @@ static inline uint32_t fsd_fw_on_host_control(FsdFw *fw, uint8_t transport, uint
     }
 
     case FSD_REQ_CONFIG_COMMIT:
-      if (!fw->allow_m3_coop && (fw->cfg_stage.enabled != 0U)) {
+      if (!fw->allow_m3_coop && ((fw->cfg_stage.enabled != 0U) ||
+                                (fw->cfg_stage.nag_mode != (uint8_t)FSD_NAG_MODE_OFF))) {
         n = fsd_fw_reject(fw, request, resp); /* M2a pass-through lock, even when parked */
       } else {
         n = fsd_fw_gate_reply(fsd_hybrid_update_config_from_host(ctx, &fw->cfg_stage, now_us), resp);

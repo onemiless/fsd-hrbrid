@@ -6,8 +6,15 @@
 #include <stdint.h>
 
 #define FSD_CONFIG_MAGIC 0x46534448U /* "FSDH" */
-#define FSD_CONFIG_VERSION 1U
+#define FSD_CONFIG_VERSION 2U
 #define FSD_OVERRIDE_CAP_POINTS 5U
+
+/* Panda-side Tesla hands-on nag mode (see core/tesla_nag.h). Mutually exclusive. */
+typedef enum {
+  FSD_NAG_MODE_OFF = 0U,
+  FSD_NAG_MODE_KILL = 1U,
+  FSD_NAG_MODE_SL = 2U
+} FsdNagMode;
 
 typedef enum {
   FSD_PROTO_OVERRIDE_AUTO = 0U,
@@ -38,6 +45,9 @@ typedef struct {
 
   uint32_t max_intervention_ms;   /* Safety cap on continuous intervention before forced ramp-back */
   uint32_t arming_healthy_ms;     /* Required healthy RX duration before opening relay */
+
+  uint8_t nag_mode;               /* FsdNagMode: OFF / KILL / SL (host-synced, parked only) */
+  uint8_t nag_reserved[3];        /* Must be zero; keeps the struct 4-byte aligned at 96 B */
 
   uint32_t crc32;                 /* IEEE 802.3 CRC32 over all preceding bytes */
 } FsdHybridConfig;
@@ -86,6 +96,8 @@ static inline FsdHybridConfig fsd_config_default_m3(void) {
     .override_cap_deg = {15.0f, 12.0f, 8.0f, 5.0f, 4.0f},
     .max_intervention_ms = 10000U,
     .arming_healthy_ms = 500U,
+    .nag_mode = FSD_NAG_MODE_OFF,
+    .nag_reserved = {0U, 0U, 0U},
     .crc32 = 0U,
   };
   fsd_config_seal(&cfg);
@@ -112,6 +124,14 @@ static inline bool fsd_config_validate(const FsdHybridConfig *cfg) {
   }
   if ((cfg->enabled > 1U) || (cfg->force_steering_proto > FSD_PROTO_OVERRIDE_THREE_BIT)) {
     return false;
+  }
+  if (cfg->nag_mode > (uint8_t)FSD_NAG_MODE_SL) {
+    return false;
+  }
+  for (uint32_t i = 0U; i < 3U; i++) {
+    if (cfg->nag_reserved[i] != 0U) {
+      return false;
+    }
   }
   /* Reject NaN/Inf before any range comparison (NaN fails every comparison silently) */
   const float scalars[] = {cfg->deadzone_nm, cfg->coop_max_torque_nm, cfg->disengage_torque_nm,

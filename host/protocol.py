@@ -87,13 +87,15 @@ STEER_EVENT_FIELDS = (
 STEER_EVENT = Record("FsdSteerEventV1", "<HBBIIBBbBBBH5hHI", _f(*STEER_EVENT_FIELDS),
                      magic=0x4653, version=1, size=36)
 
-CONFIG = Record("FsdHybridConfig", "<IHBB8f5f5fIII",
+CONFIG = Record("FsdHybridConfig", "<IHBB8f5f5fII4BI",
                 _f("magic", "version", "enabled", "force_steering_proto", "deadzone_nm", "coop_max_torque_nm",
                    "disengage_torque_nm", "coop_max_lat_accel_mps2", "slew_gain_away_deg_s_nm",
                    "slew_gain_center_deg_s_nm", "min_return_rate_deg_s", "return_snap_deg")
                 + [("override_cap_speeds_mps", 5), ("override_cap_deg", 5)]
-                + _f("max_intervention_ms", "arming_healthy_ms", "crc32"),
-                magic=0x46534448, version=1, size=92)
+                + _f("max_intervention_ms", "arming_healthy_ms")
+                + [("nag_mode", 1), ("nag_reserved", 3)]
+                + _f("crc32"),
+                magic=0x46534448, version=2, size=96)
 
 # Panda can_health_t (firmware/bsp/health.h, packed, 64 B), reply of 0xC2
 CAN_HEALTH = struct.Struct("<BIBBBBBBBBIIIIIIIHHBBBIIII")
@@ -198,7 +200,9 @@ HARNESS_NAMES = {0: "NC", 1: "NORMAL", 2: "FLIPPED"}
 FAULT_BIT_NAMES = {0: "RX_INVALID", 1: "RX_TIMEOUT", 2: "SPEED_MISMATCH", 3: "OEM_AP_FAULT", 4: "EPAS_FAULT",
                    5: "LIMITER_VIOLATION", 6: "RELAY_MALFUNCTION", 7: "INVALID_CONFIG", 8: "FWD_TX_FAILURE"}
 STATUS_FLAG_NAMES = {0: "RELAY_ENGAGED", 1: "HARNESS_READY", 2: "IGNITION_DRIVE", 3: "COOP_ENABLED",
-                     4: "MAINT_UNLOCKED", 5: "HOST_PING", 6: "TELEM_STAGED", 7: "RELAY_MALFUNCTION_SEEN"}
+                     4: "MAINT_UNLOCKED", 5: "HOST_PING", 6: "TELEM_STAGED", 7: "RELAY_MALFUNCTION_SEEN",
+                     8: "NAG_KILL", 9: "NAG_SL"}
+NAG_MODE_NAMES = {0: "OFF", 1: "KILL_NAG", 2: "SL_NAG"}
 TFLAG_NAMES = {0: "RELAY_INTERCEPT", 1: "IGNITION_DRIVE", 2: "BRAKE_PRESSED", 3: "GAS_PRESSED", 4: "STANDSTILL",
                5: "AEB_ACTIVE", 6: "STOCK_PARKING", 7: "COOP_ENABLED", 8: "MAINT_UNLOCKED", 9: "MODIFIED_0X488"}
 GEAR_NAMES = {0: "INVALID", 1: "P", 2: "R", 3: "N", 4: "D", 7: "SNA"}
@@ -212,7 +216,7 @@ ENUMS = {
   "steer_ctrl_type": STEER_CTRL_NAMES, "ctrl_type": STEER_CTRL_NAMES, "hw_type": HW_TYPE_NAMES,
   "harness_status": HARNESS_NAMES, "gear": GEAR_NAMES, "das_autopilot_state": AP_STATE_NAMES,
   "epas_eac_status": EAC_STATUS_NAMES, "fault_bits": FAULT_BIT_NAMES, "status_flags": STATUS_FLAG_NAMES,
-  "tflags": TFLAG_NAMES,
+  "tflags": TFLAG_NAMES, "nag_mode": NAG_MODE_NAMES,
 }
 
 

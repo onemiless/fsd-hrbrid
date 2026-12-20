@@ -49,6 +49,9 @@ MAX_CAN_ADDRS = 256
 DRIVER_SOURCES = {(0, 0x370): "epas", (2, 0x39B): "das", (1, 0x3FD): "bus1_3fd"}
 FLAG_COOP_ENABLED = 1 << 3
 FLAG_MAINT_UNLOCKED = 1 << 4
+FLAG_NAG_KILL = 1 << 8
+FLAG_NAG_SL = 1 << 9
+NAG_MODE_INT = {"off": 0, "kill": 1, "sl": 2}
 
 
 def coop_idle(rec=None):
@@ -56,6 +59,21 @@ def coop_idle(rec=None):
   return {"desired": rec.get("desired_coop"), "actual": None, "pending": False, "maint_unlocked": None,
           "last_gate": None, "last_gate_name": None, "updated_wall_s": rec.get("updated_wall_s"),
           "source": rec.get("source")}
+
+
+def nag_idle(rec=None):
+  rec = rec or {}
+  return {"desired": rec.get("desired_nag"), "actual": None, "pending": False, "maint_unlocked": None,
+          "last_gate": None, "last_gate_name": None, "updated_wall_s": rec.get("updated_wall_s"),
+          "source": rec.get("source")}
+
+
+def nag_actual(flags):
+  if flags & FLAG_NAG_KILL:
+    return "kill"
+  if flags & FLAG_NAG_SL:
+    return "sl"
+  return "off"
 
 
 def clock():
@@ -154,6 +172,7 @@ class LiveState:
     self.can = {}       # (bus, addr) -> [count, last_mono_ns, data_hex, hz]
     self.can_total = [0, 0, 0]
     self.coop_control = coop_idle()
+    self.nag_control = nag_idle()
     self.driver_seen = {}
     self.last_coop_exit = None
 
@@ -192,6 +211,9 @@ class LiveState:
     cc = self.coop_control
     self.coop_control = coop_idle({"desired_coop": cc["desired"], "updated_wall_s": cc["updated_wall_s"],
                                    "source": cc["source"]})
+    nc = self.nag_control
+    self.nag_control = nag_idle({"desired_nag": nc["desired"], "updated_wall_s": nc["updated_wall_s"],
+                                 "source": nc["source"]})
 
   def snapshot(self, telem_n=None, steer_n=None):
     with self.lock:
@@ -207,7 +229,7 @@ class LiveState:
               "disconnected_at_mono_ns": self.disconnected_at_mono_ns, "mono_ns": mono, "wall_ns": wall,
               "snapshot_mono_ns": mono, "snapshot_wall_s": wall / 1e9,
               "driver_seen": dict(self.driver_seen), "last_coop_exit": self.last_coop_exit,
-              "coop_control": dict(self.coop_control)}
+              "coop_control": dict(self.coop_control), "nag_control": dict(self.nag_control)}
 
 
 class MonitorDaemon:
@@ -228,6 +250,7 @@ class MonitorDaemon:
     self.next = {}
     self.bad_records = 0
     self.coop_latched = None  # (request key, gate) the firmware refused for good on this link
+    self.nag_latched = None   # same, for nag_control
 
   # ---- connection
   def connect(self):
@@ -252,6 +275,7 @@ class MonitorDaemon:
     self.next = {"quota": now[0] / 1e9 + QUOTA_PERIOD_S}  # connect() just checked it
     self.bad_records = 0
     self.coop_latched = None
+    self.nag_latched = None
     self.log(f"monitor: connected {info} session={self.live.session}")
 
   def disconnect(self):
@@ -383,9 +407,14 @@ class MonitorDaemon:
           except protocol.ProtocolError:
             self._record_error()
             health.append(None)
-        st = self._sync_coop(c, st)
+        st = self._sync_config(c, st)
         t = self.clock()
         with live.lock:
+          prev = live.status
+          if prev and prev.get("state") in (3, 4) and st.get("state") in (0, 5):
+            # Fault / bypass exit with no steer event emitted: still record why coop dropped.
+            faults = st.get("faults") or []
+            live.last_coop_exit = {"mono_ns": t[0], "reason": faults[0] if faults else "BYPASS"}
           live.status = dict(st, mono_ns=t[0], wall_ns=t[1])
           live.can_health = health
         self._session_call(self.session and self.session.add_status, t, dict(st, can_health=health))
@@ -407,41 +436,75 @@ class MonitorDaemon:
         with live.lock:
           live.session = None
 
-  def _sync_coop(self, c, st):
-    """Push coop_control.json's desired mode to the Panda, only while it reports MAINT_UNLOCKED (parked):
-    while driving nothing is sent, so the firmware's host_rejected_cnt never counts this loop. Returns
+  def _sync_config(self, c, st):
+    """Push coop_control.json + nag_control.json desired modes to the Panda, only while it reports
+    MAINT_UNLOCKED (parked). Both changing fields go in a single 0xA4/0xA5 commit (no double write);
+    while driving nothing is sent, so the firmware's host_rejected_cnt never counts this loop. A gate
+    of 2/3 (M2a image / bad config) latches per request key so it is not retried on this link. Returns
     the status to publish (re-read after a successful commit)."""
-    rec = common.read_coop_control(self.data_dir)
-    cc = coop_idle(rec)
-    desired = cc["desired"]
-    cc["actual"] = bool(st["flags"] & FLAG_COOP_ENABLED)
-    cc["maint_unlocked"] = bool(st["flags"] & FLAG_MAINT_UNLOCKED)
-    if desired is not None and desired != cc["actual"]:
-      key = (desired, cc["updated_wall_s"])
-      gate = 1  # LOCKED_DRIVING: wait for Park without touching the gate
-      if self.coop_latched is not None and self.coop_latched[0] == key:
-        gate = self.coop_latched[1]
-      elif cc["maint_unlocked"]:
+    cc = coop_idle(common.read_coop_control(self.data_dir))
+    nc = nag_idle(common.read_nag_control(self.data_dir))
+
+    def refresh(status):
+      cc["actual"] = bool(status["flags"] & FLAG_COOP_ENABLED)
+      nc["actual"] = nag_actual(status["flags"])
+      cc["maint_unlocked"] = nc["maint_unlocked"] = bool(status["flags"] & FLAG_MAINT_UNLOCKED)
+    refresh(st)
+
+    coop_change = cc["desired"] is not None and cc["desired"] != cc["actual"]
+    nag_change = nc["desired"] is not None and nc["desired"] != nc["actual"]
+    if coop_change or nag_change:
+      coop_key = (cc["desired"], cc["updated_wall_s"])
+      nag_key = (nc["desired"], nc["updated_wall_s"])
+      coop_gate = nag_gate = 1  # LOCKED_DRIVING until the firmware reports parked
+      coop_latched = coop_change and self.coop_latched is not None and self.coop_latched[0] == coop_key
+      nag_latched = nag_change and self.nag_latched is not None and self.nag_latched[0] == nag_key
+      if coop_latched:
+        coop_gate = self.coop_latched[1]
+      if nag_latched:
+        nag_gate = self.nag_latched[1]
+
+      updates = {}
+      if coop_change and not coop_latched:
+        updates["enabled"] = 1 if cc["desired"] else 0
+      if nag_change and not nag_latched:
+        updates["nag_mode"] = NAG_MODE_INT[nc["desired"]]
+
+      if updates and cc["maint_unlocked"]:
         try:
-          gate = pc.set_coop_enabled(c._t, desired)
+          gate = pc.set_config_fields(c._t, **updates)
         except protocol.ProtocolError:
           self._record_error()
           gate = None
-        self.log(f"monitor: coop -> {'ON' if desired else 'OFF'}: gate {gate}")
+        self.log(f"monitor: config {updates}: gate {gate}")
+        if "enabled" in updates:
+          coop_gate = gate
+        if "nag_mode" in updates:
+          nag_gate = gate
         if gate == 0:
           try:
             st = protocol.describe_status(c.get_status())
           except protocol.ProtocolError:
             self._record_error()
-          cc["actual"] = bool(st["flags"] & FLAG_COOP_ENABLED)
-          cc["maint_unlocked"] = bool(st["flags"] & FLAG_MAINT_UNLOCKED)
-        elif gate in (2, 3):  # permanent for this request (M2a image / bad config): no retry loop
-          self.coop_latched = (key, gate)
-      cc["last_gate"] = gate
-      cc["last_gate_name"] = protocol.GATE_NAMES.get(gate) if gate is not None else None
-      cc["pending"] = desired != cc["actual"]
+          refresh(st)
+        elif gate in (2, 3):  # permanent for this request: no retry loop
+          if "enabled" in updates:
+            self.coop_latched = (coop_key, gate)
+          if "nag_mode" in updates:
+            self.nag_latched = (nag_key, gate)
+
+      if coop_change:
+        cc["last_gate"] = coop_gate
+        cc["last_gate_name"] = protocol.GATE_NAMES.get(coop_gate) if coop_gate is not None else None
+        cc["pending"] = cc["desired"] != cc["actual"]
+      if nag_change:
+        nc["last_gate"] = nag_gate
+        nc["last_gate_name"] = protocol.GATE_NAMES.get(nag_gate) if nag_gate is not None else None
+        nc["pending"] = nc["desired"] != nc["actual"]
+
     with self.live.lock:
       self.live.coop_control = cc
+      self.live.nag_control = nc
     return st
 
   def write_live(self):

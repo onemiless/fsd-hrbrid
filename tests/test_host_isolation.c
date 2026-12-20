@@ -224,6 +224,39 @@ static void test_steer_event_ring_per_0x488(void) {
   ASSERT_EQ(popped, (int)(FSD_STEER_EVT_RING_CAP - 1U));
 }
 
+/* The nag only rewrites the forwarded Bus 0 -> Bus 2 copy of 0x370; the real frame to safety is untouched. */
+static void test_forwarded_0x370_nag_rewrite(void) {
+  FsdHybridConfig cfg = fsd_config_default_m3();
+  cfg.nag_mode = FSD_NAG_MODE_KILL;
+  fsd_config_seal(&cfg);
+  FsdHybridContext ctx;
+  TestBusSim sim = {0};
+  fsd_hybrid_init(&ctx, &cfg);
+  sim_arm_to_passthrough_at_speed(&ctx, &sim, 20.0f);
+  sim_feed_healthy_cycle(&ctx, &sim, 20.0f, 0.0f, 0.0f, 0U, FSD_EAC_ACTIVE,
+                         FSD_AP_ACTIVE_FSD, 2U, 0U, 0U, FSD_GEAR_D, 1U, 0.0f, FSD_STEER_CTRL_FSD, true, NULL, NULL);
+  ASSERT_EQ(ctx.state, HYBRID_STATE_PASSTHROUGH);
+
+  /* DAS requires hands (request 3 = VISUAL), fresh and AP active */
+  fsd_tesla_nag_on_das(&ctx.nag, FSD_AP_ACTIVE_FSD, 3U, sim.now_us);
+
+  /* Forwarded Bus 0 -> Bus 2 copy of a real 0x370 (zero driver torque, hands off) is rewritten */
+  FsdCanPacket p = make_0x370(0.0f, 0.0f, 0U, FSD_EAC_ACTIVE, 0U, false, true, 2U, sim.now_us + 100U);
+  const int dest = fsd_hybrid_process_rx_and_fwd(&ctx, &p);
+  ASSERT_EQ(dest, FSD_BUS_AP_PARTY);
+  ASSERT_EQ((p.data[4] >> 6U) & 0x03U, 1U);           /* handsOnLevel forced to 1 */
+  ASSERT_TRUE(fsd_tesla_verify_checksum(&p));
+  ASSERT_NEAR(ctx.last_epas.torque_nm, 0.0f, 0.001f); /* real 0x370 fed to safety is untouched */
+
+  /* With nag OFF the forwarded 0x370 is byte-identical to the OEM frame */
+  ctx.cfg.nag_mode = FSD_NAG_MODE_OFF;
+  fsd_tesla_nag_on_das(&ctx.nag, FSD_AP_ACTIVE_FSD, 3U, sim.now_us);
+  FsdCanPacket q = make_0x370(0.0f, 0.0f, 0U, FSD_EAC_ACTIVE, 0U, false, true, 3U, sim.now_us + 200U);
+  const FsdCanPacket qbefore = q;
+  (void)fsd_hybrid_process_rx_and_fwd(&ctx, &q);
+  ASSERT_EQ(memcmp(&qbefore, &q, sizeof(q)), 0);
+}
+
 int main(void) {
   test_driving_read_only_host_lock();
   test_parked_maintenance_unlock_and_config_update();
@@ -231,6 +264,7 @@ int main(void) {
   test_boot_and_ignition_loss_maintenance_fail_closed();
   test_maintenance_evidence_cannot_revive_after_uint32_wrap();
   test_steer_event_ring_per_0x488();
+  test_forwarded_0x370_nag_rewrite();
   printf("test_host_isolation: PASS\n");
   return 0;
 }
