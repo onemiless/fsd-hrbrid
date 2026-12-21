@@ -602,8 +602,9 @@ class RaylibDashboard:
     self.rl = rl
     self.layout = compute_layout(width, height)
     points = sorted(set(range(32, 127)) | {ord(c) for c in Path(__file__).read_text(encoding="utf-8") if ord(c) > 126})
+    glyphs = rl.ffi.new("int[]", points)
     self.font = rl.load_font_ex(str(Path(__file__).with_name("Dashboard.ttf")), 90,
-                                rl.ffi.new("int[]", points), len(points))
+                                rl.ffi.addressof(glyphs, 0), len(points))
     rl.set_texture_filter(self.font.texture, 1)
     self.ox = self.oy = 0
 
