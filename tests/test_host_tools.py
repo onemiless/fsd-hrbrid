@@ -1423,22 +1423,35 @@ class TestScreenUi(unittest.TestCase):
       (bl / "max_brightness").write_text("1000\n")
       (bl / "brightness").write_text("650\n")
       (bl / "bl_power").write_text("0\n")
-      pwr = su.ScreenPowerController(backlight_dir=bl)
+      pwr = su.ScreenPowerController(td, backlight_dir=bl)
       self.assertEqual(pwr.apply_awake(), 65)
       self.assertEqual((bl / "brightness").read_text().strip(), "650")
       self.assertEqual((bl / "bl_power").read_text().strip(), "0")
       self.assertEqual(pwr.cycle_dim(), 25)
       self.assertEqual((bl / "brightness").read_text().strip(), "250")
+      pwr = su.ScreenPowerController(td, backlight_dir=bl)
+      self.assertEqual(pwr.apply_awake(), 25)
       self.assertEqual(pwr.cycle_dim(), 8)
       self.assertEqual((bl / "brightness").read_text().strip(), "80")
       self.assertEqual(pwr.sleep(), 0)
       self.assertTrue(pwr.sleeping)
       self.assertEqual((bl / "brightness").read_text().strip(), "0")
       self.assertEqual((bl / "bl_power").read_text().strip(), "4")
+      self.assertEqual(su.ScreenPowerController(td, backlight_dir=bl).brightness_pct, 8)
       self.assertEqual(pwr.wake(), 8)
       self.assertFalse(pwr.sleeping)
       self.assertEqual((bl / "brightness").read_text().strip(), "80")
       self.assertEqual((bl / "bl_power").read_text().strip(), "0")
+
+  def test_restore_backlight_after_boot(self):
+    with tempfile.TemporaryDirectory() as td:
+      bl = Path(td)
+      (bl / "max_brightness").write_text("1023")
+      for pct, expected in ((25, 256), (8, 82), (65, 665), (0, 665), ("invalid", 665)):
+        common.atomic_write_json(bl / "screen_brightness.json", pct)
+        (bl / "brightness").write_text("0")
+        su.ScreenPowerController(td, backlight_dir=bl).apply_awake()
+        self.assertEqual(int((bl / "brightness").read_text()), expected)
 
   def test_view_model_states_and_staleness(self):
     live = {

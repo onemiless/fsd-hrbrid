@@ -142,10 +142,12 @@ def open_drm_fd(sock_path=DRM_SOCK_PATH, drm_device=DRM_DEVICE_PATH, timeout_s=1
 class ScreenPowerController:
   """Controls Comma 3 panel backlight brightness and sleep/wake via sysfs."""
 
-  def __init__(self, backlight_dir=BACKLIGHT_DIR, levels_pct=DIM_LEVELS_PCT):
+  def __init__(self, data_dir, backlight_dir=BACKLIGHT_DIR, levels_pct=DIM_LEVELS_PCT):
     self.dir = Path(backlight_dir)
     self.levels_pct = tuple(levels_pct)
-    self.level_idx = 0
+    self.preference = Path(data_dir) / "screen_brightness.json"
+    saved = common.read_json(self.preference)
+    self.level_idx = self.levels_pct.index(saved) if saved in self.levels_pct else 0
     self.sleeping = False
     self.max_brightness = self._read_int("max_brightness", 1023)
 
@@ -178,7 +180,9 @@ class ScreenPowerController:
     if self.sleeping:
       return self.apply_awake()
     self.level_idx = (self.level_idx + 1) % len(self.levels_pct)
-    return self.apply_awake()
+    pct = self.apply_awake()
+    common.atomic_write_json(self.preference, pct)
+    return pct
 
   def sleep(self):
     self.sleeping = True
@@ -538,7 +542,7 @@ def pixel_shift_offset(now_mono_s, period_s=60.0, radius_px=6):
 # ------------------------------------------------------------------ raylib renderer (Comma 3 OLED)
 
 
-MINT = (102, 234, 201, 255)
+ACCENT = (164, 204, 255, 255)
 PANEL = (23, 30, 36, 255)
 LINE = (44, 53, 60, 255)
 INK = (10, 16, 19, 255)
@@ -591,8 +595,8 @@ def status_copy(v):
   return {
     "BOOT_BYPASS": ("启动旁路", "正在等待车辆信号", C_AMBER),
     "ARMING_WAIT": ("准备中", "正在确认车辆信号", C_AMBER),
-    "PASSTHROUGH": ("正常转发", "原车转向指令正在转发", MINT),
-    "COOP_ACTIVE": ("协同转向中", "请保持对车辆的控制", MINT),
+    "PASSTHROUGH": ("正常转发", "原车转向指令正在转发", ACCENT),
+    "COOP_ACTIVE": ("协同转向中", "请保持对车辆的控制", ACCENT),
     "COOP_RETURNING": ("转向回交中", "正在恢复原车转向指令", C_AMBER),
   }.get(state, ("状态未知", "请检查控制器数据", C_AMBER))
 
@@ -632,7 +636,7 @@ class RaylibDashboard:
 
   def button(self, key, title, active=False, disabled=False, subtitle=None):
     x, y, w, h = self.layout[key]
-    self.box((x, y, w, h), (LINE if disabled else MINT) if active else PANEL, 0.44)
+    self.box((x, y, w, h), (LINE if disabled else ACCENT) if active else PANEL, 0.44)
     color = C_MUTED if disabled else INK if active else C_TEXT
     self.label(title, x+w/2, y+h/2 - (24 if subtitle else 0), 56, color, .5, w-32)
     if subtitle:
@@ -652,7 +656,7 @@ class RaylibDashboard:
     self.label("系统状态", 1030, 321, 54, C_MUTED)
     self.label(title, 1020, 458, 124, color, limit=1020)
     self.label(detail, 1030, 583, 57, C_TEXT, limit=1010)
-    self.label("查看排错  ›" if v["fault_mask"] else "查看详情  ›", 1030, 699, 51, MINT)
+    self.label("查看排错  ›" if v["fault_mask"] else "查看详情  ›", 1030, 699, 51, ACCENT)
     self.line(1030, 794, 2050, 794)
     for i, (name, value) in enumerate((("协同转向", v["coop_text"]), ("握持提醒模式", MODES[v["nag_actual"]]))):
       x = 1030+i*525
@@ -677,7 +681,7 @@ class RaylibDashboard:
       unknown = key == "mode_btn" and v["coop_kind"] == "unknown"
       self.box((x,y,w,h), PANEL, .5)
       self.label("未知" if unknown else "开启" if on else "关闭", x+40, y+h/2, 52, C_MUTED if locked else C_TEXT)
-      self.box((x+185,y+28,143,80), C_DIM if locked or not on else MINT, 1)
+      self.box((x+185,y+28,143,80), C_DIM if locked or not on else ACCENT, 1)
       self.rl.draw_circle(x+self.ox+(288 if on and not unknown else 225), y+self.oy+68, 31,
                           self.rl.Color(*(INK if on and not locked else C_TEXT)))
     if v["coop_kind"] == "pending":
@@ -734,7 +738,7 @@ class RaylibDashboard:
       lo, hi = min(values), max(values)
       for j, (name,key) in enumerate(traces):
         data = v["series"][key]
-        color = (MINT,C_AMBER,C_BLUE)[j]
+        color = (ACCENT,C_AMBER,C_PURPLE)[j]
         unit = "°" if i == 0 else " km/h"
         self.label(f"{name}  {data[-1]:.1f}{unit}",110+j*650,top,50,color)
         def point(k):
@@ -812,7 +816,7 @@ def run_screen_ui(data_dir, drm_sock=DRM_SOCK_PATH, drm_device=DRM_DEVICE_PATH, 
   os.environ["DRM_FD"] = str(drm_fd)
   log(f"screen_ui: acquired DRM_FD={drm_fd} from {drm_src}")
 
-  power = ScreenPowerController()
+  power = ScreenPowerController(data_dir)
   dash = None
   try:
     if hasattr(rl, "set_trace_log_level"):
@@ -856,7 +860,10 @@ def run_screen_ui(data_dir, drm_sock=DRM_SOCK_PATH, drm_device=DRM_DEVICE_PATH, 
           elif action == "page_btn":
             page = 3 if page == 2 else 2
           elif action == "dim_btn":
-            power.cycle_dim()
+            try:
+              power.cycle_dim()
+            except OSError as e:
+              log(f"screen_ui: brightness changed but could not be saved: {e}")
           elif action == "sleep_btn":
             power.sleep()
             rl.set_target_fps(4)
@@ -888,6 +895,9 @@ def run_screen_ui(data_dir, drm_sock=DRM_SOCK_PATH, drm_device=DRM_DEVICE_PATH, 
 
       vm = build_view_model(live, sys_info, brightness_pct=power.brightness_pct)
       dash.render(vm, shift_xy=pixel_shift_offset(now), tick=tick // max(1, int(fps // 2)), page=page)
+      if tick == 0:
+        # The first DRM modeset can reset the panel backlight.
+        power.apply_awake()
       tick += 1
   finally:
     if dash is not None:
