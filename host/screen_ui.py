@@ -416,6 +416,7 @@ def build_view_model(live, sys_info, brightness_pct=65, max_chart_pts=240):
     "assist": live.get("assist", {}) if online else {},
     "assist_desired": live.get("assist_desired"),
     "assist_flags": flags if online else 0,
+    "assist_limit": last.get("fused_speed_limit_kph") if 0 <= sample_age <= 500_000_000 else None,
     "assist_editable": online and (st.get("harness_status") == 0 or bool(flags & (1 << 4))),
     "online": online, "buses": buses, "reasons": reasons,
     "vehicle": online and harness != "NC" and "v_ego_mps" in last and 0 <= sample_age <= 500_000_000,
@@ -665,6 +666,36 @@ def assist_change(v, action, limit=0, offset=0, original=None):
   return dict(cfg, **{field: value}) if value != cfg[field] else None
 
 
+def assist_reason(v, key):
+  actual = v["assist"].get("actual")
+  if not actual:
+    return "等待设备回读"
+  if actual[key] != v["assist_desired"][key]:
+    if actual[key]:
+      return "实际已开启，等待关闭"
+    return "实际已关闭，等待同步" if v["assist_editable"] else "实际已关闭，停车后同步"
+  if not actual[key]:
+    return "已关闭，点击开启" if v["assist_editable"] else "已关闭，停车后可开启"
+  flags = v["assist_flags"]
+  if flags & (1 << 12) or v["buses"][1][-1] == "异常":
+    return "CAN 1 异常"
+  if not flags & (1 << 11):
+    return "等待 CAN 1 就绪"
+  if key == "ambient":
+    return "盲区提醒已开启"
+  if not actual["offsets"]:
+    return "尚未设置限速规则"
+  if v["vehicle"] and v["ap_state"].startswith("ACTIVE_"):
+    return "原车 AP / FSD 工作中，调速暂停"
+  if flags & (1 << 13):
+    return "调速暂停，等待退出巡航"
+  if not v["assist_limit"]:
+    return "等待融合限速"
+  if str(v["assist_limit"]) not in actual["offsets"]:
+    return f"限速 {v['assist_limit']} 未设规则"
+  return "已匹配规则，仅限公制巡航"
+
+
 def status_copy(v):
   state = v["state_name"]
   if state == "STALE":
@@ -701,6 +732,7 @@ class RaylibDashboard:
     self.original = None
     self.limit = 30
     self.offset = 0
+    self.cancel_key = None
     self.assist_write_error = False
 
   def unload(self):
@@ -803,14 +835,9 @@ class RaylibDashboard:
            "设备数据不可用" if not v["online"] else
            "需要 m3.3.0 或更新固件" if not sync.get("supported") else
            "等待同步" if sync.get("pending") or actual != cfg else "已同步")
-    flags = v["assist_flags"]
-    if msg == "已同步" and (actual["ambient"] or actual["auto_speed"]):
-      if flags & (1 << 12):
-        msg = "CAN 1 异常"
-      elif not flags & (1 << 11):
-        msg = "已同步，等待 CAN 1"
-      elif flags & (1 << 13):
-        msg = "调速暂停"
+    if self.cancel_key and (time.monotonic() >= self.cancel_until or not actual or
+                            actual[self.cancel_key] or not cfg[self.cancel_key]):
+      self.cancel_key = None
     self.label("盲区与调速", 104, 270, 67)
     self.label(msg, 875, 276, 46, ACCENT if msg == "已同步" else C_AMBER, 1, 390)
     self.line(956, 242, 956, 917)
@@ -819,12 +846,18 @@ class RaylibDashboard:
       self.label(title, 104, y-37, 62)
       self.label(name, 104, y+42, 43, C_MUTED)
       on = actual and actual[key]
-      label = "未知" if not actual else "开启" if on else "关闭"
-      desired = "待开启" if cfg[key] else "待关闭"
-      self.button(key, label, on, assist_change(v, key, self.limit) is None,
-                  desired if actual and on != cfg[key] else None)
-    self.label("仅公制巡航，AP / FSD 工作时不调速", 104, 850, 44, C_MUTED)
-    self.label("请停车后设置，行驶中仅可关闭", 104, 923, 44, C_MUTED)
+      pending = actual and on != cfg[key]
+      label = "未知" if not actual else "已开启" if on else "已关闭"
+      subtitle = None
+      if pending:
+        label = "待关闭" if on else "待开启"
+        if not on:
+          subtitle = "再点取消" if self.cancel_key == key else "点击可取消"
+      self.button(key, label, on, assist_change(v, key) is None, subtitle)
+    for key, name, y in (("ambient", "盲区灯", 814), ("auto_speed", "调速", 869)):
+      self.label(name + "  " + assist_reason(v, key), 104, y, 43, C_AMBER if actual and actual[key] != cfg[key] else C_TEXT,
+                 limit=775)
+    self.label("仅公制巡航，行驶中仅可关闭", 104, 923, 41, C_MUTED)
     self.button("lights", "灯光颜色与亮度   ›")
     limits = rule_limits(cfg)
     editable = bool(actual and v["assist_editable"])
@@ -899,6 +932,14 @@ class RaylibDashboard:
     v = build_view_model(load_live_snapshot(data_dir), {})
     limits = rule_limits(v["assist_desired"])
     self.assist_write_error = False
+    actual = v["assist"].get("actual")
+    if action in ("ambient", "auto_speed") and actual and not actual[action] and v["assist_desired"][action]:
+      now = time.monotonic()
+      if self.cancel_key != action or now >= self.cancel_until:
+        self.cancel_key = action
+        self.cancel_until = now + 3.0
+        return page
+    self.cancel_key = None
     if action == "lights":
       return 6
     if action == "back":
@@ -997,6 +1038,8 @@ class RaylibDashboard:
     self.rl.end_drawing()
 
   def render(self, vm, shift_xy=(0,0), tick=0, page=0):
+    if page != 4:
+      self.cancel_key = None
     self.ox, self.oy = shift_xy
     self.rl.begin_drawing()
     self.rl.clear_background(self.rl.Color(*C_BG))

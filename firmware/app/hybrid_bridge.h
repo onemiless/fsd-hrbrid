@@ -52,7 +52,7 @@
 #if FSD_PASSIVE_LISTEN_ONLY
 #define FSD_FW_VERSION_STR "fsd-hybrid-m2a-listen"
 #elif FSD_ALLOW_M3_COOP
-#define FSD_FW_VERSION_STR "fsd-hybrid-m3.3.1"
+#define FSD_FW_VERSION_STR "fsd-hybrid-m3.3.2"
 #else
 #define FSD_FW_VERSION_STR "fsd-hybrid-m2a"
 #endif
@@ -136,6 +136,7 @@ typedef struct {
   bool (*relay_driven)(void);                      /* Commanded coil state only (no contact feedback) */
   bool (*can_tx)(const CANPacket_t *pkt, uint8_t bus); /* Internal forward TX; false on queue full */
   bool (*vehicle_bus)(bool enable);
+  bool (*vehicle_ready)(void);
   bool (*cancel_vehicle)(void);
   void (*can_abort_tx)(void);                      /* Drop every queued + in-mailbox forward TX */
   bool (*can_mirror)(const CANPacket_t *pkt);      /* Host RX mirror; false on queue full */
@@ -225,6 +226,7 @@ typedef struct {
   FsdSpeedWheel wheel;
   bool vehicle_active, vehicle_failed, vehicle_seen;
   uint32_t vehicle_seen_us;
+  uint8_t vehicle_pending_ticks;
   uint8_t assist_flags;
   int8_t offsets[29]; /* limit = (index + 1) * 5, INT8_MAX means unconfigured */
   int8_t staged_offsets[FSD_FW_TRANSPORT_CNT][29];
@@ -263,7 +265,8 @@ static inline void fsd_fw_relay_malfunction(FsdFw *fw) {
 }
 
 static inline void fsd_fw_stop_vehicle(FsdFw *fw) {
-  if (fw->vehicle_active) {
+  if (fw->vehicle_active || fw->vehicle_pending_ticks || fw->vehicle_failed) {
+    fw->vehicle_pending_ticks = 0U;
     fw->vehicle_active = false;
     fw->vehicle_failed |= !fw->hal.vehicle_bus(false);
   }
@@ -530,11 +533,7 @@ static inline void fsd_fw_tick_10hz(FsdFw *fw, uint32_t now_us, uint8_t harness_
     if (fw->wheel.pending) { fw->wheel.blocked = true; }
   }
   if (want && !fw->relay_engaged) {
-    // Mode changes can wait for INAK. Complete them before opening the forwarding path.
-    if (fw->assist_flags && fw->vehicle_seen) {
-      fw->vehicle_active = fw->hal.vehicle_bus(true);
-      fw->vehicle_failed = !fw->vehicle_active;
-    }
+    fw->vehicle_failed = false;
     fw->relay_engaged_ts_us = now_us;
     fw->relay_settled = false;
   }
@@ -544,8 +543,23 @@ static inline void fsd_fw_tick_10hz(FsdFw *fw, uint32_t now_us, uint8_t harness_
   fw->hal.set_relay(want); /* Re-asserted every tick */
   fw->relay_engaged = want && fw->can_ready; /* HAL clears readiness on split failure */
   (void)fsd_fw_relay_settled(fw, now_us);
-  if (fw->vehicle_active && !fw->relay_engaged) {
-    fsd_fw_stop_vehicle(fw);
+  // The host can restore preferences well after the relay split. Poll the
+  // optional controller without waiting for hardware in the shared ISR.
+  if (fw->relay_engaged && !fw->vehicle_failed && !fw->vehicle_active) {
+    if (fw->vehicle_pending_ticks) {
+      if (fw->hal.vehicle_ready()) {
+        fw->vehicle_active = true;
+        fw->vehicle_pending_ticks = 0U;
+      } else if (--fw->vehicle_pending_ticks == 0U) {
+        fw->vehicle_failed = true;
+      }
+    } else if (fw->assist_flags && fw->vehicle_seen) {
+      if (fw->hal.vehicle_bus(true)) {
+        fw->vehicle_pending_ticks = 5U;
+      } else {
+        fw->vehicle_failed = true;
+      }
+    }
   }
   if (fw->vehicle_active && !fw->vehicle_failed && fw->relay_settled && fw->ctx.intercept_settled &&
       fw->ctx.ignition_drive && (fw->assist_flags & 1U)) {

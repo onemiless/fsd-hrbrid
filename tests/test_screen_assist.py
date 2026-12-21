@@ -74,3 +74,28 @@ class TestScreenAssist(unittest.TestCase):
       self.v["assist_desired"] = dict(self.cfg, **{key: True})
       self.assertFalse(ui.assist_change(self.v, key)[key])
     self.assertIsNone(ui.assist_change(ui.build_view_model(dict(self.live, stale=True), {}), "ambient"))
+
+  def test_pending_enable_requires_explicit_cancel(self):
+    dash = ui.RaylibDashboard.__new__(ui.RaylibDashboard)
+    dash.cancel_key, dash.limit, dash.offset, dash.original = None, 30, 0, None
+    self.live["status"]["harness_status"] = 2
+    self.live["assist_desired"] = dict(self.cfg, ambient=True, auto_speed=True)
+    with patch.object(ui, "load_live_snapshot", return_value=self.live), patch.object(ui.common, "write_assist") as save, \
+         patch.object(ui.time, "monotonic", side_effect=[1, 2, 6, 7]):
+      for key in ("ambient", "auto_speed", "auto_speed"):
+        dash.assist_tap(4, key, ".")
+      save.assert_not_called()
+      dash.assist_tap(4, "auto_speed", ".")
+      save.assert_called_once_with(".", dict(self.cfg, ambient=True))
+
+  def test_assist_reasons(self):
+    self.v["assist_editable"] = False
+    self.assertIn("停车后可开启", ui.assist_reason(self.v, "ambient"))
+    self.cfg.update(ambient=True, auto_speed=True)
+    self.assertIn("等待 CAN 1", ui.assist_reason(self.v, "ambient"))
+    self.v.update(assist_flags=2048, vehicle=True, ap_state="ACTIVE_FSD")
+    self.assertIn("调速暂停", ui.assist_reason(self.v, "auto_speed"))
+    self.v.update(ap_state="AVAILABLE", assist_limit=40)
+    self.assertIn("未设规则", ui.assist_reason(self.v, "auto_speed"))
+    self.cfg["offsets"] = {}
+    self.assertIn("尚未设置", ui.assist_reason(self.v, "auto_speed"))

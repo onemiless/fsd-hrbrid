@@ -48,7 +48,30 @@ static void delay(unsigned ticks) {
 }
 #include "firmware/bsp/drivers/bxcan.h"
 
+#define STM32F4
+#define CAN_SILENT_BUS1_MASK 2U
+#define can_clear(q) ((void)0)
+#define register_set_bits(addr, val) (*(addr) |= (val))
+#define register_clear_bits(addr, val) (*(addr) &= ~(val))
+static bool vehicle_initialized;
+static uint8_t can_silent_mask = CAN_SILENT_BUS1_MASK;
+#include "firmware/app/vehicle_hal.h"
+
 int main(void) {
+  assert(!hal_vehicle_bus(true));
+  vehicle_initialized = true;
+  CAN2->BTR = CAN_BTR_SILM | 0x123U;
+  CAN2->MCR = CAN_MCR_NART;
+  assert(hal_vehicle_bus(true));
+  assert(!hal_vehicle_ready() && (CAN2->MCR & CAN_MCR_INRQ));
+  CAN2->MSR = CAN_MSR_INAK;
+  assert(!hal_vehicle_ready() && CAN2->BTR == 0x123U && CAN2->MCR == CAN_MCR_NART);
+  assert(!hal_vehicle_ready());
+  CAN2->MSR = 0U;
+  assert(hal_vehicle_ready() && can_silent_mask == 0U);
+  assert(CAN1->MCR == 0U && CAN3->MCR == 0U);
+  CAN2->TSR = EMPTY;
+  assert(hal_vehicle_bus(false) && can_silent_mask == CAN_SILENT_BUS1_MASK);
   CAN1->ESR = CAN_ESR_EWGF | (103U << CAN_ESR_REC_Pos) | (8U << CAN_ESR_TEC_Pos);
   CAN1_SCE_IRQ_Handler();
   assert(can_health[0].error_warning && can_health[0].receive_error_cnt == 103U);

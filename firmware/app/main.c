@@ -96,21 +96,7 @@ static bool hal_cancel_vehicle(void) {
   return true;
 }
 
-static bool hal_vehicle_bus(bool enable) {
-  if (!vehicle_initialized) { return false; }
-  can_clear(can_queues[FSD_BUS_VEHICLE]);
-  const bool cleared = can_abort_hw_tx(1U);
-  can_silent_mask |= CAN_SILENT_BUS1_MASK;
-  if (enable && cleared) {
-    can_silent_mask &= (uint8_t)~CAN_SILENT_BUS1_MASK;
-    if (can_set_speed(1U)) {
-      return true;
-    }
-    can_silent_mask |= CAN_SILENT_BUS1_MASK;
-  }
-  const bool silent = can_set_speed(1U);
-  return !enable && cleared && silent;
-}
+#include "firmware/app/vehicle_hal.h"
 
 static bool hal_can_tx(const CANPacket_t *pkt, uint8_t bus) {
   // Auxiliary events must not sit behind another event in a software queue.
@@ -192,6 +178,7 @@ static const FsdFwHal fw_hal = {
   .relay_driven = hal_relay_driven,
   .can_tx = hal_can_tx,
   .vehicle_bus = hal_vehicle_bus,
+  .vehicle_ready = hal_vehicle_ready,
   .cancel_vehicle = hal_cancel_vehicle,
   .can_abort_tx = hal_can_abort_tx,
   .can_mirror = hal_can_mirror,

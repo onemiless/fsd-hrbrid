@@ -137,7 +137,7 @@ bytes 6..  : payload, len = dlc_to_len[DLC] = {0..8,12,16,20,24,32,48,64}
 | `0xC2` | CAN health | `p1` = bus (< 3) | Panda `can_health_t` (64 B, packed), or 0 bytes. A snapshot the CAN ISRs maintain (error fields refresh on CAN error interrupts); the request never reads controller registers, so it cannot clear FDCAN `LEC`/`DLEC`. |
 | `0xC3` | MCU UID | – | 12 B. |
 | `0xD1` | Enter bootloader | `p1=0`: ST ROM DFU. `p1=1`: Panda bootstub softloader. | gate (`3` if `p1 > 1`). On `0`, the firmware replies first. Execution waits for the next 100 ms tick. Coop entry or a failed tick recheck cancels the request and increments `maint_cancel_cnt` and `rejected_cnt`. |
-| `0xD6` | Firmware version | – | ASCII `fsd-hybrid-m3.3.1`, `fsd-hybrid-m2a` or `fsd-hybrid-m2a-listen`, no NUL. |
+| `0xD6` | Firmware version | – | ASCII `fsd-hybrid-m3.3.2`, `fsd-hybrid-m2a` or `fsd-hybrid-m2a-listen`, no NUL. |
 | `0xD8` | MCU reset | – | gate. On `0`, the next tick rechecks for coop intervention as for `0xD1`. |
 | `0xF1` | Clear queue | `p1=0xFFFF`: clear the CAN mirror RX queue. | gate `0`. Any other `p1` (TX queue clear) returns `2` and is counted. |
 | `0xF3` | 845 alive ping | – | 0 bytes. Only tells bootkick that the SOM is up. |
@@ -155,9 +155,11 @@ maintenance or a disconnected harness with initialized CAN permits enabling or
 changing a profile. Disabling with an unchanged table remains possible in motion.
 The host stores assist.json and compares the readback before reporting sync.
 
-Both functions default off. Bus 1 is prepared before relay split only with a configured
-feature and recent Vehicle traffic. If enabled after the split with the bus silent,
-the setting awaits the next split. Status bits 11/12/13 indicate Vehicle bus ready,
+Both functions default off. Starting with 3.3.2, the supervisor checks for enabled
+features and recent Vehicle traffic throughout the relay split, including after a
+late host sync. Bus 1 transitions out of silent mode across supervisor ticks without
+busy-waiting. Five unsuccessful polls inhibit the optional functions until the next
+split, without changing party forwarding. Status bits 11/12/13 indicate Vehicle bus ready,
 initialization/cancellation failure and wheel control paused respectively. New Bus 1
 traffic uses one-shot transmission and never becomes a party forward. A Bus 1
 failure does not request a shared CAN reset or release the relay. Only controllers
@@ -180,7 +182,7 @@ inhibits new events without waiting in the control request handler.
   changes and missing or unexpected feedback pause adjustment until cruise exits.
   This feature never rewrites longitudinal control frame 0x2B9.
 
-### Runtime selections (M3 `fsd-hybrid-m3.3.1`)
+### Runtime selections (M3 `fsd-hybrid-m3.3.2`)
 
 `0xA6` applies both fields atomically. Read `0xA2` bits 3, 8 and 9 for the selected modes.
 `0xA7` sets `arm_while_ap_active` (bit 10). With 1, `ARMING_WAIT` opens the relay after the
