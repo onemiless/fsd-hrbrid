@@ -25,4 +25,3 @@ bool llcan_set_speed(CAN_TypeDef *CANx, uint32_t speed, bool loopback, bool sile
 void llcan_irq_disable(const CAN_TypeDef *CANx);
 void llcan_irq_enable(const CAN_TypeDef *CANx);
 bool llcan_init(CAN_TypeDef *CANx);
-void llcan_clear_send(CAN_TypeDef *CANx);

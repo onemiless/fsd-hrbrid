@@ -135,14 +135,14 @@ bytes 6..  : payload, len = dlc_to_len[DLC] = {0..8,12,16,20,24,32,48,64}
 | `0xC2` | CAN health | `p1` = bus (< 3) | Panda `can_health_t` (64 B, packed), or 0 bytes. A snapshot the CAN ISRs maintain (error fields refresh on CAN error interrupts); the request never reads controller registers, so it cannot clear FDCAN `LEC`/`DLEC`. |
 | `0xC3` | MCU UID | – | 12 B. |
 | `0xD1` | Enter bootloader | `p1=0`: ST ROM DFU. `p1=1`: Panda bootstub softloader. | gate (`3` if `p1 > 1`). On `0`, the firmware replies first. Execution waits for the next 100 ms tick. Coop entry or a failed tick recheck cancels the request and increments `maint_cancel_cnt` and `rejected_cnt`. |
-| `0xD6` | Firmware version | – | ASCII `fsd-hybrid-m3.2.7`, `fsd-hybrid-m2a` or `fsd-hybrid-m2a-listen`, no NUL. |
+| `0xD6` | Firmware version | – | ASCII `fsd-hybrid-m3.2.9`, `fsd-hybrid-m2a` or `fsd-hybrid-m2a-listen`, no NUL. |
 | `0xD8` | MCU reset | – | gate. On `0`, the next tick rechecks for coop intervention as for `0xD1`. |
 | `0xF1` | Clear queue | `p1=0xFFFF`: clear the CAN mirror RX queue. | gate `0`. Any other `p1` (TX queue clear) returns `2` and is counted. |
 | `0xF3` | 845 alive ping | – | 0 bytes. Only tells bootkick that the SOM is up. |
 | `0xD3` / `0xD4` | Panda firmware signature read | – | Not supported: empty reply. Check images offline with `firmware/tools/verify_signed.py` (§7). |
 | `0xC5 0xDB 0xDC 0xDE 0xDF 0xE5 0xE7 0xE9 0xEA 0xF8` | Panda debug relay, OBD mux, safety mode, bitrate, alt experience, loopback, power save, TX whitelist ×2, disable heartbeat | any | gate `2`, counted in `rejected_cnt`. |
 
-### Runtime selections (M3 `fsd-hybrid-m3.2.7`)
+### Runtime selections (M3 `fsd-hybrid-m3.2.9`)
 
 `0xA6` applies both fields atomically. Read `0xA2` bits 3, 8 and 9 for the selected modes.
 These flags change immediately. Disabling active coop starts a bounded return to OEM steering.
@@ -258,6 +258,15 @@ Valid ranges are enforced by `fsd_config_validate()` in `core/config.h`.
 - **TX cancel on every release:** every intercept → bypass transition (RX ISR, tick, fault,
   harness change) clears all forward TX queues and aborts the pending hardware TX mailboxes
   (bxCAN `ABRQ0..2`, FDCAN `TXBCR`). Only a frame already on the wire can still complete.
+- **DOS relay engagement:** Command the relay, clear both logical forward queues and
+  reinitialize CAN1 and CAN3 with bus 1 still silent. Forwarding starts only after both
+  succeed. Failure releases the relay and requests silent recovery. The 100 ms
+  relay check window does not delay forwarding.
+- **DOS bxCAN:** An RX-only warning leaves automatic retransmission enabled. With a
+  pending forward, TEC >= 96 at warning, error-passive or bus-off triggers protective
+  bypass. A relay-release abort without TXOK, TERR or ALST is neither a successful
+  transmission nor a new TX loss. Other unsuccessful mailbox completions still fault
+  while the relay is engaged.
 - **Forward enqueue failure:** if a forward cannot be queued, the firmware latches
   `FSD_FAULT_FWD_TX_FAILURE` (FAULT_BYPASS), releases the relay, cancels pending TX, drops
   core's TX reference and emits no TX receipt. It clears like any other latched fault.

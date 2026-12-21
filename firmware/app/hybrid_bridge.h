@@ -50,7 +50,7 @@
 #if FSD_PASSIVE_LISTEN_ONLY
 #define FSD_FW_VERSION_STR "fsd-hybrid-m2a-listen"
 #elif FSD_ALLOW_M3_COOP
-#define FSD_FW_VERSION_STR "fsd-hybrid-m3.2.7"
+#define FSD_FW_VERSION_STR "fsd-hybrid-m3.2.9"
 #else
 #define FSD_FW_VERSION_STR "fsd-hybrid-m2a"
 #endif
@@ -458,8 +458,8 @@ static inline void fsd_fw_tick_10hz(FsdFw *fw, uint32_t now_us, uint8_t harness_
   if (!want && fw->relay_engaged) {
     fsd_fw_drop_relay(fw);
   }
-  fw->relay_engaged = want;
   fw->hal.set_relay(want); /* Re-asserted every tick */
+  fw->relay_engaged = want && fw->can_ready; /* HAL clears readiness on split failure */
   (void)fsd_fw_relay_settled(fw, now_us);
 
   fw->tick_div++;

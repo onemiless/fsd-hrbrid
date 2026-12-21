@@ -66,34 +66,7 @@ static void request_can_reinit(void) {
   g_can_reinit_next = 0U;
 }
 
-static bool set_party_mode(uint8_t silent_mask) {
-  can_silent_mask = silent_mask;
-  const bool ok0 = can_set_speed(CAN_NUM_FROM_BUS_NUM(0U));
-  const bool ok2 = can_set_speed(CAN_NUM_FROM_BUS_NUM(2U));
-  return ok0 && ok2;
-}
-
-static void hal_set_relay(bool intercept) {
-  if (intercept == g_party_active) {
-    set_intercept_relay(intercept, false);
-    return;
-  }
-  if (intercept && (harness.status != HARNESS_STATUS_NC) && set_party_mode(CAN_SILENT_BUS1_MASK)) {
-    g_party_active = true;
-    set_intercept_relay(true, false);
-    return;
-  }
-
-  set_intercept_relay(false, false);
-  g_party_active = false;
-  // A failed split may already have enabled one controller. Silence both before re-init.
-  if (!set_party_mode(CAN_SILENT_ALL_MASK) || intercept) {
-    g_fw.relay_engaged = false;
-    g_fw.can_init_diag |= 0x10U;  // party mode switch failed
-    g_fw.can_ready = false;
-    request_can_reinit();
-  }
-}
+#include "firmware/app/relay_hal.h"
 
 static bool hal_relay_driven(void) {
   return harness.relay_driven;

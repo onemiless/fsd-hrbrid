@@ -15,6 +15,8 @@ TESTS=(
   test_host_isolation
   test_fault_injection
   test_firmware_bridge
+  test_bxcan
+  test_relay_hal
 )
 
 echo "==> [1/7] Host GCC build & run (ASan + UBSan)"

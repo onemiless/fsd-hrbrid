@@ -5,6 +5,7 @@
 //       CAN3_TX, CAN3_RX0, CAN3_SCE
 
 CAN_TypeDef *cans[CAN_ARRAY_SIZE] = {CAN1, CAN2, CAN3};
+static bool relay_abort_pending[CAN_ARRAY_SIZE];
 uint8_t can_irq_number[CAN_IRQS_ARRAY_SIZE][CAN_IRQS_ARRAY_SIZE] = {
   { CAN1_TX_IRQn, CAN1_RX0_IRQn, CAN1_SCE_IRQn },
   { CAN2_TX_IRQn, CAN2_RX0_IRQn, CAN2_SCE_IRQn },
@@ -54,12 +55,14 @@ void update_can_health_pkt(uint8_t can_number, uint32_t ir_reg) {
       can_health[can_number].total_rx_lost_cnt += 1U;
       CANx->RF0R &= ~(CAN_RF0R_FOVR0);
     }
-    // ERRI also fires on receive errors. Leave pending TX to bxCAN automatic
-    // retransmission unless the controller has reached an error threshold.
-    if ((esr_reg & (CAN_ESR_EWGF | CAN_ESR_EPVF | CAN_ESR_BOFF)) != 0U) {
-      llcan_clear_send(CANx);
-    } else {
-      CANx->MSR = CAN_MSR_ERRI;
+    CANx->MSR = CAN_MSR_ERRI;
+    // EWGF is shared by REC and TEC. An RX warning must not abort a healthy forward.
+    // For severe errors release the relay first, then cancel through can_abort_all_tx.
+    const bool tx_warning = can_health[can_number].error_warning &&
+                            (can_health[can_number].transmit_error_cnt >= 96U);
+    if ((tx_warning || can_health[can_number].error_passive || can_health[can_number].bus_off) &&
+        ((CANx->TSR & CAN_TSR_TME0) == 0U)) {
+      fsd_bsp_can_tx_failed_hook();
     }
   }
 }
@@ -84,6 +87,9 @@ void process_can(uint8_t can_number) {
     // RQCP0 is write-one-to-clear. Sample completion before acknowledging it.
     const uint32_t tsr = CANx->TSR;
     if ((tsr & CAN_TSR_TME0) != 0U) {
+      const bool cancelled = relay_abort_pending[can_number] &&
+                             ((tsr & (CAN_TSR_TERR0 | CAN_TSR_ALST0)) == 0U);
+      relay_abort_pending[can_number] = false;
       if ((tsr & CAN_TSR_RQCP0) != 0U) {
         CANx->TSR = CAN_TSR_RQCP0;
         if ((tsr & CAN_TSR_TXOK0) != 0U) {
@@ -92,7 +98,7 @@ void process_can(uint8_t can_number) {
           const bool done_ext = ((tir >> 2) & 0x1U) != 0U;
           const uint32_t done_addr = done_ext ? (tir >> 3) : (tir >> 21);
           fsd_bsp_can_tx_done_hook(bus_number, done_addr, done_ext, false);
-        } else {
+        } else if (!cancelled) {
           can_health[can_number].total_tx_lost_cnt += 1U;
           fsd_bsp_can_tx_failed_hook();
         }
@@ -174,8 +180,12 @@ static void CAN3_SCE_IRQ_Handler(void) { can_sce(2); }
 bool can_abort_hw_tx(uint8_t can_number) {
   CAN_TypeDef *CANx = CANIF_FROM_CAN_NUM(can_number);
   const uint32_t all_empty = CAN_TSR_TME0 | CAN_TSR_TME1 | CAN_TSR_TME2;
-  if ((CANx->TSR & all_empty) == all_empty) {
+  const uint32_t tsr = CANx->TSR;
+  if ((tsr & all_empty) == all_empty) {
     return true;
+  }
+  if ((tsr & CAN_TSR_TME0) == 0U) {
+    relay_abort_pending[can_number] = true;
   }
   // ABRQx are set-only; direct write leaves the rc_w1 status flags (RQCP/TXOK/ALST/TERR) alone
   CANx->TSR = CAN_TSR_ABRQ0 | CAN_TSR_ABRQ1 | CAN_TSR_ABRQ2;
