@@ -137,14 +137,50 @@ bytes 6..  : payload, len = dlc_to_len[DLC] = {0..8,12,16,20,24,32,48,64}
 | `0xC2` | CAN health | `p1` = bus (< 3) | Panda `can_health_t` (64 B, packed), or 0 bytes. A snapshot the CAN ISRs maintain (error fields refresh on CAN error interrupts); the request never reads controller registers, so it cannot clear FDCAN `LEC`/`DLEC`. |
 | `0xC3` | MCU UID | – | 12 B. |
 | `0xD1` | Enter bootloader | `p1=0`: ST ROM DFU. `p1=1`: Panda bootstub softloader. | gate (`3` if `p1 > 1`). On `0`, the firmware replies first. Execution waits for the next 100 ms tick. Coop entry or a failed tick recheck cancels the request and increments `maint_cancel_cnt` and `rejected_cnt`. |
-| `0xD6` | Firmware version | – | ASCII `fsd-hybrid-m3.3.0`, `fsd-hybrid-m2a` or `fsd-hybrid-m2a-listen`, no NUL. |
+| `0xD6` | Firmware version | – | ASCII `fsd-hybrid-m3.3.1`, `fsd-hybrid-m2a` or `fsd-hybrid-m2a-listen`, no NUL. |
 | `0xD8` | MCU reset | – | gate. On `0`, the next tick rechecks for coop intervention as for `0xD1`. |
 | `0xF1` | Clear queue | `p1=0xFFFF`: clear the CAN mirror RX queue. | gate `0`. Any other `p1` (TX queue clear) returns `2` and is counted. |
 | `0xF3` | 845 alive ping | – | 0 bytes. Only tells bootkick that the SOM is up. |
 | `0xD3` / `0xD4` | Panda firmware signature read | – | Not supported: empty reply. Check images offline with `firmware/tools/verify_signed.py` (§7). |
 | `0xC5 0xDB 0xDC 0xDE 0xDF 0xE5 0xE7 0xE9 0xEA 0xF8` | Panda debug relay, OBD mux, safety mode, bitrate, alt experience, loopback, power save, TX whitelist ×2, disable heartbeat | any | gate `2`, counted in `rejected_cnt`. |
 
-### Runtime selections (M3 `fsd-hybrid-m3.3.0`)
+### Optional Vehicle CAN functions (M3 3.3.0)
+
+`0xA9` returns flags (bit 0 ambient, bit 1 automatic cruise adjustment) and 29 signed
+offset bytes indexed by fused limit 5 through 145 km/h. 127 means no rule. To replace
+a profile, begin with `0xAA(0,0)`, stage each `0xAA(limit, signed offset)`, then issue
+`0xAB(flags,0)`. Each write returns the existing one-byte gate code. Invalid rows
+invalidate the transaction. USB and SPI have independent staging areas. Only parked
+maintenance or a disconnected harness with initialized CAN permits enabling or
+changing a profile. Disabling with an unchanged table remains possible in motion.
+The host stores assist.json and compares the readback before reporting sync.
+
+Both functions default off. Bus 1 is prepared before relay split only with a configured
+feature and recent Vehicle traffic. If enabled after the split with the bus silent,
+the setting awaits the next split. Status bits 11/12/13 indicate Vehicle bus ready,
+initialization/cancellation failure and wheel control paused respectively. New Bus 1
+traffic uses one-shot transmission and never becomes a party forward. A Bus 1
+failure does not request a shared CAN reset or release the relay. Only controllers
+CAN1 and CAN3 are required for party forwarding. The optional controller CAN2
+(logical bus 1) can suppress optional functions independently. A failed cancellation
+inhibits new events without waiting in the control request handler.
+
+* Ambient uses a fresh 7-byte 0x679 template and fresh 0x39B blind-spot status.
+  Left/right/both, at most 10 Hz for 15 s. Default RGB is #FF0000, day/night
+  brightness defaults to 100/30 percent. From 3.3.1, `0xA9(1,0)` returns the original
+  30 bytes followed by day, night, R, G and B (one byte each). Stage these fields
+  with `0xAA(0x100..0x104, value)` inside the same transaction as the offset table.
+  Brightness must be 0..100 in steps of 5. Color channels are 0..255. Omitted
+  fields retain their current values. The parked gate applies to style changes too.
+* Speed uses the **vehicle fused limit**, not a separate map feed. Only explicitly
+  configured limits match. Both limits and offsets use 5 km/h increments, offsets
+  range from -30 to +30 and targets from 5 to 145. Only an active metric cruise
+  session without AP/FSD may issue one 0x3C2 wheel detent from a fresh idle template.
+  The 0x286 cruise setting must acknowledge a step before the next one. Manual
+  changes and missing or unexpected feedback pause adjustment until cruise exits.
+  This feature never rewrites longitudinal control frame 0x2B9.
+
+### Runtime selections (M3 `fsd-hybrid-m3.3.1`)
 
 `0xA6` applies both fields atomically. Read `0xA2` bits 3, 8 and 9 for the selected modes.
 `0xA7` sets `arm_while_ap_active` (bit 10). With 1, `ARMING_WAIT` opens the relay after the

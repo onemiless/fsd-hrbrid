@@ -59,8 +59,8 @@
 - **Only the forwarded Bus 0 → Bus 2 copy of `0x370` (`EPAS3S_sysStatus`) is ever rewritten**, and
   only after `fsd_hybrid_on_rx()` has consumed the untouched real `0x370`. Safety, `coop_steering`
   and `ctx->last_epas` always see the genuine driver torque, never the synthetic nag bias.
-- `TeslaDisableDriverMonitoring` (`0x3FD`, Bus 1 TX) is **not** implemented; Bus 1 stays
-  `CAN_SILENT_BUS1_MASK`. Driver monitoring is left entirely to the car.
+- `TeslaDisableDriverMonitoring` (`0x3FD`, Bus 1 TX) is **not** implemented; Nag settings never enable Bus 1.
+  The optional blind-spot and speed features use only 0x679 and 0x3C2 on Bus 1. Driver monitoring is left entirely to the car.
 - Injection gates (all must hold, else the copy is forwarded bit-exact): real `handsOnLevel == 0`,
   `0x39B` fresh within 1.5 s (HW4 is 2 Hz) with `DAS_autopilotState` active, and
   `DAS_handsOnRequired ∈ {2, 3, 4}`. SL additionally pauses at standstill / stale speed.

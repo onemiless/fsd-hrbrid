@@ -108,6 +108,9 @@ bool llcan_set_speed(FDCAN_GlobalTypeDef *FDCANx, uint32_t speed, uint32_t data_
       FDCANx->CCCR |= FDCAN_CCCR_NISO;
     }
 
+    if (FDCANx == FDCAN2) {
+      FDCANx->CCCR |= FDCAN_CCCR_DAR;
+    }
     // Silent loopback is known as internal loopback in the docs
     if (loopback) {
       FDCANx->CCCR |= FDCAN_CCCR_TEST;
@@ -163,8 +166,9 @@ bool llcan_init(FDCAN_GlobalTypeDef *FDCANx) {
   if (ret) {
     // Enable config change
     FDCANx->CCCR |= FDCAN_CCCR_CCE;
-    // Enable automatic retransmission
-    FDCANx->CCCR &= ~(FDCAN_CCCR_DAR);
+    if (FDCANx != FDCAN2) {
+      FDCANx->CCCR &= ~(FDCAN_CCCR_DAR);
+    }
     // Enable transmission pause feature
     FDCANx->CCCR |= FDCAN_CCCR_TXP;
     // Disable protocol exception handling

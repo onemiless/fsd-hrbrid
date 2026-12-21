@@ -279,6 +279,7 @@ def load_live_snapshot(data_dir, now_wall_s=None):
   now = time.time() if now_wall_s is None else float(now_wall_s)
   raw = common.read_json(common.live_state_path(data_dir), None)
   live = web_ui.fresh_live(raw, now)
+  live["assist_desired"] = common.read_assist(data_dir)
   live["driver_view"] = web_ui.driver_view(live, data_dir)
   live["video"] = common.read_json(Path(data_dir) / common.VIDEO_STATUS_FILE, None)
   return live
@@ -405,16 +406,23 @@ def build_view_model(live, sys_info, brightness_pct=65, max_chart_pts=240):
     b = health[i] if online and i < len(health) and health[i] else {}
     bus_state = ("离线" if b.get("bus_off") else "被动" if b.get("error_passive") else
                  "告警" if b.get("error_warning") else "—" if not b else "已收帧" if can_rx[i] else "未收帧")
+    if online and i == 1 and ("CAN2" in st.get("can_init_failed", []) or flags & (1 << 12)):
+      bus_state = "异常"
     buses.append((f"CAN {i}", can_rx[i] if online else "—", can_fwd[i] if online else "—",
                   b.get("receive_error_cnt", "—"), b.get("transmit_error_cnt", "—"),
                   b.get("total_tx_lost_cnt", "—"), bus_state))
   reasons = [FAULTS.get(f, (f, ""))[0] for f in faults] if online else []
   return {
+    "assist": live.get("assist", {}) if online else {},
+    "assist_desired": live.get("assist_desired"),
+    "assist_flags": flags if online else 0,
+    "assist_editable": online and (st.get("harness_status") == 0 or bool(flags & (1 << 4))),
     "online": online, "buses": buses, "reasons": reasons,
     "vehicle": online and harness != "NC" and "v_ego_mps" in last and 0 <= sample_age <= 500_000_000,
     "fault_mask": fault_mask if online else 0,
     "advice": FAULTS.get(faults[0], ("", ""))[1] if reasons else "",
-    "init_failed": (st or {}).get("can_init_failed", []),
+    # The protocol names physical controllers CAN1..3. Only CAN2 is logical bus 1.
+    "init_failed": [c for c in (st or {}).get("can_init_failed", []) if c != "CAN2"],
     "coop_text": "未知" if coop["kind"] == "unknown" else "已开启" if coop_enabled else "已关闭",
     "connected": connected,
     "stale": stale,
@@ -581,6 +589,13 @@ MODES = {"off": "原车", "kill": "分级", "sl": "渐变", None: "未知"}
 PAGES = ("驾驶", "功能", "排错")
 NAV = ("drive", "settings", "diagnose")
 CONTROLS = ("mode_btn", "driver_btn", "arm_btn", "off_btn", "kill_nag_btn", "sl_nag_btn")
+ROWS = ("row0", "row1", "row2", "row3")
+ASSIST_KEYS = ("ambient", "auto_speed", "lights", "prev", "next", "add_rule") + ROWS
+EDIT_KEYS = ("limit_down", "limit_up", "offset_down", "offset_up", "delete", "save", "back")
+PALETTE = {"红": "#FF0000", "橙": "#FF7800", "黄": "#FFDE00", "绿": "#00C85A",
+           "蓝": "#2288FF", "紫": "#AA55FF", "粉": "#FF629A", "白": "#FFFFFF"}
+BRIGHTNESS = {f"{field}_{step}": (field, step) for field in ("day_pct", "night_pct") for step in (-20, -5, 5, 20)}
+LIGHT_KEYS = tuple(PALETTE) + tuple(BRIGHTNESS) + ("back",)
 SETTING_ROW_PITCH = 205  # settings page: four rows between the top bar (y 181) and the bottom edge
 
 
@@ -588,6 +603,18 @@ def compute_layout(width, height):
   return {
     **{key: (64 + i * 300, 32, 276, 118) for i, key in enumerate(NAV)},
     "dim_btn": (width - 614, 32, 298, 118), "sleep_btn": (width - 288, 32, 224, 118),
+    "assist_btn": (1450, 956, 546, 110),
+    "ambient": (633, 351, 246, 120), "auto_speed": (633, 654, 246, 120),
+    "return_settings": (104, 962, 775, 104),
+    "lights": (104, 497, 775, 112), "add_rule": (1710, 206, 328, 104),
+    **{key: (1030, 401+i*118, 1010, 104) for i, key in enumerate(ROWS)},
+    "prev": (1030, 886, 246, 104), "next": (1794, 886, 246, 104),
+    "limit_down": (480, 471, 170, 128), "limit_up": (992, 471, 170, 128),
+    "offset_down": (480, 650, 170, 128), "offset_up": (992, 650, 170, 128),
+    "delete": (104, 908, 336, 120), "save": (1640, 908, 398, 120),
+    "back": (1638, 222, 400, 110),
+    **{key: (100+i*246, 392, 224, 155) for i, key in enumerate(PALETTE)},
+    **{key: (1020+i%4*260, 608+i//4*163, 235, 125) for i, key in enumerate(BRIGHTNESS)},
     "detail": (960, 250, 1136, 570),
     **{key: (1636, 212 + i * SETTING_ROW_PITCH, 360, 120)
        for i, key in enumerate(("mode_btn", "driver_btn", "arm_btn"))},
@@ -597,8 +624,45 @@ def compute_layout(width, height):
 
 
 def screen_action(page, layout, x, y):
-  keys = (("detail",), CONTROLS, ("page_btn",), ("page_btn",))[page]
+  keys = (("detail",), CONTROLS + ("assist_btn",), ("page_btn",), ("page_btn",), ASSIST_KEYS + ("return_settings",),
+          EDIT_KEYS, LIGHT_KEYS)[page]
   return next((k for k in NAV + ("dim_btn", "sleep_btn") + keys if hit_rect(x, y, layout[k])), None)
+
+
+def rule_limits(cfg):
+  return sorted(map(int, cfg["offsets"]))
+
+
+def assist_change(v, action, limit=0, offset=0, original=None):
+  cfg = v["assist_desired"]
+  if not v["assist"].get("actual") or not cfg:
+    return None
+  if action in ("ambient", "auto_speed"):
+    if not v["assist_editable"] and not cfg[action]:
+      return None
+    return dict(cfg, **{action: not cfg[action]})
+  if not v["assist_editable"]:
+    return None
+  if action in ("save", "delete"):
+    if action == "delete" and original is None:
+      return None
+    rules = cfg["offsets"].copy()
+    if original is not None:
+      if str(original) not in rules:
+        return None
+      del rules[str(original)]
+    if action == "save":
+      if str(limit) in rules or not 5 <= limit + offset <= 145:
+        return None
+      rules[str(limit)] = offset
+    return dict(cfg, offsets=rules)
+  if not v["assist"].get("lighting_supported"):
+    return None
+  if action in PALETTE:
+    return dict(cfg, color=PALETTE[action])
+  field, step = BRIGHTNESS[action]
+  value = min(100, max(0, cfg[field] + step))
+  return dict(cfg, **{field: value}) if value != cfg[field] else None
 
 
 def status_copy(v):
@@ -633,6 +697,11 @@ class RaylibDashboard:
                                 rl.ffi.addressof(glyphs, 0), len(points))
     rl.set_texture_filter(self.font.texture, 1)
     self.ox = self.oy = 0
+    self.rule_page = 0
+    self.original = None
+    self.limit = 30
+    self.offset = 0
+    self.assist_write_error = False
 
   def unload(self):
     self.rl.unload_font(self.font)
@@ -724,6 +793,153 @@ class RaylibDashboard:
       msg = "配置错误" if v["nag_view"]["lock_label"] == "CFG ERROR" else "提醒模式已锁定" if v["nag_locked"] else "提醒模式未知"
     self.label(msg, 104, 1008, 43, C_AMBER if v["nag_pending"] else C_MUTED)
 
+    self.button("assist_btn", "盲区与调速  ›")
+
+  def assist_settings(self, v):
+    cfg = v["assist_desired"]
+    sync = v["assist"]
+    actual = sync.get("actual")
+    msg = ("保存失败，请重试" if self.assist_write_error else
+           "设备数据不可用" if not v["online"] else
+           "需要 m3.3.0 或更新固件" if not sync.get("supported") else
+           "等待同步" if sync.get("pending") or actual != cfg else "已同步")
+    flags = v["assist_flags"]
+    if msg == "已同步" and (actual["ambient"] or actual["auto_speed"]):
+      if flags & (1 << 12):
+        msg = "CAN 1 异常"
+      elif not flags & (1 << 11):
+        msg = "已同步，等待 CAN 1"
+      elif flags & (1 << 13):
+        msg = "调速暂停"
+    self.label("盲区与调速", 104, 270, 67)
+    self.label(msg, 875, 276, 46, ACCENT if msg == "已同步" else C_AMBER, 1, 390)
+    self.line(956, 242, 956, 917)
+    for key, y, title, name in (("ambient", 411, "盲区氛围灯", "AMBIENT LIGHT"),
+                                ("auto_speed", 714, "巡航自动调速", "AUTO SPEED")):
+      self.label(title, 104, y-37, 62)
+      self.label(name, 104, y+42, 43, C_MUTED)
+      on = actual and actual[key]
+      label = "未知" if not actual else "开启" if on else "关闭"
+      desired = "待开启" if cfg[key] else "待关闭"
+      self.button(key, label, on, assist_change(v, key, self.limit) is None,
+                  desired if actual and on != cfg[key] else None)
+    self.label("仅公制巡航，AP / FSD 工作时不调速", 104, 850, 44, C_MUTED)
+    self.label("请停车后设置，行驶中仅可关闭", 104, 923, 44, C_MUTED)
+    self.button("lights", "灯光颜色与亮度   ›")
+    limits = rule_limits(cfg)
+    editable = bool(actual and v["assist_editable"])
+    self.label("限速规则", 1030, 262, 64)
+    self.label("km/h", 1360, 270, 44, C_MUTED)
+    self.button("add_rule", "+ 添加", active=True, disabled=not editable or len(limits) == 29)
+    for title, x in zip(("融合限速", "偏移", "目标速度"), (1200, 1500, 1800)):
+      self.label(title, x, 352, 46, C_MUTED, .5)
+    if not limits:
+      self.label("暂无规则，点击添加", 1535, 589, 50, C_MUTED, .5)
+    pages = max(1, (len(limits)+len(ROWS)-1)//len(ROWS))
+    self.rule_page = min(self.rule_page, pages-1)
+    for key, limit in zip(ROWS, limits[self.rule_page*len(ROWS):]):
+      offset = cfg["offsets"][str(limit)]
+      x, y, w, h = self.layout[key]
+      self.box((x, y, w, h), PANEL)
+      self.label(limit, 1200, y+52, 56, C_TEXT, .5)
+      self.label(f"{offset:+d}", 1500, y+52, 56, C_MUTED, .5)
+      self.label(limit+offset, 1800, y+52, 56, ACCENT, .5)
+      self.label("›", 1970, y+49, 63, C_MUTED)
+    self.button("prev", "上一页", disabled=self.rule_page == 0)
+    self.button("next", "下一页", disabled=self.rule_page+1 == pages)
+    self.label(f"{self.rule_page+1} / {pages}    共 {len(limits)} 条", 1535, 938, 44, C_MUTED, .5)
+    self.button("return_settings", "返回功能")
+
+  def edit_rule(self, v):
+    editable = v["assist_editable"] and v["assist"].get("actual")
+    self.label("添加规则" if self.original is None else "编辑规则", 104, 277, 68)
+    self.button("back", "取消")
+    self.label("融合限速", 104, 535, 59)
+    self.label("速度偏移", 104, 714, 59)
+    self.label(self.limit, 821, 535, 72, C_TEXT, .5)
+    self.label(f"{self.offset:+d}", 821, 714, 72, ACCENT, .5)
+    for key, title, disabled in (("limit_down", "-5", self.limit == 5), ("limit_up", "+5", self.limit == 145),
+                                 ("offset_down", "-5", self.offset == -30), ("offset_up", "+5", self.offset == 30)):
+      self.button(key, title, disabled=disabled or not editable)
+    target = self.limit + self.offset
+    self.label("目标速度    km/h", 1640, 495, 54, C_MUTED, .5)
+    self.label(target, 1640, 660, 145, ACCENT if 5 <= target <= 145 else C_AMBER, .5)
+    valid = assist_change(v, "save", self.limit, self.offset, self.original)
+    if self.original is not None:
+      self.button("delete", "删除规则", disabled=not editable)
+    self.button("save", "保存规则", active=True, disabled=not valid)
+    warning = ("保存失败，请重试" if self.assist_write_error else "请停车后修改" if not editable else
+               "目标速度应为 5 至 145 km/h" if not 5 <= target <= 145 else
+               "此限速已有规则或原规则已删除" if not valid else "未添加规则的限速不自动调整")
+    self.label(warning, 1024, 968, 49, C_MUTED if valid else C_AMBER, .5, 1090)
+
+  def lights(self, v):
+    cfg = v["assist_desired"]
+    sync = v["assist"]
+    self.label("盲区氛围灯", 104, 270, 66)
+    self.label(cfg["color"], 545, 274, 53, C_MUTED)
+    self.button("back", "返回")
+    for key, color in PALETTE.items():
+      x, y, w, h = self.layout[key]
+      selected = cfg["color"] == color
+      self.box((x, y, w, h), ACCENT if selected else PANEL)
+      self.rl.draw_circle(x+self.ox+w//2, y+self.oy+45, 29, self.rl.Color(*bytes.fromhex(color[1:]), 255))
+      self.label(key, x+w/2, y+112, 49, INK if selected else C_TEXT, .5)
+    for field, title, y in (("day_pct", "白天亮度   DAY", 670), ("night_pct", "夜间亮度   NIGHT", 833)):
+      self.label(title, 104, y, 55)
+      self.label(f"{cfg[field]}%", 901, y, 74, ACCENT, 1)
+    for key, (_, step) in BRIGHTNESS.items():
+      self.button(key, f"{step:+d}", disabled=assist_change(v, key) is None)
+    msg = ("保存失败，请重试" if self.assist_write_error else "需要 m3.3.1 或更新固件" if not sync.get("lighting_supported")
+           else "请停车后修改" if not v["assist_editable"] else
+           "等待同步" if sync.get("actual") != cfg or sync.get("pending") else "已同步")
+    self.label(msg, 104, 985, 47, ACCENT if msg == "已同步" else C_AMBER)
+
+  def assist_tap(self, page, action, data_dir):
+    v = build_view_model(load_live_snapshot(data_dir), {})
+    limits = rule_limits(v["assist_desired"])
+    self.assist_write_error = False
+    if action == "lights":
+      return 6
+    if action == "back":
+      return 4
+    if action in ("prev", "next"):
+      self.rule_page = min(max(0, (len(limits)-1)//len(ROWS)), max(0, self.rule_page + (1 if action == "next" else -1)))
+    elif action in ROWS or action == "add_rule":
+      if action in ROWS:
+        i = self.rule_page*len(ROWS)+ROWS.index(action)
+        if i >= len(limits):
+          return page
+        self.original = self.limit = limits[i]
+        self.offset = v["assist_desired"]["offsets"][str(self.limit)]
+      else:
+        if not v["assist_editable"] or not v["assist"].get("actual") or len(limits) == 29:
+          return page
+        self.original = None
+        self.limit = next(k for k in (*range(30,146,5), *range(5,30,5)) if k not in limits)
+        self.offset = 0
+      return 5
+    elif action in ("limit_down", "limit_up", "offset_down", "offset_up"):
+      if v["assist_editable"] and v["assist"].get("actual"):
+        delta = 5 if action.endswith("_up") else -5
+        if action.startswith("limit"):
+          self.limit = min(145, max(5, self.limit + delta))
+        else:
+          self.offset = min(30, max(-30, self.offset + delta))
+    else:
+      cfg = assist_change(v, action, self.limit, self.offset, self.original)
+      if cfg is not None:
+        try:
+          common.write_assist(data_dir, cfg)
+        except OSError:
+          self.assist_write_error = True
+          return page
+        if action == "save":
+          self.rule_page = rule_limits(cfg).index(self.limit)//len(ROWS)
+        if action in ("save", "delete"):
+          return 4
+    return page
+
   def diagnose(self, v, graph):
     title, detail, color = status_copy(v)
     code = f"   0x{v['fault_mask']:03X}" if v["fault_mask"] else ""
@@ -740,7 +956,7 @@ class RaylibDashboard:
     for i, row in enumerate(v["buses"]):
       y = 586+i*91
       for j, value in enumerate(row):
-        warn = (j in (3,4,5) and value not in (0,"—")) or (j == 6 and value in ("告警","离线","被动"))
+        warn = (j in (3,4,5) and value not in (0,"—")) or (j == 6 and value in ("告警","离线","被动","异常"))
         self.label(value, cols[j], y, 49, C_AMBER if warn else C_TEXT, int(j>0), 240)
     relay = "分离" if v["relay_text"] == "SPLIT" else "旁路"
     harness = {"NC":"未连接","FLIPPED":"反向","NORMAL":"正向"}.get(v["harness"],"未知")
@@ -785,7 +1001,7 @@ class RaylibDashboard:
     self.rl.begin_drawing()
     self.rl.clear_background(self.rl.Color(*C_BG))
     for i, key in enumerate(NAV):
-      self.button(key, PAGES[i], min(page,2) == i)
+      self.button(key, PAGES[i], (1 if page >= 4 else min(page,2)) == i)
     if vm["fault_mask"] or vm["state_name"] in ("FAULT_BYPASS","DISCONNECTED","STALE"):
       self.rl.draw_circle(914+self.ox,54+self.oy,15,self.rl.Color(*C_RED))
     if vm["video_text"].startswith("REC"):
@@ -798,6 +1014,12 @@ class RaylibDashboard:
       self.drive(vm)
     elif page == 1:
       self.settings(vm)
+    elif page == 4:
+      self.assist_settings(vm)
+    elif page == 5:
+      self.edit_rule(vm)
+    elif page == 6:
+      self.lights(vm)
     else:
       self.diagnose(vm, page == 3)
     self.rl.end_drawing()
@@ -894,6 +1116,13 @@ def run_screen_ui(data_dir, drm_sock=DRM_SOCK_PATH, drm_device=DRM_DEVICE_PATH, 
           elif action == "sleep_btn":
             power.sleep()
             rl.set_target_fps(4)
+          elif action == "assist_btn":
+            page = 4
+          elif action == "return_settings":
+            page = 1
+          elif page >= 4 and action:
+            page = dash.assist_tap(page, action, data_dir)
+            last_live_t = 0
           elif action in CONTROLS:
             vm = build_view_model(load_live_snapshot(data_dir), sys_info)
             try:

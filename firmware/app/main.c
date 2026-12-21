@@ -21,6 +21,7 @@
 
 #include "firmware/bsp/drivers/can_common.h"
 
+static void fsd_bsp_vehicle_error(void);
 #ifdef STM32H7
   #include "firmware/bsp/drivers/fdcan.h"
 #else
@@ -42,6 +43,11 @@
 #define FAN_FALLBACK_PCT 30U
 
 static FsdFw g_fw;
+static void fsd_bsp_vehicle_error(void) {
+  if (g_fw.vehicle_active) {
+    g_fw.vehicle_failed = true;
+  }
+}
 #ifdef STM32F4
 static void fsd_bsp_can_tx_failed_hook(void) {
   fsd_fw_forward_failed(&g_fw);
@@ -72,12 +78,54 @@ static bool hal_relay_driven(void) {
   return harness.relay_driven;
 }
 
+static bool hal_cancel_vehicle(void) {
+  can_clear(can_queues[FSD_BUS_VEHICLE]);
+  // A configuration write can arrive while 0/2 are forwarding. Never wait
+  // for the optional controller here. A pending abort inhibits further events.
+#ifdef STM32F4
+  if ((CAN2->TSR & CAN_TSR_TME0) == 0U) {
+    CAN2->TSR = CAN_TSR_ABRQ0;
+    return false;
+  }
+#else
+  if (FDCAN2->TXBRP != 0U) {
+    FDCAN2->CCCR |= FDCAN_CCCR_INIT;
+    return false;
+  }
+#endif
+  return true;
+}
+
+static bool hal_vehicle_bus(bool enable) {
+  if (!vehicle_initialized) { return false; }
+  can_clear(can_queues[FSD_BUS_VEHICLE]);
+  const bool cleared = can_abort_hw_tx(1U);
+  can_silent_mask |= CAN_SILENT_BUS1_MASK;
+  if (enable && cleared) {
+    can_silent_mask &= (uint8_t)~CAN_SILENT_BUS1_MASK;
+    if (can_set_speed(1U)) {
+      return true;
+    }
+    can_silent_mask |= CAN_SILENT_BUS1_MASK;
+  }
+  const bool silent = can_set_speed(1U);
+  return !enable && cleared && silent;
+}
+
 static bool hal_can_tx(const CANPacket_t *pkt, uint8_t bus) {
+  // Auxiliary events must not sit behind another event in a software queue.
+  if (bus == FSD_BUS_VEHICLE) {
+#ifdef STM32F4
+    if ((CAN2->TSR & CAN_TSR_TME0) == 0U) { return false; }
+#else
+    if (FDCAN2->TXBRP != 0U) { return false; }
+#endif
+  }
   return can_send_internal(pkt, bus);
 }
 
 static void hal_can_abort_tx(void) {
-  if (!can_abort_all_tx()) {
+  if (!can_abort_party_tx()) {
     g_fw.can_init_diag |= 0x20U;
     /* A controller did not confirm TX clear within the bounded wait: force incremental re-init */
     request_can_reinit();
@@ -143,6 +191,8 @@ static const FsdFwHal fw_hal = {
   .set_relay = hal_set_relay,
   .relay_driven = hal_relay_driven,
   .can_tx = hal_can_tx,
+  .vehicle_bus = hal_vehicle_bus,
+  .cancel_vehicle = hal_cancel_vehicle,
   .can_abort_tx = hal_can_abort_tx,
   .can_mirror = hal_can_mirror,
   .mirror_reset_asm = hal_mirror_reset_asm,

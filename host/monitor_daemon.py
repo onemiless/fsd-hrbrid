@@ -182,6 +182,7 @@ class LiveState:
     self.coop_control = coop_idle()
     self.nag_control = nag_idle()
     self.arm_control = arm_idle()
+    self.assist = {"actual": None, "supported": False, "pending": False}
     self.driver_seen = {}
     self.last_coop_exit = None
 
@@ -223,6 +224,7 @@ class LiveState:
     nc = self.nag_control
     self.nag_control = nag_idle({"desired_nag": nc["desired"], "updated_wall_s": nc["updated_wall_s"],
                                  "source": nc["source"]})
+    self.assist = {"actual": None, "supported": False, "pending": False}
     ac = self.arm_control
     self.arm_control = arm_idle({"arm_while_ap_active": ac["desired"], "updated_wall_s": ac["updated_wall_s"],
                                  "source": ac["source"]})
@@ -242,7 +244,7 @@ class LiveState:
               "snapshot_mono_ns": mono, "snapshot_wall_s": wall / 1e9,
               "driver_seen": dict(self.driver_seen), "last_coop_exit": self.last_coop_exit,
               "coop_control": dict(self.coop_control), "nag_control": dict(self.nag_control),
-              "arm_control": dict(self.arm_control)}
+              "arm_control": dict(self.arm_control), "assist": dict(self.assist)}
 
 
 class MonitorDaemon:
@@ -293,6 +295,9 @@ class MonitorDaemon:
     self.coop_latched = None
     self.nag_latched = None
     self.arm_latched = None
+    self.assist_supported = protocol.fw_supports_assist(info["fw_version"])
+    self.lighting_supported = protocol.fw_supports_assist(info["fw_version"], minimum=(3, 1))
+    self.assist_refused = None
     self.arm_supported = protocol.fw_supports_arm_policy(info["fw_version"])
     self.arm_clear_pending = not self.arm_supported
     self.log(f"monitor: connected {info} session={self.live.session}")
@@ -564,7 +569,36 @@ class MonitorDaemon:
           self.arm_clear_pending = False
           ac["desired"] = False
 
+    actual = desired = None
+    if self.assist_supported:
+      desired = common.read_assist(self.data_dir)
+      try:
+        actual = pc.read_assist(c._t, self.lighting_supported)
+        target = desired if self.lighting_supported else dict(desired, **common.LIGHT_DEFAULTS)
+        if st["harness_status"] and not (st["flags"] & FLAG_MAINT_UNLOCKED):
+          # A pending edit must not block an independent request to turn a feature off.
+          target = dict(actual, ambient=actual["ambient"] and desired["ambient"],
+                        auto_speed=actual["auto_speed"] and desired["auto_speed"])
+        now = self.clock()[0]
+        if target == actual:
+          self.assist_refused = None
+        elif self.assist_refused != target or now >= self.assist_retry_ns:
+          if pc.set_assist(c._t, target, self.lighting_supported) == 0:
+            self.assist_refused = None
+            actual = pc.read_assist(c._t, self.lighting_supported)
+          else:
+            self.assist_refused = target
+            self.assist_retry_ns = now + 5_000_000_000
+      except protocol.ProtocolError:
+        # Do not reconnect a healthy monitor repeatedly on a mismatched optional protocol.
+        self.assist_supported = False
+        actual = None
+        self._record_error()
+
     with self.live.lock:
+      self.live.assist = {"actual": actual, "supported": self.assist_supported,
+                          "lighting_supported": self.assist_supported and self.lighting_supported,
+                          "pending": self.assist_supported and actual != desired}
       self.live.coop_control = cc
       self.live.nag_control = nc
       self.live.arm_control = ac

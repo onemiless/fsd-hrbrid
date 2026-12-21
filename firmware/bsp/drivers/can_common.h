@@ -120,6 +120,8 @@ bus_config_t bus_config[PANDA_CAN_CNT] = {
   { .bus_lookup = 2U, .can_num_lookup = 2U, .can_speed = 5000U, .can_data_speed = 20000U, .canfd_auto = false, .canfd_enabled = false, .brs_enabled = false, .canfd_non_iso = false },
 };
 
+static volatile bool vehicle_initialized;
+
 // (Re)initialize one CAN controller; each blocking wait inside is bounded by CAN_INIT_TIMEOUT_MS
 bool can_init_bus(uint8_t can_number) {
   bool ret = false;
@@ -130,6 +132,7 @@ bool can_init_bus(uint8_t can_number) {
     #endif
     can_clear(can_queues[can_number]);
     ret = can_init(can_number);
+    if (can_number == 1U) { vehicle_initialized = ret; }
   }
   return ret;
 }
@@ -150,12 +153,12 @@ bool can_init_all(void) {
 // Per-driver (bxcan.h / fdcan.h): cancel whatever sits in the controller's TX mailboxes / FIFO
 bool can_abort_hw_tx(uint8_t can_number);
 
-// Relay release: no forward may reach a bus once the split closes. Clears every software TX
-// queue, then aborts the hardware TX state. Returns true only if every controller confirmed clear.
-bool can_abort_all_tx(void) {
+// Only failed party aborts may request a global re-init. Bus 1 is cancelled separately.
+bool can_abort_party_tx(void) {
   bool all_ok = true;
   ENTER_CRITICAL();
   for (uint8_t i = 0U; i < PANDA_CAN_CNT; i++) {
+    if ((CAN_REQUIRED_MASK & (1U << i)) == 0U) { continue; }
     can_clear(can_queues[i]);
     if (!can_abort_hw_tx(i)) {
       all_ok = false;

@@ -51,6 +51,12 @@ static void m_set_relay(bool intercept) {
   hw.relay = intercept;
 }
 static bool m_relay_driven(void) { return hw.relay && !hw.relay_readback_broken; }
+static bool vehicle_fail;
+static bool m_cancel_vehicle(void) { return !vehicle_fail; }
+static bool m_vehicle_bus(bool enabled) {
+  ASSERT_TRUE(!enabled || !hw.relay);
+  return !vehicle_fail;
+}
 static bool m_can_tx(const CANPacket_t *pkt, uint8_t bus) {
   if (hw.tx_fail) {
     return false;
@@ -107,6 +113,8 @@ static const FsdFwHal mock_hal = {
   .set_relay = m_set_relay,
   .relay_driven = m_relay_driven,
   .can_tx = m_can_tx,
+  .vehicle_bus = m_vehicle_bus,
+  .cancel_vehicle = m_cancel_vehicle,
   .can_abort_tx = m_can_abort_tx,
   .can_mirror = m_can_mirror,
   .mirror_reset_asm = m_mirror_reset_asm,
@@ -1232,7 +1240,7 @@ static void test_m3_default_boot_parked_toggle(void) {
   if (FSD_PASSIVE_LISTEN_ONLY) {
     ASSERT_EQ(strcmp(FSD_FW_VERSION_STR, "fsd-hybrid-m2a-listen"), 0);
   } else if (FSD_ALLOW_M3_COOP) {
-    ASSERT_EQ(strcmp(FSD_FW_VERSION_STR, "fsd-hybrid-m3.3.0"), 0);
+    ASSERT_EQ(strcmp(FSD_FW_VERSION_STR, "fsd-hybrid-m3.3.1"), 0);
   } else {
     ASSERT_EQ(strcmp(FSD_FW_VERSION_STR, "fsd-hybrid-m2a"), 0);
   }
@@ -1372,7 +1380,140 @@ static void test_arm_policy_request(void) {
   ASSERT_EQ(fw.ctx.state, HYBRID_STATE_PASSTHROUGH);
 }
 
+static void test_vehicle_assist(void) {
+  FsdFw fw;
+  TestBusSim sim = {0};
+  uint8_t resp[64];
+  fw_reset(&fw, FSD_FW_HW_TYPE_DOS);
+  ASSERT_EQ(ctrl(&fw, 0xA9U, 0U, 0U, resp, 0U), 30U);
+  ASSERT_EQ(resp[0], 0U);
+  ASSERT_EQ(resp[6], 127U);
+  ctrl(&fw, 0xAAU, 0U, 0U, resp, 0U);
+  ctrl(&fw, 0xABU, 3U, 0U, resp, 0U);
+  ASSERT_EQ(resp[0], FSD_HOST_ERR_DISABLED_IN_ROUTE1);
+  fw.allow_m3_coop = true;
+  fw.can_ready = true;
+  ctrl(&fw, 0xAAU, 0U, 0U, resp, 0U);
+  ctrl(&fw, 0xAAU, 30U, 4U, resp, 0U);
+  ASSERT_EQ(resp[0], FSD_HOST_ERR_UNKNOWN_CMD);
+  ctrl(&fw, 0xABU, 3U, 0U, resp, 0U);
+  ASSERT_EQ(resp[0], FSD_HOST_ERR_UNKNOWN_CMD);
+  ctrl(&fw, 0xAAU, 0U, 0U, resp, 0U);
+  ctrl(&fw, 0xAAU, 30U, 5U, resp, 0U);
+  ctrl(&fw, 0xAAU, 50U, (uint16_t)-5, resp, 0U);
+  const uint8_t style[] = {85U, 15U, 0x11U, 0x55U, 0xFFU};
+  for (uint16_t i = 0; i < sizeof(style); ++i) {
+    ctrl(&fw, 0xAAU, 0x100U + i, style[i], resp, 0U);
+    ASSERT_EQ(resp[0], FSD_HOST_OK);
+  }
+  ctrl_on(&fw, FSD_FW_TRANSPORT_SPI, 0xABU, 3U, 0U, resp, 0U);
+  ASSERT_EQ(resp[0], FSD_HOST_ERR_UNKNOWN_CMD);
+  ctrl(&fw, 0xABU, 3U, 0U, resp, 0U);
+  ASSERT_EQ(resp[0], FSD_HOST_OK);
+  ctrl(&fw, 0xA9U, 0U, 0U, resp, 0U);
+  ASSERT_EQ(resp[0], 3U);
+  ASSERT_EQ(resp[6], 5U);
+  ASSERT_EQ(resp[10], 251U);
+  ASSERT_EQ(ctrl(&fw, 0xA9U, 1U, 0U, resp, 0U), 35U);
+  ASSERT_EQ(memcmp(resp+30, style, 5), 0);
+  ctrl(&fw, 0xAAU, 0U, 0U, resp, 0U);
+  ctrl(&fw, 0xAAU, 0x100U, 99U, resp, 0U);
+  ASSERT_EQ(resp[0], FSD_HOST_ERR_UNKNOWN_CMD);
+  ctrl(&fw, 0xABU, 3U, 0U, resp, 0U);
+  ASSERT_EQ(resp[0], FSD_HOST_ERR_UNKNOWN_CMD);
+  fw_tick(&fw, &sim);
+  ASSERT_TRUE(!fw.vehicle_active);
+  FsdCanPacket lamp = {.bus=1U, .addr=0x679U, .len=7U, .ts_us=sim.now_us};
+  fw_rx(&fw, &lamp);
+  fw_arm(&fw, &sim, 10.0f);
+  lamp.ts_us = sim.now_us;
+  ASSERT_TRUE(fw.vehicle_active);
+  fw_rx(&fw, &lamp);
+  FsdCanPacket das = make_0x39b(FSD_AP_AVAILABLE, 0U, 0U, 1U, 0U, 50U, sim.cnt_39b++ & 15U, sim.now_us);
+  fw_rx(&fw, &das);
+  ASSERT_EQ(fsd_fw_speed_target(&fw), 45U);
+  fw_tick(&fw, &sim);
+  ASSERT_EQ(hw.last_tx_bus, 1U);
+  ASSERT_EQ(hw.last_tx.addr, 0x679U);
+  ASSERT_EQ(memcmp(hw.last_tx.data + 1, style + 2, 3), 0);
+  ASSERT_EQ(hw.last_tx.data[4] & 127U, 15U);
+  ASSERT_TRUE(can_wire_check_checksum(&hw.last_tx));
+  Cycle c = CYC_IDLE_DRIVE;
+  c.skip = SKIP_286 | SKIP_39B;
+  c.v = 10.0f;
+  FsdCanPacket wheel = {.bus=1U, .addr=0x3C2U, .len=8U, .data={1U}};
+  for (int i = 0; i < 26; i++) {
+    (void)fw_cycle(&fw, &sim, &c);
+    // fw_cycle advances the DI counter even when SKIP_286 suppresses the frame.
+    FsdCanPacket di = make_0x286(2U, 0U, (sim.cnt_286 - 1U) & 15U, sim.now_us);
+    di.data[2] = 30U;
+    di.data[3] = 1U;
+    di.data[0] = fsd_tesla_compute_checksum(&di);
+    fw_rx(&fw, &di);
+    das = make_0x39b(FSD_AP_AVAILABLE, 0U, 0U, 0U, 0U, 30U, sim.cnt_39b++ & 15U, sim.now_us);
+    fw_rx(&fw, &das);
+    wheel.ts_us = sim.now_us;
+    fw_rx(&fw, &wheel);
+    if (i < 25) { ASSERT_TRUE(hw.last_tx.addr != 0x3C2U); }
+  }
+  ASSERT_EQ(fsd_fw_speed_target(&fw), 35U);
+  ASSERT_EQ(hw.last_tx_bus, 1U);
+  ASSERT_EQ(hw.last_tx.addr, 0x3C2U);
+  ASSERT_EQ(hw.last_tx.data[3], 1U);
+  ASSERT_TRUE(can_wire_check_checksum(&hw.last_tx));
+  ctrl(&fw, 0xAAU, 0U, 0U, resp, sim.now_us);
+  ctrl(&fw, 0xABU, 3U, 0U, resp, sim.now_us);
+  ASSERT_EQ(resp[0], FSD_HOST_ERR_LOCKED_DRIVING);
+  ASSERT_EQ(fsd_fw_speed_target(&fw), 35U);
+  ctrl(&fw, 0xAAU, 0U, 0U, resp, sim.now_us);
+  ctrl(&fw, 0xAAU, 30U, 5U, resp, sim.now_us);
+  ctrl(&fw, 0xAAU, 50U, (uint16_t)-5, resp, sim.now_us);
+  ctrl(&fw, 0xABU, 0U, 0U, resp, sim.now_us);
+  ASSERT_EQ(resp[0], FSD_HOST_OK);
+  ASSERT_TRUE(!fw.assist_flags && fw.relay_engaged);
+  fsd_fw_drop_relay(&fw);
+  ASSERT_TRUE(!fw.vehicle_active);
+}
+
+static void test_vehicle_isolation(void) {
+  for (int failure = 0; failure < 4; failure++) {
+    FsdFw fw;
+    TestBusSim sim = {0};
+    fw_reset(&fw, FSD_FW_HW_TYPE_DOS);
+    fw.assist_flags = 3U;
+    fw_tick(&fw, &sim);
+    FsdCanPacket lamp = {.bus=1U, .addr=0x679U, .len=7U};
+    fw_rx(&fw, &lamp);
+    vehicle_fail = failure == 0;
+    fw_arm(&fw, &sim, 20.0f);
+    ASSERT_EQ(fw.vehicle_active, !vehicle_fail);
+    if (failure == 1) {
+      hw.tx_fail = true;
+      fsd_fw_vehicle_tx(&fw, &lamp);
+      hw.tx_fail = false;
+    } else if (failure == 2) {
+      fw.vehicle_failed = true;  // bus-off IRQ
+    } else if (failure == 3) {
+      vehicle_fail = true;
+      uint8_t resp[64];
+      fw.allow_m3_coop = true;
+      ctrl(&fw, 0xAAU, 0U, 0U, resp, sim.now_us);
+      ctrl(&fw, 0xABU, 0U, 0U, resp, sim.now_us);
+      ASSERT_EQ(resp[0], FSD_HOST_OK);
+    }
+    const uint32_t before0 = fw.can_fwd_cnt[0], before2 = fw.can_fwd_cnt[2];
+    fw_run(&fw, &sim, &CYC_IDLE_DRIVE, 10);
+    ASSERT_TRUE(fw.can_fwd_cnt[0] > before0 && fw.can_fwd_cnt[2] > before2);
+    ASSERT_TRUE(fw.relay_engaged && hw.relay && fw.can_ready && !fw.ctx.fault_mask);
+    ASSERT_EQ(fw.tx_overflow_cnt, 0U);
+    if (failure != 1) { ASSERT_TRUE(fw.vehicle_failed); }
+  }
+  vehicle_fail = false;
+}
+
 int main(void) {
+  test_vehicle_isolation();
+  test_vehicle_assist();
   test_hw4_das_status_cadence();
   test_can_wire_layout();
   test_default_m2_passthrough_bit_exact();

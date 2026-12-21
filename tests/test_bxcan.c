@@ -18,7 +18,8 @@ static CAN_TypeDef regs[PANDA_CAN_CNT];
 #define CAN3 (&regs[2])
 static can_health_t can_health[PANDA_CAN_CNT];
 static struct { unsigned call_rate; } interrupts[128];
-static unsigned done, failed;
+static unsigned done, failed, vehicle_errors;
+static void fsd_bsp_vehicle_error(void) { ++vehicle_errors; }
 #define CANIF_FROM_CAN_NUM(n) cans[n]
 #define BUS_NUM_FROM_CAN_NUM(n) (n)
 #define REGISTER_INTERRUPT(irq, handler, rate, fault) (void)handler;
@@ -89,6 +90,16 @@ int main(void) {
   assert(can_abort_hw_tx(0));
   process_can(0);
   assert(done == 2U && failed == 4U);
+  CAN2->ESR = CAN_ESR_BOFF | CAN_ESR_EWGF;
+  CAN2->TSR = 0U;
+  CAN2_SCE_IRQ_Handler();
+  assert(vehicle_errors == 1 && CAN2->TSR == CAN_TSR_ABRQ0);
+  CAN2->TSR = EMPTY | CAN_TSR_RQCP0 | CAN_TSR_TERR0;
+  CAN2_TX_IRQ_Handler();
+  assert(can_health[1].total_tx_lost_cnt == 1U && failed == 4U);
+  CAN3->TSR = EMPTY | CAN_TSR_RQCP0 | CAN_TSR_TERR0;
+  CAN3_TX_IRQ_Handler();
+  assert(failed == 5U);
   puts("test_bxcan: OK");
   return 0;
 }

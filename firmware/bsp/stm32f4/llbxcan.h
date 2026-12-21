@@ -37,8 +37,9 @@ bool llcan_set_speed(CAN_TypeDef *CANx, uint32_t speed, bool loopback, bool sile
       register_set_bits(&(CANx->BTR), CAN_BTR_SILM);
     }
 
-    // reset
-    register_set(&(CANx->MCR), CAN_MCR_TTCM | CAN_MCR_ABOM, 0x180FFU);
+    // Do not retransmit stale wheel or lighting events on the optional Vehicle bus.
+    const uint32_t one_shot = (CANx == CAN2) ? CAN_MCR_NART : 0U;
+    register_set(&(CANx->MCR), CAN_MCR_TTCM | CAN_MCR_ABOM | one_shot, 0x180FFU);
 
     timeout_counter = 0U;
     while(((CANx->MSR & CAN_MSR_INAK) == CAN_MSR_INAK)) {

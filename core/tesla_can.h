@@ -150,6 +150,7 @@ typedef struct {
   uint8_t autopark_state;
   bool cruise_enabled;
   bool summon_now;
+  uint16_t digital_speed_half; /* DI_digitalSpeed, 0.5 display units */
   bool speed_units_kph;   /* DI_speedUnits (bit 24): 0 = MPH, 1 = KPH */
   uint8_t counter;
 } FsdDiStateMsg;
@@ -449,6 +450,7 @@ static inline bool fsd_decode_di_state(const FsdCanPacket *pkt, FsdDiStateMsg *o
   out->autopark_state = autopark;
   out->cruise_enabled = (cruise == 2U) || (cruise == 3U) || (cruise == 4U) || (cruise == 6U) || (cruise == 7U);
   out->summon_now = (autopark == 3U) || (autopark == 4U) || (autopark == 9U);
+  out->digital_speed_half = (uint16_t)(((uint16_t)pkt->data[2] << 1U) | (pkt->data[1] >> 7U));
   out->speed_units_kph = (pkt->data[3] & 0x01U) != 0U;
   out->counter = (uint8_t)(pkt->data[1] & 0x0FU);
   return true;

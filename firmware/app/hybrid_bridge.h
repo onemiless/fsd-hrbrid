@@ -7,6 +7,8 @@
 
 #include "core/hybrid_fsm.h"
 #include "firmware/app/can_wire.h"
+#include "firmware/app/ambient.h"
+#include "firmware/app/speed_wheel.h"
 
 /*
  * Pure, host-testable firmware integration layer around FsdHybridContext.
@@ -50,7 +52,7 @@
 #if FSD_PASSIVE_LISTEN_ONLY
 #define FSD_FW_VERSION_STR "fsd-hybrid-m2a-listen"
 #elif FSD_ALLOW_M3_COOP
-#define FSD_FW_VERSION_STR "fsd-hybrid-m3.3.0"
+#define FSD_FW_VERSION_STR "fsd-hybrid-m3.3.1"
 #else
 #define FSD_FW_VERSION_STR "fsd-hybrid-m2a"
 #endif
@@ -76,6 +78,9 @@
 #define FSD_REQ_CONFIG_COMMIT   0xA5U
 #define FSD_REQ_SET_RUNTIME_MODES 0xA6U
 #define FSD_REQ_SET_ARM_POLICY  0xA7U
+#define FSD_REQ_ASSIST_READ     0xA9U
+#define FSD_REQ_ASSIST_STAGE    0xAAU
+#define FSD_REQ_ASSIST_COMMIT   0xABU
 #define FSD_REQ_GET_MICROS      0xA8U
 #define FSD_REQ_SET_FAN_POWER   0xB1U
 #define FSD_REQ_GET_FAN_RPM     0xB2U
@@ -130,6 +135,8 @@ typedef struct {
   void (*set_relay)(bool intercept);               /* Drive harness intercept relay */
   bool (*relay_driven)(void);                      /* Commanded coil state only (no contact feedback) */
   bool (*can_tx)(const CANPacket_t *pkt, uint8_t bus); /* Internal forward TX; false on queue full */
+  bool (*vehicle_bus)(bool enable);
+  bool (*cancel_vehicle)(void);
   void (*can_abort_tx)(void);                      /* Drop every queued + in-mailbox forward TX */
   bool (*can_mirror)(const CANPacket_t *pkt);      /* Host RX mirror; false on queue full */
   void (*mirror_reset_asm)(uint8_t transport);     /* Reset one transport's mirror reassembly only */
@@ -213,6 +220,15 @@ typedef struct {
   FsdTelemetryV1 telem_stage[FSD_FW_TRANSPORT_CNT];
   bool telem_staged[FSD_FW_TRANSPORT_CNT];
   FsdHybridConfig cfg_stage;
+  FsdAmbient ambient;
+  FsdLampStyle lamp_style, staged_lamp[FSD_FW_TRANSPORT_CNT];
+  FsdSpeedWheel wheel;
+  bool vehicle_active, vehicle_failed, vehicle_seen;
+  uint32_t vehicle_seen_us;
+  uint8_t assist_flags;
+  int8_t offsets[29]; /* limit = (index + 1) * 5, INT8_MAX means unconfigured */
+  int8_t staged_offsets[FSD_FW_TRANSPORT_CNT][29];
+  bool staging[FSD_FW_TRANSPORT_CNT];
 } FsdFw;
 
 static inline void fsd_fw_put_u16(uint8_t *dst, uint16_t v) {
@@ -228,8 +244,11 @@ static inline void fsd_fw_put_u32(uint8_t *dst, uint32_t v) {
 }
 
 /* Boot pass-through (cfg.enabled = 0) unless FSD_DEFAULT_COOP_ENABLED; config changes are RAM-only */
+FSD_FW_STATIC_ASSERT(sizeof(FsdLampStyle) == 5U, lamp_wire_size);
 static inline void fsd_fw_init(FsdFw *fw, const FsdFwHal *hal, uint8_t hw_type) {
   memset(fw, 0, sizeof(*fw));
+  fw->lamp_style = (FsdLampStyle){100U, 30U, {255U, 0U, 0U}};
+  memset(fw->offsets, INT8_MAX, sizeof(fw->offsets));
   fw->hal = *hal;
   fw->hw_type = hw_type;
   fw->allow_m3_coop = (FSD_ALLOW_M3_COOP != 0);
@@ -243,12 +262,46 @@ static inline void fsd_fw_relay_malfunction(FsdFw *fw) {
   fsd_hybrid_enter_fault(&fw->ctx, FSD_FAULT_RELAY_MALFUNCTION);
 }
 
+static inline void fsd_fw_stop_vehicle(FsdFw *fw) {
+  if (fw->vehicle_active) {
+    fw->vehicle_active = false;
+    fw->vehicle_failed |= !fw->hal.vehicle_bus(false);
+  }
+  fw->vehicle_seen = false;
+  fw->ambient = (FsdAmbient){0};
+  fw->wheel = (FsdSpeedWheel){0};
+}
+
+static inline void fsd_fw_vehicle_tx(FsdFw *fw, const FsdCanPacket *msg) {
+  CANPacket_t tx = {0};
+  tx.bus = FSD_BUS_VEHICLE;
+  tx.addr = msg->addr;
+  tx.data_len_code = msg->len;
+  memcpy(tx.data, msg->data, msg->len);
+  can_wire_set_checksum(&tx);
+  if (!fw->hal.can_tx(&tx, FSD_BUS_VEHICLE)) {
+    if (msg->addr == 0x3C2U) {
+      fw->wheel.blocked = true;
+    }
+  }
+}
+
+static inline uint8_t fsd_fw_speed_target(const FsdFw *fw) {
+  const uint8_t limit = fw->ctx.last_das_status.fused_speed_limit_kph;
+  if ((limit == 0U) || (limit > 145U) || ((limit % 5U) != 0U)) {
+    return 0U;
+  }
+  const int8_t offset = fw->offsets[(limit / 5U) - 1U];
+  return (offset == INT8_MAX) ? 0U : (uint8_t)(limit + offset);
+}
+
 /* Physical bypass: close the relay and cancel every forward still queued or in a TX mailbox */
 static inline void fsd_fw_drop_relay(FsdFw *fw) {
   fw->relay_engaged = false;
   fw->relay_settled = false;
   fw->hal.set_relay(false);
   fw->hal.can_abort_tx();
+  fsd_fw_stop_vehicle(fw);
   fw->tx_aborted_cnt++;
   if (fw->x488_tx_inflight_cnt > 0U) {
     /* Queued 0x488 frame(s) may have been canceled before reaching the wire: clear TX ref + record abort */
@@ -373,6 +426,21 @@ static inline void fsd_fw_on_can_rx(FsdFw *fw, const CANPacket_t *rx, uint32_t n
     }
 
     dest = fsd_hybrid_process_rx_and_fwd(&fw->ctx, &pkt);
+    if ((bus == FSD_BUS_VEHICLE) && !pkt.extended && !rx->returned && !rx->rejected &&
+        fw->can_ready && fw->harness_status != FSD_FW_HARNESS_NC) {
+      fw->vehicle_seen = true;
+      fw->vehicle_seen_us = now_us;
+    }
+    if (fw->vehicle_active && !fw->vehicle_failed && fw->relay_settled && fw->ctx.intercept_settled && fw->ctx.ignition_drive &&
+        (bus == FSD_BUS_VEHICLE) && !pkt.extended && !rx->returned && !rx->rejected) {
+      if (fw->assist_flags & 1U) {
+        fsd_ambient_rx(&fw->ambient, &pkt);
+      }
+      FsdCanPacket wheel;
+      if ((fw->assist_flags & 2U) && fsd_speed_wheel(&fw->wheel, &fw->ctx, &pkt, fsd_fw_speed_target(fw), &wheel)) {
+        fsd_fw_vehicle_tx(fw, &wheel);
+      }
+    }
     memcpy(tx.data, pkt.data, len);
     modified = memcmp(tx.data, rx->data, len) != 0;
     if (is_x488) {
@@ -452,8 +520,21 @@ static inline void fsd_fw_tick_10hz(FsdFw *fw, uint32_t now_us, uint8_t harness_
     fsd_fw_relay_malfunction(fw);
   }
 
+  if (!can_ready || harness_status == FSD_FW_HARNESS_NC || fsd_elapsed_us(now_us, fw->vehicle_seen_us) > 1000000U) {
+    fw->vehicle_seen = false;
+  }
   const bool want = !FSD_PASSIVE_LISTEN_ONLY && fsd_hybrid_want_relay_intercept(&fw->ctx);
+  if (!fw->vehicle_seen && fw->vehicle_active) {
+    fw->wheel.idle.len = 0U;
+    fw->wheel.target = 0U;
+    if (fw->wheel.pending) { fw->wheel.blocked = true; }
+  }
   if (want && !fw->relay_engaged) {
+    // Mode changes can wait for INAK. Complete them before opening the forwarding path.
+    if (fw->assist_flags && fw->vehicle_seen) {
+      fw->vehicle_active = fw->hal.vehicle_bus(true);
+      fw->vehicle_failed = !fw->vehicle_active;
+    }
     fw->relay_engaged_ts_us = now_us;
     fw->relay_settled = false;
   }
@@ -463,6 +544,16 @@ static inline void fsd_fw_tick_10hz(FsdFw *fw, uint32_t now_us, uint8_t harness_
   fw->hal.set_relay(want); /* Re-asserted every tick */
   fw->relay_engaged = want && fw->can_ready; /* HAL clears readiness on split failure */
   (void)fsd_fw_relay_settled(fw, now_us);
+  if (fw->vehicle_active && !fw->relay_engaged) {
+    fsd_fw_stop_vehicle(fw);
+  }
+  if (fw->vehicle_active && !fw->vehicle_failed && fw->relay_settled && fw->ctx.intercept_settled &&
+      fw->ctx.ignition_drive && (fw->assist_flags & 1U)) {
+    FsdCanPacket lamp;
+    if (fsd_ambient_tick(&fw->ambient, &fw->lamp_style, &fw->ctx, now_us, &lamp)) {
+      fsd_fw_vehicle_tx(fw, &lamp);
+    }
+  }
 
   fw->tick_div++;
   if (fw->tick_div >= FSD_FW_TICKS_PER_S) {
@@ -500,6 +591,9 @@ static inline FsdFwStatusV1 fsd_fw_build_status(FsdFw *fw, uint32_t now_us) {
   if (fw->ctx.ignition_drive)                     { flags |= FSD_FW_FLAG_IGNITION_DRIVE; }
   if (fw->ctx.cfg.enabled != 0U)                  { flags |= FSD_FW_FLAG_COOP_ENABLED; }
   if (fsd_host_maintenance_unlocked(&g))          { flags |= FSD_FW_FLAG_MAINT_UNLOCKED; }
+  if (fw->vehicle_active && !fw->vehicle_failed && fw->vehicle_seen) { flags |= (1U << 11); }
+  if (fw->vehicle_failed) { flags |= (1U << 12); }
+  if (fw->wheel.blocked) { flags |= (1U << 13); }
   if (fw->recent_host_ping)                       { flags |= FSD_FW_FLAG_HOST_PING; }
   if (fw->telem_staged[FSD_FW_TRANSPORT_USB] || fw->telem_staged[FSD_FW_TRANSPORT_SPI]) {
     flags |= FSD_FW_FLAG_TELEM_STAGED;
@@ -653,6 +747,67 @@ static inline uint32_t fsd_fw_on_host_control(FsdFw *fw, uint8_t transport, uint
         fw->cfg_stage = ctx->cfg;
       }
       break;
+
+    case FSD_REQ_ASSIST_READ:
+      resp[0] = fw->assist_flags;
+      memcpy(resp + 1, fw->offsets, sizeof(fw->offsets));
+      n = 1U + sizeof(fw->offsets);
+      if (param1 == 1U) {
+        memcpy(resp + n, &fw->lamp_style, sizeof(fw->lamp_style));
+        n += sizeof(fw->lamp_style);
+      }
+      break;
+
+    case FSD_REQ_ASSIST_STAGE: {
+      const int16_t offset = (int16_t)param2;
+      const int target = (int)param1 + offset;
+      if ((param1 == 0U) && (param2 == 0U)) {
+        memset(fw->staged_offsets[transport], INT8_MAX, sizeof(fw->offsets));
+        fw->staged_lamp[transport] = fw->lamp_style;
+        fw->staging[transport] = true;
+      } else if (fw->staging[transport] && (param1 >= 0x100U) && (param1 <= 0x104U)) {
+        if ((param2 > 255U) || ((param1 < 0x102U) && ((param2 > 100U) || (param2 % 5U)))) {
+          fw->staging[transport] = false;
+        } else {
+          ((uint8_t *)&fw->staged_lamp[transport])[param1 - 0x100U] = (uint8_t)param2;
+        }
+      } else if (!fw->staging[transport] || (param1 < 5U) || (param1 > 145U) || (param1 % 5U) ||
+                 (offset < -30) || (offset > 30) || (offset % 5) || (target < 5) || (target > 145)) {
+        fw->staging[transport] = false;
+      } else {
+        fw->staged_offsets[transport][param1 / 5U - 1U] = (int8_t)offset;
+      }
+      n = fsd_fw_gate_reply(fw->staging[transport] ? FSD_HOST_OK : FSD_HOST_ERR_UNKNOWN_CMD, resp);
+      break;
+    }
+
+    case FSD_REQ_ASSIST_COMMIT: {
+      const bool staged = fw->staging[transport];
+      fw->staging[transport] = false;
+      const FsdHostGateContext gate = fsd_hybrid_host_gate_ctx(ctx, now_us);
+      const bool changed = memcmp(fw->offsets, fw->staged_offsets[transport], sizeof(fw->offsets)) != 0;
+      const bool style_changed = memcmp(&fw->lamp_style, &fw->staged_lamp[transport], sizeof(fw->lamp_style)) != 0;
+      if (!staged || (param1 > 3U) || param2) {
+        n = fsd_fw_gate_reply(FSD_HOST_ERR_UNKNOWN_CMD, resp);
+      } else if (!fw->allow_m3_coop || FSD_PASSIVE_LISTEN_ONLY) {
+        n = fsd_fw_reject(fw, request, resp);
+      } else if ((style_changed || changed || (param1 & ~fw->assist_flags)) &&
+                 ((fw->harness_status != FSD_FW_HARNESS_NC) || !fw->can_ready) &&
+                 !fsd_host_maintenance_unlocked(&gate)) {
+        n = fsd_fw_gate_reply(FSD_HOST_ERR_LOCKED_DRIVING, resp);
+      } else {
+        if (fw->vehicle_active && (changed || (fw->assist_flags != param1)) && !fw->hal.cancel_vehicle()) {
+          fw->vehicle_failed = true;
+        }
+        if (!(param1 & 1U)) { fw->ambient = (FsdAmbient){0}; }
+        if (changed || !(param1 & 2U)) { fw->wheel = (FsdSpeedWheel){0}; }
+        fw->lamp_style = fw->staged_lamp[transport];
+        fw->assist_flags = (uint8_t)param1;
+        memcpy(fw->offsets, fw->staged_offsets[transport], sizeof(fw->offsets));
+        n = fsd_fw_gate_reply(FSD_HOST_OK, resp);
+      }
+      break;
+    }
 
     case FSD_REQ_GET_MICROS:
       fsd_fw_put_u32(resp, now_us);

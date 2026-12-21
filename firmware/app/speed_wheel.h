@@ -1,0 +1,94 @@
+#pragma once
+
+#include "core/hybrid_fsm.h"
+
+typedef struct {
+  FsdCanPacket idle;
+  uint32_t since_us;
+  uint8_t target;
+  uint16_t observed_half;
+  int8_t pending;
+  bool blocked;
+} FsdSpeedWheel;
+
+/* Called only for received Vehicle frames, never for TX receipts. */
+static inline bool fsd_speed_wheel(FsdSpeedWheel *w, const FsdHybridContext *ctx,
+                                   const FsdCanPacket *rx, uint8_t target_kph, FsdCanPacket *out) {
+  if ((rx->bus != FSD_BUS_VEHICLE) || rx->extended || (rx->len != 8U)) {
+    return false;
+  }
+  const uint32_t now = rx->ts_us;
+  const FsdDiStateMsg *di = &ctx->last_di_state;
+  const FsdRxSlot *slot = &ctx->safety.slots[FSD_RX_SLOT_DI_STATE];
+  /* Only a confirmed exit from cruise releases a driver override or lost feedback lock. */
+  if ((di->cruise_state == 1U) && fsd_safety_slot_valid(slot) &&
+      (fsd_elapsed_us(now, slot->last_ts_us) <= slot->coop_fresh_us)) {
+    *w = (FsdSpeedWheel){0};
+    return false;
+  }
+
+  if (fsd_elapsed_us(now, w->idle.ts_us) > 1500000U) {
+    w->idle.len = 0U;
+    w->target = 0U;
+  }
+  if ((rx->addr == 0x3C2U) && ((rx->data[0] & 3U) == 1U)) {
+    if ((rx->data[3] & 0x3FU) != 0U) {
+      w->blocked = true;
+    } else {
+      w->idle = *rx;
+    }
+  }
+
+  const uint16_t speed = di->digital_speed_half;
+  const uint32_t elapsed = fsd_elapsed_us(now, w->since_us);
+  if (w->pending != 0) {
+    if (elapsed >= 1200000U) {
+      w->blocked = true;
+    } else if (speed != w->observed_half && fsd_safety_slot_valid(slot) &&
+               (fsd_elapsed_us(now, slot->last_ts_us) < elapsed)) {
+      /* A larger or opposite change belongs to the driver, not this detent. */
+      if ((int)speed - (int)w->observed_half != 2 * w->pending) {
+        w->blocked = true;
+      }
+      w->pending = 0;
+      w->observed_half = speed;
+    }
+  } else if (w->observed_half && (speed != w->observed_half) && fsd_safety_slot_valid(slot)) {
+    w->blocked = true;
+  }
+
+  const uint8_t ap = ctx->last_das_status.autopilot_state;
+  if (w->blocked || !w->idle.len || (target_kph < 5U) || (target_kph > 145U) ||
+      (ctx->state != HYBRID_STATE_PASSTHROUGH) || ctx->fault_mask || !ctx->harness_ready ||
+      !ctx->ignition_drive || !ctx->intercept_settled || fsd_hybrid_stock_parking(ctx) ||
+      ((ap != FSD_AP_DISABLED) && (ap != FSD_AP_AVAILABLE)) || ctx->aeb_active ||
+      ctx->last_das_ctrl.aeb_event || !ctx->last_das_status.fused_speed_limit_kph ||
+      !di->speed_units_kph || (di->cruise_state != 2U) || !speed || (speed > 300U) ||
+      !ctx->gear_fresh || (fsd_elapsed_us(now, ctx->gear_last_ts_us) > 100000U) ||
+      (ctx->last_di_sys.gear != FSD_GEAR_D) || !ctx->last_di_sys.accel_pedal_valid ||
+      ctx->last_di_sys.accel_pedal_pos_raw || ctx->last_di_speed.gas_pressed ||
+      ctx->last_esp_status.brake_pressed || ctx->last_esp_b.standstill ||
+      !fsd_safety_coop_fresh(&ctx->safety, now) || !fsd_safety_arming_samples_ok(&ctx->safety)) {
+    w->target = 0U;
+    return false;
+  }
+  if (w->pending) {
+    return false;
+  }
+  if (target_kph != w->target) {
+    w->target = target_kph;
+    w->observed_half = speed;
+    w->since_us = now;
+    return false;
+  }
+  const int delta = (int)target_kph * 2 - (int)speed;
+  if ((elapsed < 500000U) || ((delta > -2) && (delta < 2))) {
+    return false;
+  }
+  w->pending = delta > 0 ? 1 : -1;
+  w->since_us = now;
+  *out = w->idle;
+  out->ts_us = now;
+  out->data[3] = (uint8_t)((out->data[3] & 0xC0U) | ((uint8_t)w->pending & 0x3FU));
+  return true;
+}

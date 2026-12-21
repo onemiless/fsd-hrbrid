@@ -57,10 +57,13 @@ void update_can_health_pkt(uint8_t can_number, uint32_t ir_reg) {
     }
     CANx->MSR = CAN_MSR_ERRI;
     // EWGF is shared by REC and TEC. An RX warning must not abort a healthy forward.
-    // For severe errors release the relay first, then cancel through can_abort_all_tx.
-    if (((can_health[can_number].transmit_error_cnt >= 96U) || can_health[can_number].bus_off) &&
-        (BUS_NUM_FROM_CAN_NUM(can_number) != 1U) && ((CANx->TSR & CAN_TSR_TME0) == 0U)) {
-      fsd_bsp_can_tx_failed_hook();
+    if ((can_health[can_number].transmit_error_cnt >= 96U) || can_health[can_number].bus_off) {
+      if (BUS_NUM_FROM_CAN_NUM(can_number) == 1U) {
+        fsd_bsp_vehicle_error();
+        if (!(CANx->TSR & CAN_TSR_TME0)) { CANx->TSR = CAN_TSR_ABRQ0; }
+      } else if (!(CANx->TSR & CAN_TSR_TME0)) {
+        fsd_bsp_can_tx_failed_hook();
+      }
     }
   }
 }

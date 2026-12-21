@@ -16,7 +16,7 @@ import struct
 import time
 from collections import deque
 
-from host import protocol
+from host import common, protocol
 from host.protocol import ProtocolError, crc32
 
 VID = 0x3801
@@ -660,6 +660,40 @@ def set_arm_policy(transport, arm_while_ap):
   if len(r) == 0:
     return None
   return _gate(r)
+
+
+def read_assist(transport, lighting):
+  size = 35 if lighting else 30
+  raw = transport.control_in(0xA9, int(lighting), 0, size)
+  if len(raw) != size or raw[0] & ~3:
+    raise ProtocolError("invalid assist reply")
+  offsets = {str(i * 5): n for i, n in enumerate(struct.unpack("29b", raw[1:30]), 1) if n != 127}
+  obj = {"ambient": bool(raw[0] & 1), "auto_speed": bool(raw[0] & 2), "offsets": offsets}
+  if lighting:
+    obj.update(day_pct=raw[30], night_pct=raw[31], color="#" + raw[32:].hex().upper())
+  else:
+    obj.update(common.LIGHT_DEFAULTS)
+  try:
+    common.validate_assist(obj)
+  except ValueError as e:
+    raise ProtocolError(str(e)) from e
+  return obj
+
+
+def set_assist(transport, obj, lighting):
+  common.validate_assist(obj)
+  gate = _gate(transport.control_in(0xAA, 0, 0, 1))
+  for limit, offset in obj["offsets"].items():
+    if gate:
+      return gate
+    gate = _gate(transport.control_in(0xAA, int(limit), offset & 0xffff, 1))
+  if lighting:
+    for index, value in enumerate((obj["day_pct"], obj["night_pct"], *bytes.fromhex(obj["color"][1:])), 0x100):
+      if gate:
+        return gate
+      gate = _gate(transport.control_in(0xAA, index, value, 1))
+  flags = int(obj["ambient"]) | (int(obj["auto_speed"]) << 1)
+  return gate or _gate(transport.control_in(0xAB, flags, 0, 1))
 
 
 def set_config_fields(transport, **updates):

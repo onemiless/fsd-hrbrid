@@ -16,6 +16,7 @@ Serves one self-contained HTML page (no CDN, fonts or packages; works offline) a
   POST /api/driver-view                   {"enabled": true|false}: local read-only display preference
   POST /api/coop                          {"enabled": true|false}: desired coop mode (coop_control.json);
                                           monitor_daemon syncs it at the next status poll
+  GET/POST /api/assist                    saved ambient blind-spot and speed offset preferences
   POST /api/arm-policy                    {"enabled": true|false}: test option, arm the relay while OEM
                                           AP/FSD is active (arm_policy.json, synced through 0xA7)
 Binds 127.0.0.1 by default. From a PC: `adb forward tcp:8088 tcp:8088`, then open
@@ -388,6 +389,7 @@ class Dashboard:
     state["coop_view"] = coop_view(state)
     state["nag_view"] = nag_view(state)
     state["arm_view"] = arm_view(state)
+    state["assist_saved"] = common.read_assist(self.data_dir)
     state["steering_view"] = steering_view(state)
     return state
 
@@ -464,7 +466,7 @@ class Handler(BaseHTTPRequestHandler):
   def do_POST(self):
     try:
       path = urlsplit(self.path).path
-      if path not in ("/api/coop", "/api/driver-view", "/api/nag", "/api/arm-policy"):
+      if path not in ("/api/coop", "/api/driver-view", "/api/nag", "/api/arm-policy", "/api/assist"):
         return self._err(404, "not found")
       # application/json forces a CORS preflight, so a foreign web page cannot flip the mode
       if self.headers.get("Content-Type", "").split(";")[0].strip().lower() != "application/json":
@@ -479,6 +481,12 @@ class Handler(BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(n))
       except ValueError:
         return self._err(400, "invalid JSON")
+      if path == "/api/assist":
+        try:
+          common.write_assist(self.dash.data_dir, body)
+        except ValueError as e:
+          return self._err(400, str(e))
+        return self._json({"ok": True})
       if path == "/api/nag":
         if not isinstance(body, dict) or body.get("mode") not in common.NAG_MODES:
           return self._err(400, 'expected {"mode": "off"|"kill"|"sl"}')
@@ -516,6 +524,8 @@ class Handler(BaseHTTPRequestHandler):
       return self._err(404, "not found")
     if parts[1:] == ["live"]:
       return self._json(dash.live())
+    if parts[1:] == ["assist"]:
+      return self._json(common.read_assist(dash.data_dir))
     if parts[1:] == ["meta"]:
       return self._json({"enums": {k: {str(n): v for n, v in t.items()} for k, t in protocol.ENUMS.items()}})
     if parts[1:] == ["sessions"]:
@@ -679,10 +689,31 @@ table{border-collapse:collapse;width:100%;font-size:12px;font-variant-numeric:ta
 td,th{padding:2px 6px;border-bottom:1px solid #262626;text-align:left}th{color:var(--muted);font-weight:500}
 .muted{color:var(--muted)}#hint{color:var(--muted);font-size:12px}
 #ctl{display:flex;gap:8px;align-items:center;margin-top:6px}#ctl input{flex:1}
-body.stale main{opacity:.4;filter:grayscale(1)}
+body.stale #charts,body.stale aside>.card:not(#assist){opacity:.4;filter:grayscale(1)}
 #coop.on{background:#0d4a1a;border-color:var(--good)}#coop.waiting,#coop.pending{border-color:var(--warn);color:var(--warn)}#coop.locked{opacity:.6}
 #armPolicy.on{background:#4a3a0d;border-color:var(--warn)}#armPolicy.pending{border-color:var(--warn);color:var(--warn)}#armPolicy.locked{opacity:.6}
 #killNag.on,#slNag.on{background:#0d4a1a;border-color:var(--good)}#killNag.pending,#slNag.pending{border-color:var(--warn);color:var(--warn)}#killNag.locked,#slNag.locked{opacity:.6}
+#assist{font-size:14px;padding:12px;accent-color:#a4ccff}
+#assist summary{cursor:pointer;font-weight:600;color:#a4ccff}
+#assist label{display:flex;align-items:center;gap:6px;padding:7px 0}
+#assist input[type=checkbox]{width:18px;height:18px}
+#assist input[type=number]{width:62px;background:#111;color:inherit;border:1px solid #555;border-radius:5px;font:inherit;padding:6px}
+#assist td,#assist th{text-align:center;padding:5px 2px}
+#assist button{min-height:34px;padding:4px 9px;font-size:14px}
+#assist button:disabled{opacity:.5;cursor:default}
+#assistSave{float:right;background:#a4ccff;color:#111}
+#assistState,#assistMsg{display:block;margin:8px 0;color:var(--warn)}
+#assistState.synced{color:#a4ccff}
+#assistRows{font-size:14px}
+#assistRows td:nth-child(2){white-space:nowrap}
+#assist table{margin:10px 0}
+#assist fieldset{margin:0;padding:0;border:0;min-width:0}
+#assist .lights{display:flex;align-items:center;flex-wrap:wrap;gap:6px 12px}
+#assist input[type=color]{width:42px;height:34px;border:none;background:none;cursor:pointer}
+#assist .swatch{width:32px;border-radius:50%;border:2px solid #555}
+#assist .swatch[aria-pressed=true]{outline:2px solid #a4ccff}
+#lightState,#savedRules{display:block;color:#bbb;margin:6px 0;overflow-wrap:anywhere}
+#changeHint{color:var(--warn)}
 </style></head><body>
 <header><h1>fsd-hybrid monitor</h1>
 <button id="mLive" class="on">Live</button><button id="mReplay">Session replay</button>
@@ -696,6 +727,29 @@ body.stale main{opacity:.4;filter:grayscale(1)}
 <div id="bar" aria-live="polite"></div>
 <main><section id="charts"></section>
 <aside>
+<details class="card" id="assist" lang="zh">
+<summary>驾驶设置 · Panda</summary>
+<output id="assistState">等待读取</output>
+<output id="savedRules"></output>
+<button type="button" id="assistReload">重新读取</button> <span id="changeHint"></span>
+<form id="assistForm"><fieldset id="assistFields" disabled>
+<label><input type="checkbox" id="ambient">氛围灯盲区提醒 · Blind Spot</label>
+<div class="lights">
+<label>白天 <input id="dayPct" type="number" min="0" max="100" step="5" required>%</label>
+<label>夜间 <input id="nightPct" type="number" min="0" max="100" step="5" required>%</label>
+</div>
+<div class="lights" id="lightColors">
+<label>颜色 <input id="lightColor" type="color" value="#ff0000"><output id="colorHex"></output></label>
+</div>
+<output id="lightState"></output>
+<label><input type="checkbox" id="autoSpeed">自动调速 · Auto Speed</label>
+<div class="muted">地图限速采用车端融合限速，仅支持 km/h。每次增减 5，目标 = 限速 + 偏移量。未配置的限速不调整，原车 AP/FSD 工作时不自动调速。开启和修改规则需停车或离车，行驶中仅允许关闭。</div>
+<table><thead><tr><th>地图限速</th><th>偏移量</th><th>目标</th><th>操作</th></tr></thead><tbody id="assistRows"></tbody></table>
+<button type="button" id="assistAdd">＋ 添加限速</button>
+<button id="assistSave" disabled>保存设置</button>
+</fieldset><output id="assistMsg"></output>
+</form>
+</details>
 <div class="card" id="video"><h2>Video</h2><img id="vimg" alt="video frame" hidden><video id="vvid" muted playsinline hidden></video>
 <div id="ctl"><button id="play">Play</button><input id="scrub" type="range" min="0" max="1000" value="0" aria-label="Timeline"><span id="tlab" class="muted">-</span></div>
 <div id="vmsg"></div></div>
@@ -900,14 +954,142 @@ $("armPolicy").onclick=async()=>{if(!ARM||S.mode!=="live")return;const want=!(AR
  if(!confirm(want?"TEST: arm the relay directly while Autopilot/FSD is active?\nSaved in arm_policy.json and re-applied across reconnects/drives until turned off.":"Wait for OEM idle before arming?"))return;
  try{const r=await fetch("/api/arm-policy",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({enabled:want})});
   if(!r.ok)throw new Error((await r.json()).error||r.status);$("armPolicy").textContent="Arm: syncing"}catch(e){alert("Arm policy change failed: "+e.message)}};
-function showStale(L){driverDisplay(L&&L.driver_view);coopBtn(null);armBtn(null);nagBtns(L);lastLiveOkMs=0;S.liveT=[];S.liveS=[];S.tc=S.sc=null;S.prevSt=S.barPrev=null;document.body.classList.add("stale");
+let assistLive=null, baseline=null, dirty=false, assistSaving=false;
+const picker=$("lightColor");
+function showColor(){
+  $("colorHex").textContent=picker.value.toUpperCase();
+  for(const b of $("lightColors").querySelectorAll("button"))
+    b.setAttribute("aria-pressed",b.value===picker.value);
+}
+for(const [name,value] of Object.entries({"红色":"#ff0000","橙色":"#ff8000","黄色":"#ffff00","淡蓝":"#a4ccff","白色":"#ffffff"})){
+  const b=document.createElement("button");
+  b.type="button";b.title=name;b.setAttribute("aria-label",name);b.className="swatch";
+  b.value=value;b.style.background=value;
+  b.onclick=()=>{picker.value=value;picker.dispatchEvent(new Event("input",{bubbles:true}))};
+  $("lightColors").append(b);
+}
+picker.oninput=showColor;
+for(const key of ["dayPct","nightPct"]){
+  const pct=$(key);
+  for(const sign of [-1,1]){
+    const step=document.createElement("button");
+    step.type="button";step.textContent=sign<0?"−5%":"+5%";
+    step.onclick=()=>{
+      if(sign<0)pct.stepDown();else pct.stepUp();
+      pct.dispatchEvent(new Event("input",{bubbles:true}));
+    };
+    pct.parentElement.append(step);
+  }
+}
+$("assistForm").oninput=()=>{dirty=true;$("changeHint").textContent="修改未保存";$("assistMsg").textContent=""};
+function assistStatus(live){
+  assistLive=live;
+  const a=live?.assist, actual=a?.actual, state=$("assistState");
+  $("assistFields").disabled=$("assistSave").disabled=!baseline||assistSaving;
+  $("assistReload").disabled=assistSaving;
+  $("lightState").textContent=!a?.lighting_supported?"亮度与颜色可预设，需 Panda 3.3.1 或更新版本同步":
+    actual?"Panda 回读 · 白天 "+actual.day_pct+"% / 夜间 "+actual.night_pct+"% / "+actual.color:"等待灯光参数回读";
+  state.classList.toggle("synced",!!a?.supported&&!!actual&&!a.pending);
+  if(!live) state.textContent="Panda 离线 · 可预设，连接后等待同步";
+  else if(!a?.supported) state.textContent="当前固件不支持";
+  else if(!actual) state.textContent="等待 Panda 回读";
+  else state.textContent=(a.pending?"待同步":"已同步")+" · Panda 盲区灯"+(actual.ambient?"开":"关")+
+    " / 自动调速"+(actual.auto_speed?"开":"关")+" / "+Object.keys(actual.offsets).length+" 条规则";
+  if(actual && (actual.ambient || actual.auto_speed)){
+    const flags=live.status?.flags||0;
+    const reason=(flags&4096)?"CAN 1 异常":!(flags&2048)?"等待 CAN 1 与继电器就绪":(flags&8192)?"调速暂停":"";
+    if(reason){state.textContent+=" · "+reason;state.classList.remove("synced")}
+  }
+}
+const rows=$("assistRows");
+function addRule(limit,delta){
+  const tr=rows.insertRow();
+  tr.innerHTML='<td><input aria-label="地图限速" type="number" min="5" max="145" step="5" required></td>'+
+    '<td><button type="button" aria-label="减 5">−</button> <input aria-label="偏移量" type="number" min="-30" max="30" step="5" required> <button type="button" aria-label="加 5">＋</button></td>'+
+    '<td></td><td><button type="button">删除</button></td>';
+  const [l,d]=tr.querySelectorAll("input"), [minus,plus,remove]=tr.querySelectorAll("button");
+  l.value=limit;d.value=delta;
+  function preview(){
+    const target=l.valueAsNumber+d.valueAsNumber;
+    const valid=l.validity.valid&&d.validity.valid&&target>=5&&target<=145;
+    tr.cells[2].textContent=valid?target:"—";
+    minus.disabled=d.valueAsNumber<=-30||target<=5;
+    plus.disabled=d.valueAsNumber>=30||target>=145;
+  }
+  tr.oninput=preview;
+  minus.onclick=()=>{d.stepDown();preview();$("assistForm").oninput()};
+  plus.onclick=()=>{d.stepUp();preview();$("assistForm").oninput()};
+  remove.onclick=()=>{tr.remove();$("assistForm").oninput()};
+  preview();
+}
+$("assistAdd").onclick=()=>{
+  const used=new Set([...rows.rows].map(tr=>tr.querySelector("input").valueAsNumber));
+  for(let limit of [30,...Array.from({length:29},(_,i)=>5*(i+1))]){
+    if(!used.has(limit)){addRule(limit,0);$("assistForm").oninput();return}
+  }
+  $("assistMsg").textContent="已添加所有限速";
+};
+function savedSettings(conf){
+  const rules=Object.entries(conf.offsets).map(([l,d])=>l+(d<0?"":"+")+d+" → "+(+l+d));
+  $("savedRules").textContent="已保存 "+rules.length+" 条规则"+(rules.length?" · "+rules.join("， "):"");
+  if(assistSaving||JSON.stringify(conf)===baseline)return;
+  if(dirty){
+    $("changeHint").textContent="设备配置已更新，保留了未保存修改";
+    return;
+  }
+  baseline=JSON.stringify(conf);
+  $("ambient").checked=conf.ambient;$("autoSpeed").checked=conf.auto_speed;
+  $("dayPct").value=conf.day_pct;$("nightPct").value=conf.night_pct;
+  picker.value=conf.color;showColor();
+  rows.replaceChildren();
+  for(const [limit,offset] of Object.entries(conf.offsets))addRule(limit,offset);
+  $("changeHint").textContent=$("assistMsg").textContent="";
+  assistStatus(assistLive);
+}
+async function reloadAssist(force){
+  try{
+    const conf=await getJSON("/api/assist");
+    if(force&&dirty&&!confirm("放弃未保存修改，重新读取设备配置？"))return;
+    if(force){dirty=false;baseline=null}
+    savedSettings(conf);
+  }catch(e){$("assistMsg").textContent="读取失败 "+e.message}
+}
+$("assistReload").onclick=()=>reloadAssist(true);
+$("assist").ontoggle=()=>{if($("assist").open)reloadAssist(false)};
+$("assistForm").onsubmit=async e=>{
+  e.preventDefault();
+  if($("assistSave").disabled)return;
+  const offsets={},msg=$("assistMsg");
+  for(const tr of rows.rows){
+    const [limit,offset]=[...tr.querySelectorAll("input")].map(el=>el.valueAsNumber);
+    if(limit in offsets){msg.textContent="重复限速 "+limit;return}
+    if(limit+offset<5||limit+offset>145){msg.textContent="目标须在 5 至 145 之间";return}
+    offsets[limit]=offset;
+  }
+  const config={ambient:$("ambient").checked,auto_speed:$("autoSpeed").checked,offsets,
+    day_pct:$("dayPct").valueAsNumber,night_pct:$("nightPct").valueAsNumber,color:picker.value.toUpperCase()};
+  if(config.auto_speed&&!rows.rows.length){msg.textContent="请先添加限速";return}
+  if(config.auto_speed&&!confirm("保存自动调速设置？同步后将按匹配的限速规则调整设定车速。"))return;
+  assistSaving=true;assistStatus(assistLive);
+  try{
+    const current=await getJSON("/api/assist");
+    if(JSON.stringify(current)!==baseline&&!confirm("设备设置已更新。要用当前表单覆盖设备设置吗？"))return;
+    const res=await fetch("/api/assist",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(config)});
+    if(!res.ok)throw new Error((await res.json()).error);
+    dirty=false;assistSaving=false;baseline=null;savedSettings(config);
+    msg.textContent=assistLive?.assist?.supported?"设置已保存，生效情况请看 Panda 回读":"预设已保存，等待支持此功能的 Panda 同步";
+  }catch(e){msg.textContent="保存失败 "+e.message}
+  finally{assistSaving=false;assistStatus(assistLive)}
+};
+function showStale(L){assistStatus(null);driverDisplay(L&&L.driver_view);coopBtn(null);armBtn(null);nagBtns(L);lastLiveOkMs=0;S.liveT=[];S.liveS=[];S.tc=S.sc=null;S.prevSt=S.barPrev=null;document.body.classList.add("stale");
  $("sig").innerHTML='<tr><td class="muted">DISCONNECTED / STALE: no live Panda data</td></tr>';$("can").innerHTML="";
  renderBar(null,videoBadge(L&&L.video));drawAll()}
 function merge(buf,rows,keep){const last=buf.length?buf[buf.length-1].mono_ns:-1;for(const r of rows||[])if(r.mono_ns>last)buf.push(r);
  const cut=(buf.length?buf[buf.length-1].mono_ns:0)-keep*1e9;while(buf.length&&buf[0].mono_ns<cut)buf.shift()}
 setInterval(()=>{if(S.mode==="live"&&lastLiveOkMs>0&&Date.now()-lastLiveOkMs>3500){showStale(null);renderBar(null,badge("Web API","live feed stalled","crit"))}},1000);
 async function pollLive(g){if(S.mode!=="live"||g!==GEN)return;try{const L=await getJSON("/api/live",2500);if(S.mode!=="live"||g!==GEN)return;
-  coopBtn(L);armBtn(L);nagBtns(L);if(!L.connected||L.stale||!L.status){showStale(L);liveVideo(L.video);return}
+  if($("assist").open && L.assist_saved)savedSettings(L.assist_saved);
+  assistStatus(L);coopBtn(L);armBtn(L);nagBtns(L);if(!L.connected||L.stale||!L.status){showStale(L);liveVideo(L.video);return}
   lastLiveOkMs=Date.now();document.body.classList.remove("stale");
   merge(S.liveT,L.telemetry,60);merge(S.liveS,L.steer_events,60);S.tc=rowsToCols(S.liveT);derive(S.tc);S.sc=rowsToCols(S.liveS);derive(S.sc);
   S.liveNow=L.mono_ns/1e9;S.t0=S.liveNow;S.cursor=null;if(S.follow!==false)fitView();
@@ -932,7 +1114,7 @@ async function openSession(id){if(!id)return;const g=newGen();S.session=id;const
  S.cursor=S.bounds[0];
  S.sessBadges=badge("Session",id)+badge("Firmware",meta.fw_version||"-")+badge("Telemetry rows",t.rows)+badge("Steer events",s.rows)+badge("Video clips",v.length);
  drawAll();showVideo()}
-function setMode(m){driverDisplay(null);coopBtn(null);armBtn(null);nagBtns(null);const g=newGen();document.body.classList.remove("stale");S.mode=m;S.playing=false;$("play").textContent="Play";$("mLive").classList.toggle("on",m==="live");$("mReplay").classList.toggle("on",m==="replay");
+function setMode(m){$("assist").hidden=m!=="live";assistStatus(null);driverDisplay(null);coopBtn(null);armBtn(null);nagBtns(null);const g=newGen();document.body.classList.remove("stale");S.mode=m;S.playing=false;$("play").textContent="Play";$("mLive").classList.toggle("on",m==="live");$("mReplay").classList.toggle("on",m==="replay");
  $("sess").hidden=m!=="replay";$("cancard").hidden=m!=="live";$("ctl").style.display=m==="replay"?"flex":"none";S.follow=true;S.tc=S.sc=null;S.vidx=[];
  if(m==="live"){S.liveT=[];S.liveS=[];pollLive(g)}else loadSessions(g).catch(e=>{if(!aborted(e)&&g===GEN)renderBar(null,badge("Web API",e.message,"crit"))})}
 $("mLive").onclick=()=>setMode("live");$("mReplay").onclick=()=>setMode("replay");$("sess").onchange=e=>openSession(e.target.value);

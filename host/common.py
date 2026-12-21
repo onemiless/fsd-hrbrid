@@ -18,6 +18,7 @@ DRIVER_VIEW_FILE = "driver_view.json"
 COOP_CONTROL_FILE = "coop_control.json"  # user's desired coop mode; monitor_daemon applies it while parked
 NAG_CONTROL_FILE = "nag_control.json"    # user's desired nag mode; monitor_daemon applies it while parked
 ARM_POLICY_FILE = "arm_policy.json"      # test option: arm the relay while OEM AP/FSD is active (0xA7)
+ASSIST_FILE = "assist.json"
 NAG_MODES = ("off", "kill", "sl")
 QUIET_S = 120.0  # a directory with a file written in the last QUIET_S seconds is still in use
 SESSION_RE = re.compile(r"^\d{8}_\d{6}(?:_\d+)?$")
@@ -54,6 +55,41 @@ def read_json(path, default=None):
       return json.load(f)
   except (OSError, ValueError):
     return default
+
+
+LIGHT_DEFAULTS = dict(day_pct=100, night_pct=30, color="#FF0000")
+
+
+def validate_assist(obj):
+  if (not isinstance(obj, dict) or set(obj) != {"ambient", "auto_speed", "offsets", *LIGHT_DEFAULTS}
+      or type(obj["ambient"]) is not bool or type(obj["auto_speed"]) is not bool
+      or not isinstance(obj["offsets"], dict)):
+    raise ValueError("invalid assist settings")
+  if (any(type(obj[k]) is not int or obj[k] not in range(0, 101, 5) for k in ("day_pct", "night_pct"))
+      or not isinstance(obj["color"], str) or not re.fullmatch("#[0-9A-F]{6}", obj["color"])):
+    raise ValueError("invalid light brightness or RGB color")
+  for key, offset in obj["offsets"].items():
+    if not isinstance(key, str) or not re.fullmatch(r"[1-9][0-9]{0,2}", key) or int(key) not in range(5, 146, 5):
+      raise ValueError("speed limit must be 5..145 km/h in steps of 5")
+    if type(offset) is not int or offset not in range(-30, 31, 5) or not 5 <= int(key) + offset <= 145:
+      raise ValueError("offset must be -30..30 in steps of 5 and target 5..145 km/h")
+
+
+def read_assist(data_dir):
+  obj = read_json(Path(data_dir) / ASSIST_FILE)
+  if isinstance(obj, dict) and set(obj) == {"ambient", "auto_speed", "offsets"}:
+    obj.update(LIGHT_DEFAULTS)
+  try:
+    validate_assist(obj)
+  except ValueError:
+    return {"ambient": False, "auto_speed": False, "offsets": {}, **LIGHT_DEFAULTS}
+  return obj
+
+
+def write_assist(data_dir, obj):
+  validate_assist(obj)
+  atomic_write_json(Path(data_dir) / ASSIST_FILE, obj)
+  return obj
 
 
 def driver_view_enabled(data_dir):
