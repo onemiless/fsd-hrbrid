@@ -416,6 +416,7 @@ def build_view_model(live, sys_info, brightness_pct=65, max_chart_pts=240):
     "assist": live.get("assist", {}) if online else {},
     "assist_desired": live.get("assist_desired"),
     "assist_flags": flags if online else 0,
+    "speed_units_kph": last.get("speed_units_kph"),
     "assist_limit": last.get("fused_speed_limit_kph") if 0 <= sample_age <= 500_000_000 else None,
     "assist_editable": online and (st.get("harness_status") == 0 or bool(flags & (1 << 4))),
     "online": online, "buses": buses, "reasons": reasons,
@@ -639,8 +640,7 @@ def assist_change(v, action, limit=0, offset=0, original=None):
   if not v["assist"].get("actual") or not cfg:
     return None
   if action in ("ambient", "auto_speed"):
-    if not v["assist_editable"] and not cfg[action]:
-      return None
+    # Save the preference now. The monitor and Panda gate activation independently.
     return dict(cfg, **{action: not cfg[action]})
   if not v["assist_editable"]:
     return None
@@ -673,9 +673,9 @@ def assist_reason(v, key):
   if actual[key] != v["assist_desired"][key]:
     if actual[key]:
       return "实际已开启，等待关闭"
-    return "实际已关闭，等待同步" if v["assist_editable"] else "实际已关闭，停车后同步"
+    return "实际关闭 · 已保存，等待同步" if v["assist_editable"] else "实际关闭 · 已保存，停车后生效"
   if not actual[key]:
-    return "已关闭，点击开启" if v["assist_editable"] else "已关闭，停车后可开启"
+    return "已关闭，点击开启" if v["assist_editable"] else "已关闭，可预设开启"
   flags = v["assist_flags"]
   if flags & (1 << 12) or v["buses"][1][-1] == "异常":
     return "CAN 1 异常"
@@ -685,8 +685,10 @@ def assist_reason(v, key):
     return "盲区提醒已开启"
   if not actual["offsets"]:
     return "尚未设置限速规则"
-  if v["vehicle"] and v["ap_state"].startswith("ACTIVE_"):
-    return "原车 AP / FSD 工作中，调速暂停"
+  if not v["vehicle"] or v["ap_state"] != "ACTIVE_FSD":
+    return "等待原车 FSD 工作"
+  if not v["speed_units_kph"]:
+    return "需使用公制巡航"
   if flags & (1 << 13):
     return "调速暂停，等待退出巡航"
   if not v["assist_limit"]:
@@ -857,7 +859,7 @@ class RaylibDashboard:
     for key, name, y in (("ambient", "盲区灯", 814), ("auto_speed", "调速", 869)):
       self.label(name + "  " + assist_reason(v, key), 104, y, 43, C_AMBER if actual and actual[key] != cfg[key] else C_TEXT,
                  limit=775)
-    self.label("仅公制巡航，行驶中仅可关闭", 104, 923, 41, C_MUTED)
+    self.label("仅原车 FSD 公制巡航，规则需停车编辑", 104, 923, 41, C_MUTED)
     self.button("lights", "灯光颜色与亮度   ›")
     limits = rule_limits(cfg)
     editable = bool(actual and v["assist_editable"])

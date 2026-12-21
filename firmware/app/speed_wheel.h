@@ -32,8 +32,15 @@ static inline bool fsd_speed_wheel(FsdSpeedWheel *w, const FsdHybridContext *ctx
     w->target = 0U;
   }
   if ((rx->addr == 0x3C2U) && ((rx->data[0] & 3U) == 1U)) {
-    if ((rx->data[3] & 0x3FU) != 0U) {
+    // A zero scroll count can still carry a right tilt or press. All three
+    // two-bit switches must report OFF (01), including in the cached template.
+    if (((rx->data[3] & 0x3FU) != 0U) || ((rx->data[1] & 0x3FU) != 0x15U)) {
       w->blocked = true;
+    } else if (rx->data[0] != 0x29U || rx->data[1] != 0x55U || rx->data[2] ||
+               rx->data[3] || rx->data[4] || rx->data[5] || rx->data[6] ||
+               ((rx->data[7] != 0x80U) && (rx->data[7] != 0x40U))) {
+      // Never copy an unrelated switch action into an outgoing event.
+      w->idle.len = 0U;
     } else {
       w->idle = *rx;
     }
@@ -46,7 +53,7 @@ static inline bool fsd_speed_wheel(FsdSpeedWheel *w, const FsdHybridContext *ctx
       w->blocked = true;
     } else if (speed != w->observed_half && fsd_safety_slot_valid(slot) &&
                (fsd_elapsed_us(now, slot->last_ts_us) < elapsed)) {
-      /* A larger or opposite change belongs to the driver, not this detent. */
+      /* An unexpected change may be a driver override. Never fight it. */
       if ((int)speed - (int)w->observed_half != 2 * w->pending) {
         w->blocked = true;
       }
@@ -61,7 +68,7 @@ static inline bool fsd_speed_wheel(FsdSpeedWheel *w, const FsdHybridContext *ctx
   if (w->blocked || !w->idle.len || (target_kph < 5U) || (target_kph > 145U) ||
       (ctx->state != HYBRID_STATE_PASSTHROUGH) || ctx->fault_mask || !ctx->harness_ready ||
       !ctx->ignition_drive || !ctx->intercept_settled || fsd_hybrid_stock_parking(ctx) ||
-      ((ap != FSD_AP_DISABLED) && (ap != FSD_AP_AVAILABLE)) || ctx->aeb_active ||
+      (ap != FSD_AP_ACTIVE_FSD) || ctx->aeb_active ||
       ctx->last_das_ctrl.aeb_event || !ctx->last_das_status.fused_speed_limit_kph ||
       !di->speed_units_kph || (di->cruise_state != 2U) || !speed || (speed > 300U) ||
       !ctx->gear_fresh || (fsd_elapsed_us(now, ctx->gear_last_ts_us) > 100000U) ||

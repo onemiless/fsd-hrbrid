@@ -137,7 +137,7 @@ bytes 6..  : payload, len = dlc_to_len[DLC] = {0..8,12,16,20,24,32,48,64}
 | `0xC2` | CAN health | `p1` = bus (< 3) | Panda `can_health_t` (64 B, packed), or 0 bytes. A snapshot the CAN ISRs maintain (error fields refresh on CAN error interrupts); the request never reads controller registers, so it cannot clear FDCAN `LEC`/`DLEC`. |
 | `0xC3` | MCU UID | – | 12 B. |
 | `0xD1` | Enter bootloader | `p1=0`: ST ROM DFU. `p1=1`: Panda bootstub softloader. | gate (`3` if `p1 > 1`). On `0`, the firmware replies first. Execution waits for the next 100 ms tick. Coop entry or a failed tick recheck cancels the request and increments `maint_cancel_cnt` and `rejected_cnt`. |
-| `0xD6` | Firmware version | – | ASCII `fsd-hybrid-m3.3.2`, `fsd-hybrid-m2a` or `fsd-hybrid-m2a-listen`, no NUL. |
+| `0xD6` | Firmware version | – | ASCII `fsd-hybrid-m3.3.3`, `fsd-hybrid-m2a` or `fsd-hybrid-m2a-listen`, no NUL. |
 | `0xD8` | MCU reset | – | gate. On `0`, the next tick rechecks for coop intervention as for `0xD1`. |
 | `0xF1` | Clear queue | `p1=0xFFFF`: clear the CAN mirror RX queue. | gate `0`. Any other `p1` (TX queue clear) returns `2` and is counted. |
 | `0xF3` | 845 alive ping | – | 0 bytes. Only tells bootkick that the SOM is up. |
@@ -153,7 +153,9 @@ a profile, begin with `0xAA(0,0)`, stage each `0xAA(limit, signed offset)`, then
 invalidate the transaction. USB and SPI have independent staging areas. Only parked
 maintenance or a disconnected harness with initialized CAN permits enabling or
 changing a profile. Disabling with an unchanged table remains possible in motion.
-The host stores assist.json and compares the readback before reporting sync.
+From m3.3.3 the touchscreen saves requested switches even while the parked gate is
+closed. The host flushes assist.json and its directory, and compares the Panda readback
+before reporting sync. A saved request is not permission to activate while driving.
 
 Both functions default off. Starting with 3.3.2, the supervisor checks for enabled
 features and recent Vehicle traffic throughout the relay split, including after a
@@ -177,12 +179,14 @@ inhibits new events without waiting in the control request handler.
 * Speed uses the **vehicle fused limit**, not a separate map feed. Only explicitly
   configured limits match. Both limits and offsets use 5 km/h increments, offsets
   range from -30 to +30 and targets from 5 to 145. Only an active metric cruise
-  session without AP/FSD may issue one 0x3C2 wheel detent from a fresh idle template.
+  session with fresh ACTIVE_FSD (state 6) in passthrough may issue one 0x3C2 wheel detent from a fresh idle template.
+  Only the two observed idle layouts (29 55 00 00 00 00 00 80/40) qualify.
+  A right wheel tilt, press or scroll pauses control until cruise exits.
   The 0x286 cruise setting must acknowledge a step before the next one. Manual
   changes and missing or unexpected feedback pause adjustment until cruise exits.
   This feature never rewrites longitudinal control frame 0x2B9.
 
-### Runtime selections (M3 `fsd-hybrid-m3.3.2`)
+### Runtime selections (M3 `fsd-hybrid-m3.3.3`)
 
 `0xA6` applies both fields atomically. Read `0xA2` bits 3, 8 and 9 for the selected modes.
 `0xA7` sets `arm_while_ap_active` (bit 10). With 1, `ARMING_WAIT` opens the relay after the

@@ -1,3 +1,4 @@
+import time
 import unittest
 from unittest.mock import patch
 from tempfile import TemporaryDirectory
@@ -66,9 +67,27 @@ class TestScreenAssist(unittest.TestCase):
     self.assertIsNone(ui.assist_change(self.v, "蓝"))
     self.assertIsNone(ui.assist_change(self.v, "night_pct_5"))
 
-  def test_moving_only_allows_disable(self):
+  def test_locked_taps_persist_switches_across_live_refresh(self):
+    dash = ui.RaylibDashboard.__new__(ui.RaylibDashboard)
+    dash.cancel_key, dash.limit, dash.offset, dash.original = None, 30, 0, None
+    layout = ui.compute_layout(2160, 1080)
+    self.live["status"]["harness_status"] = 2
+    with TemporaryDirectory() as td, patch.dict("os.environ", {"FSD_LIVE_STATE": ""}):
+      ui.common.write_assist(td, self.cfg)
+      for key in ("ambient", "auto_speed"):
+        ui.common.atomic_write_json(ui.common.live_state_path(td), dict(self.live, snapshot_wall_s=time.time()))
+        x, y, w, h = layout[key]
+        action = ui.screen_action(4, layout, x+w/2, y+h/2)
+        self.assertEqual(dash.assist_tap(4, action, td), 4)
+        v = ui.build_view_model(ui.load_live_snapshot(td), {})
+        self.assertTrue(v["assist_desired"][key])
+        self.assertFalse(v["assist"]["actual"][key])
+        self.assertIn("已保存，停车后生效", ui.assist_reason(v, key))
+      self.assertEqual(ui.common.read_assist(td), dict(self.cfg, ambient=True, auto_speed=True))
+
+  def test_moving_only_allows_switch_preferences(self):
     self.v["assist_editable"] = False
-    for key in ("ambient", "auto_speed", "蓝", "night_pct_5", "save", "delete"):
+    for key in ("蓝", "night_pct_5", "save", "delete"):
       self.assertIsNone(ui.assist_change(self.v, key, 30, 5, 30))
     for key in ("ambient", "auto_speed"):
       self.v["assist_desired"] = dict(self.cfg, **{key: True})
@@ -90,12 +109,14 @@ class TestScreenAssist(unittest.TestCase):
 
   def test_assist_reasons(self):
     self.v["assist_editable"] = False
-    self.assertIn("停车后可开启", ui.assist_reason(self.v, "ambient"))
+    self.assertIn("已关闭", ui.assist_reason(self.v, "ambient"))
     self.cfg.update(ambient=True, auto_speed=True)
     self.assertIn("等待 CAN 1", ui.assist_reason(self.v, "ambient"))
-    self.v.update(assist_flags=2048, vehicle=True, ap_state="ACTIVE_FSD")
-    self.assertIn("调速暂停", ui.assist_reason(self.v, "auto_speed"))
-    self.v.update(ap_state="AVAILABLE", assist_limit=40)
+    self.v.update(assist_flags=2048, vehicle=True, ap_state="ACTIVE_NOMINAL")
+    self.assertIn("等待原车 FSD", ui.assist_reason(self.v, "auto_speed"))
+    self.v.update(ap_state="ACTIVE_FSD", assist_limit=40, speed_units_kph=False)
+    self.assertIn("公制", ui.assist_reason(self.v, "auto_speed"))
+    self.v.update(speed_units_kph=True)
     self.assertIn("未设规则", ui.assist_reason(self.v, "auto_speed"))
     self.cfg["offsets"] = {}
     self.assertIn("尚未设置", ui.assist_reason(self.v, "auto_speed"))

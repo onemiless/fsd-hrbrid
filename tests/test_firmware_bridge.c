@@ -1243,7 +1243,7 @@ static void test_m3_default_boot_parked_toggle(void) {
   if (FSD_PASSIVE_LISTEN_ONLY) {
     ASSERT_EQ(strcmp(FSD_FW_VERSION_STR, "fsd-hybrid-m2a-listen"), 0);
   } else if (FSD_ALLOW_M3_COOP) {
-    ASSERT_EQ(strcmp(FSD_FW_VERSION_STR, "fsd-hybrid-m3.3.2"), 0);
+    ASSERT_EQ(strcmp(FSD_FW_VERSION_STR, "fsd-hybrid-m3.3.3"), 0);
   } else {
     ASSERT_EQ(strcmp(FSD_FW_VERSION_STR, "fsd-hybrid-m2a"), 0);
   }
@@ -1444,7 +1444,7 @@ static void test_vehicle_assist(void) {
   Cycle c = CYC_IDLE_DRIVE;
   c.skip = SKIP_286 | SKIP_39B;
   c.v = 10.0f;
-  FsdCanPacket wheel = {.bus=1U, .addr=0x3C2U, .len=8U, .data={1U}};
+  FsdCanPacket wheel = {.bus=1U, .addr=0x3C2U, .len=8U, .data={0x29U,0x55U,0,0,0,0,0,0x80U}};
   for (int i = 0; i < 26; i++) {
     (void)fw_cycle(&fw, &sim, &c);
     // fw_cycle advances the DI counter even when SKIP_286 suppresses the frame.
@@ -1453,7 +1453,7 @@ static void test_vehicle_assist(void) {
     di.data[3] = 1U;
     di.data[0] = fsd_tesla_compute_checksum(&di);
     fw_rx(&fw, &di);
-    das = make_0x39b(FSD_AP_AVAILABLE, 0U, 0U, 0U, 0U, 30U, sim.cnt_39b++ & 15U, sim.now_us);
+    das = make_0x39b(FSD_AP_ACTIVE_FSD, 0U, 0U, 0U, 0U, 30U, sim.cnt_39b++ & 15U, sim.now_us);
     fw_rx(&fw, &das);
     wheel.ts_us = sim.now_us;
     fw_rx(&fw, &wheel);

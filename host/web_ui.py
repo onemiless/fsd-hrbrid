@@ -743,7 +743,7 @@ body.stale #charts,body.stale aside>.card:not(#assist){opacity:.4;filter:graysca
 </div>
 <output id="lightState"></output>
 <label><input type="checkbox" id="autoSpeed">自动调速 · Auto Speed</label>
-<div class="muted">地图限速采用车端融合限速，仅支持 km/h。每次增减 5，目标 = 限速 + 偏移量。未配置的限速不调整，原车 AP/FSD 工作时不自动调速。开启和修改规则需停车或离车，行驶中仅允许关闭。</div>
+<div class="muted">地图限速采用车端融合限速，仅支持 km/h。每次增减 5，目标 = 限速 + 偏移量。仅在 FSD 激活且巡航有效时按已配置的限速调速。开关可预存，开启和改表需停车后同步，关闭可立即同步。</div>
 <table><thead><tr><th>地图限速</th><th>偏移量</th><th>目标</th><th>操作</th></tr></thead><tbody id="assistRows"></tbody></table>
 <button type="button" id="assistAdd">＋ 添加限速</button>
 <button id="assistSave" disabled>保存设置</button>
@@ -1069,7 +1069,7 @@ $("assistForm").onsubmit=async e=>{
   const config={ambient:$("ambient").checked,auto_speed:$("autoSpeed").checked,offsets,
     day_pct:$("dayPct").valueAsNumber,night_pct:$("nightPct").valueAsNumber,color:picker.value.toUpperCase()};
   if(config.auto_speed&&!rows.rows.length){msg.textContent="请先添加限速";return}
-  if(config.auto_speed&&!confirm("保存自动调速设置？同步后将按匹配的限速规则调整设定车速。"))return;
+  if(config.auto_speed&&!confirm("保存自动调速设置？同步后仅在 FSD 激活且巡航有效时按匹配规则调整设定车速。"))return;
   assistSaving=true;assistStatus(assistLive);
   try{
     const current=await getJSON("/api/assist");

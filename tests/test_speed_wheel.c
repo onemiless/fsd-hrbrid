@@ -2,7 +2,7 @@
 #include "firmware/app/speed_wheel.h"
 
 static FsdHybridContext ctx;
-static FsdCanPacket idle = {.bus=1U, .addr=0x3C2U, .len=8U, .data={0xA1U,2,3,0x80U,5,6,7,8}};
+static FsdCanPacket idle = {.bus=1U, .addr=0x3C2U, .len=8U, .data={0x29U,0x55U,0,0,0,0,0,0x80U}};
 static FsdCanPacket other = {.bus=1U, .addr=0x123U, .len=8U};
 static FsdCanPacket out;
 
@@ -24,7 +24,7 @@ int main(void) {
   ctx.harness_ready = ctx.ignition_drive = ctx.intercept_settled = ctx.gear_fresh = true;
   ctx.last_di_sys.gear = FSD_GEAR_D;
   ctx.last_di_sys.accel_pedal_valid = true;
-  ctx.last_das_status.autopilot_state = FSD_AP_AVAILABLE;
+  ctx.last_das_status.autopilot_state = FSD_AP_ACTIVE_FSD;
   ctx.last_das_status.fused_speed_limit_kph = 30;
   FsdCanPacket di = {.addr=FSD_CAN_ID_DI_STATE, .len=8U, .data={0,0x20,30,1}};
   ASSERT_TRUE(fsd_decode_di_state(&di, &ctx.last_di_state));
@@ -36,7 +36,7 @@ int main(void) {
   ASSERT_TRUE(sample(&w, other, 500100, 35));
   ASSERT_EQ(out.addr, 0x3C2U);
   ASSERT_EQ(out.bus, 1U);
-  ASSERT_EQ(out.data[3], 0x81U);
+  ASSERT_EQ(out.data[3], 0x01U);
   out.data[3] = idle.data[3];
   ASSERT_EQ(memcmp(idle.data, out.data, 8), 0);
   ASSERT_TRUE(!sample(&w, other, 1000100, 35));
@@ -54,7 +54,7 @@ int main(void) {
   ctx.last_di_state.cruise_state = 2;
   ASSERT_TRUE(!sample(&w, idle, 5200000, 25));
   ASSERT_TRUE(sample(&w, other, 5700000, 25));
-  ASSERT_EQ(out.data[3], 0xBFU);
+  ASSERT_EQ(out.data[3], 0x3FU);
   ctx.last_di_state.digital_speed_half = 64;
   ASSERT_TRUE(!sample(&w, idle, 6300000, 25));
   ASSERT_TRUE(w.blocked);
@@ -83,7 +83,7 @@ int main(void) {
       case 2: ctx.last_esp_status.brake_pressed = true; break;
       case 3: ctx.last_di_sys.accel_pedal_pos_raw = 2U; break;
       case 4: ctx.last_di_state.cruise_state = 7U; break;
-      case 5: ctx.last_das_status.autopilot_state = FSD_AP_ACTIVE_FSD; break;
+      case 5: ctx.last_das_status.autopilot_state = FSD_AP_AVAILABLE; break;
       case 6: ctx.last_di_sys.gear = FSD_GEAR_P; break;
       case 7: ctx.fault_mask = FSD_FAULT_RX_TIMEOUT; break;
       case 8: ctx.safety.slots[FSD_RX_SLOT_DI_STATE].checksum_ok = false; break;
@@ -91,5 +91,45 @@ int main(void) {
     }
     ASSERT_TRUE(!sample(&w, other, 500000, 35));
   }
+  for (unsigned ap = 0; ap < 16; ++ap) {
+    if (ap == FSD_AP_ACTIVE_FSD) { continue; }
+    ctx = good;
+    w = (FsdSpeedWheel){0};
+    ASSERT_TRUE(!sample(&w, idle, 0, 35));
+    ctx.last_das_status.autopilot_state = (uint8_t)ap;
+    ASSERT_TRUE(!sample(&w, other, 500000, 35));
+    ctx.last_das_status.autopilot_state = FSD_AP_ACTIVE_FSD;
+    ASSERT_TRUE(!sample(&w, idle, 510000, 35));
+    ASSERT_TRUE(sample(&w, other, 1010000, 35));
+  }
+
+  // Recorded FSD session: 40 + 20 is already set. Do not undo a 60 -> 55 change.
+  ctx = good;
+  ctx.last_das_status.fused_speed_limit_kph = 40;
+  ctx.last_di_state.digital_speed_half = 120;
+  w = (FsdSpeedWheel){0};
+  ASSERT_TRUE(!sample(&w, idle, 0, 60));
+  ASSERT_TRUE(!sample(&w, other, 500000, 60));
+  ctx.last_di_state.digital_speed_half = 110;
+  ASSERT_TRUE(!sample(&w, idle, 600000, 60));
+  ASSERT_TRUE(w.blocked);
+  const uint8_t input[] = {0x56U, 0x59U, 0x65U};
+  for (unsigned i = 0; i < sizeof(input); i++) {
+    ctx = good;
+    w = (FsdSpeedWheel){0};
+    FsdCanPacket pressed = idle;
+    pressed.data[1] = input[i];
+    ASSERT_TRUE(!sample(&w, idle, 0, 35));
+    ASSERT_TRUE(!sample(&w, pressed, 500000, 35));
+    ASSERT_TRUE(w.blocked);
+    ASSERT_TRUE(!sample(&w, idle, 1100000, 35));
+  }
+  ctx = good;
+  w = (FsdSpeedWheel){0};
+  ASSERT_TRUE(!sample(&w, idle, 0, 35));
+  FsdCanPacket non_idle = idle;
+  non_idle.data[2] = 1U;
+  ASSERT_TRUE(!sample(&w, non_idle, 500000, 35));
+  ASSERT_TRUE(!sample(&w, other, 510000, 35));
   puts("test_speed_wheel: OK");
 }

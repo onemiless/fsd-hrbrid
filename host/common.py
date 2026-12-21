@@ -41,12 +41,21 @@ def live_state_path(data_dir):
   return Path(os.environ.get("FSD_LIVE_STATE") or Path(data_dir) / "live_state.json")
 
 
-def atomic_write_json(path, obj):
+def atomic_write_json(path, obj, *, durable=False):
   path = Path(path)
   tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
   with open(tmp, "w") as f:
     json.dump(obj, f, separators=(",", ":"), allow_nan=False, default=str)
+    if durable:
+      f.flush()
+      os.fsync(f.fileno())
   os.replace(tmp, path)
+  if durable:
+    directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+      os.fsync(directory)
+    finally:
+      os.close(directory)
 
 
 def read_json(path, default=None):
@@ -88,7 +97,7 @@ def read_assist(data_dir):
 
 def write_assist(data_dir, obj):
   validate_assist(obj)
-  atomic_write_json(Path(data_dir) / ASSIST_FILE, obj)
+  atomic_write_json(Path(data_dir) / ASSIST_FILE, obj, durable=True)
   return obj
 
 
