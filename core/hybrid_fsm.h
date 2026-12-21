@@ -73,6 +73,7 @@ typedef struct {
   bool healthy_window_active;
   uint32_t healthy_since_us;
   bool vehicle_fault_seen;      /* Latched on any EPAS/AP fault RX between 10 Hz supervisor ticks */
+  bool nonrecoverable_fault;    /* Set if EPAS/AP fault occurred while coop was actively modifying */
   bool intercept_settled;       /* Latched once FSD_RELAY_SETTLE_US elapsed after entering intercept */
   bool intercept_stable_reset;  /* Latched once FSD_FAULT_RECOVERY_RESET_MS elapsed in intercept */
   uint32_t intercept_start_us;
@@ -133,6 +134,12 @@ static inline bool fsd_hybrid_want_relay_intercept(const FsdHybridContext *ctx) 
 }
 
 static inline void fsd_hybrid_enter_fault(FsdHybridContext *ctx, uint32_t fault_bit) {
+  const bool coop_active = (ctx->state == HYBRID_STATE_COOP_ACTIVE) ||
+                           (ctx->state == HYBRID_STATE_COOP_RETURNING) ||
+                           ctx->last_0x488_modified;
+  if (coop_active && ((fault_bit & ((uint32_t)FSD_FAULT_EPAS_FAULT | (uint32_t)FSD_FAULT_OEM_AP_FAULT)) != 0U)) {
+    ctx->nonrecoverable_fault = true;
+  }
   ctx->fault_mask |= fault_bit;
   ctx->state = HYBRID_STATE_FAULT_BYPASS;
   ctx->ignition_off_confirmed = false; /* Clear requires a fresh validated ignition-off frame */
@@ -434,6 +441,9 @@ static inline FsdGuardReason fsd_hybrid_guard_check(FsdHybridContext *ctx, const
     ctx->disengage_reentry_latch = true;
     return FSD_GUARD_DRIVER_OVERRIDE;
   }
+  if (!fsd_safety_coop_fresh(&ctx->safety, now_us)) {
+    return FSD_GUARD_RX_STALE;
+  }
   if (ctx->disengage_reentry_latch) {
     if ((fabsf(ep->torque_nm) <= ctx->cfg.deadzone_nm) && (ep->hands_on_level < 3U)) {
       ctx->disengage_reentry_latch = false;
@@ -443,9 +453,6 @@ static inline FsdGuardReason fsd_hybrid_guard_check(FsdHybridContext *ctx, const
   }
   if ((ctx->cfg.enabled == 0U) && (ctx->state == HYBRID_STATE_PASSTHROUGH)) {
     return FSD_GUARD_CONFIG_DISABLED;
-  }
-  if (!fsd_safety_coop_fresh(&ctx->safety, now_us)) {
-    return FSD_GUARD_RX_STALE;
   }
   if (!fsd_is_ap_active_state(ctx->last_das_status.autopilot_state)) {
     return FSD_GUARD_AP_INACTIVE;
@@ -720,6 +727,11 @@ static inline FsdGuardReason fsd_hybrid_decide_0x488(FsdHybridContext *ctx, FsdC
 
   const FsdGuardReason guard = fsd_hybrid_guard_check(ctx, sc, pkt->ts_us);
   if (guard != FSD_GUARD_NONE) {
+    if ((guard == FSD_GUARD_RX_STALE) &&
+        ((ctx->state == HYBRID_STATE_COOP_ACTIVE) || (ctx->state == HYBRID_STATE_COOP_RETURNING))) {
+      /* Require driver release into deadzone before re-entering after an RX-corruption exit */
+      ctx->disengage_reentry_latch = true;
+    }
     fsd_hybrid_exit_coop(ctx, sc->angle_deg);
     return guard;
   }
@@ -859,7 +871,8 @@ static inline int fsd_hybrid_fwd_transform(FsdHybridContext *ctx, FsdCanPacket *
     return FSD_BUS_DROP;
   }
 
-  if (!ctx->intercept_settled && (fsd_elapsed_us(pkt->ts_us, ctx->intercept_start_us) >= FSD_RELAY_SETTLE_US)) {
+  if (!ctx->intercept_settled &&
+      ((int32_t)(pkt->ts_us - ctx->intercept_start_us) >= (int32_t)FSD_RELAY_SETTLE_US)) {
     ctx->intercept_settled = true;
   }
 
@@ -1017,7 +1030,8 @@ static inline void fsd_hybrid_tick_10hz(FsdHybridContext *ctx, uint32_t now_us,
         fsd_coop_reset(&ctx->coop, 0.0f);
         break;
       }
-      if (!ctx->intercept_settled && (fsd_elapsed_us(now_us, ctx->intercept_start_us) >= FSD_RELAY_SETTLE_US)) {
+      if (!ctx->intercept_settled &&
+          ((int32_t)(now_us - ctx->intercept_start_us) >= (int32_t)FSD_RELAY_SETTLE_US)) {
         ctx->intercept_settled = true;
       }
       /*
@@ -1048,6 +1062,7 @@ static inline void fsd_hybrid_tick_10hz(FsdHybridContext *ctx, uint32_t now_us,
         fsd_safety_init(&ctx->safety);
         ctx->healthy_window_active = false;
         ctx->vehicle_fault_seen = false;
+        ctx->nonrecoverable_fault = false;
         ctx->auto_recovery_cnt = 0U;
         ctx->state = HYBRID_STATE_BOOT_BYPASS;
         break;
@@ -1055,8 +1070,9 @@ static inline void fsd_hybrid_tick_10hz(FsdHybridContext *ctx, uint32_t now_us,
       /*
        * Relay stays closed (read-only) until every stream and the vehicle are healthy again.
        * Bounded consecutive retries prevent relay chattering on persistent TX-only failures.
+       * EPAS/AP faults raised during active coop remain latched until validated ignition-off.
        */
-      if (((ctx->fault_mask & FSD_FAULT_FATAL_MASK) != 0U) ||
+      if (ctx->nonrecoverable_fault || ((ctx->fault_mask & FSD_FAULT_FATAL_MASK) != 0U) ||
           (ctx->auto_recovery_cnt >= FSD_FAULT_MAX_AUTO_RECOVERIES) ||
           !harness_ready || !ctx->ignition_drive ||
           had_rx_break || !all_healthy || !fsd_safety_coop_fresh(&ctx->safety, now_us) ||

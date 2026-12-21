@@ -272,21 +272,23 @@ Valid ranges are enforced by `fsd_config_validate()` in `core/config.h`.
 - **Forward enqueue failure:** if a forward cannot be queued, the firmware latches
   `FSD_FAULT_FWD_TX_FAILURE` (FAULT_BYPASS), releases the relay, cancels pending TX, drops
   core's TX reference and emits no TX receipt. On Dos (bxCAN) only a forwarded bus (0 or 2)
-  mailbox failure counts, and a pending mailbox is aborted only at bus-off or TEC >= 128, so
+  mailbox failure counts, and a pending mailbox is aborted only at bus-off or TEC >= 96, so
   receive errors alone (EWGF/EPVF from REC) leave automatic retransmission running.
 - **Fault recovery:** a single bad checksum / QF frame only rejects that sample (coop falls
-  back to unmodified pass-through); counter tracking resyncs after checksum loss without
-  double-charging the expected skip. `RX_TIMEOUT` is raised when `last_ts_us` (last valid
-  sample) exceeds a slot's deadline (2 s for 2 Hz `0x39B`, 1 s for the other 7 critical slots,
-  so sustained invalid frames also expire); `RX_INVALID` is raised after 5 bad frames or
-  counter errors. Every fault except `LIMITER_VIOLATION`, `RELAY_MALFUNCTION` and
-  `INVALID_CONFIG` clears on its own after 3 s of continuously healthy streams and cleared
-  vehicle faults (including transient faults between ticks) while in drive, then re-arms
-  through `ARMING_WAIT`. Consecutive auto-recoveries are capped at 3 (reset after 30 s of
-  fault-free intercept or validated ignition-off) to prevent relay chattering on persistent
-  TX-only failures. After entering intercept, forwarding remains unmodified through the 100 ms
+  back to unmodified pass-through and latches re-entry until the driver releases into the
+  deadzone); counter tracking resyncs after checksum loss without double-charging the expected
+  skip. `RX_TIMEOUT` is raised when `last_ts_us` (last valid sample) exceeds a slot's deadline
+  (2 s for 2 Hz `0x39B`, 1 s for the other 7 critical slots, so sustained invalid frames also
+  expire); `RX_INVALID` is raised after 5 net bad frames or counter errors (each valid
+  in-sequence frame decrements the counter by 1). Every fault except `LIMITER_VIOLATION`,
+  `RELAY_MALFUNCTION`, `INVALID_CONFIG`, and any `EPAS_FAULT`/`OEM_AP_FAULT` raised during
+  active coop clears on its own after 3 s of continuously healthy streams and cleared vehicle
+  faults (including transient faults between ticks) while in drive, then re-arms through
+  `ARMING_WAIT`. Consecutive auto-recoveries are capped at 3 (reset after 30 s of fault-free
+  intercept or validated ignition-off) to prevent relay chattering on persistent TX-only
+  failures. After entering intercept, forwarding remains unmodified through the 100 ms
   relay-settling window and until a fresh post-settle `0x488` TX reference is observed. Those
-  three fatal faults stay latched until validated ignition-off (`INVALID_CONFIG`: a valid
+  non-recoverable faults stay latched until validated ignition-off (`INVALID_CONFIG`: a valid
   config upload).
 - **Relay malfunction:** the firmware latches `FSD_FAULT_RELAY_MALFUNCTION` when
   1. the OEM 0x488 (standard ID) is received on bus 0 after the 100 ms settle window

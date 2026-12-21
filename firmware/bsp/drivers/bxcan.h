@@ -55,8 +55,8 @@ void update_can_health_pkt(uint8_t can_number, uint32_t ir_reg) {
       CANx->RF0R &= ~(CAN_RF0R_FOVR0);
     }
     // ERRI also fires on receive errors (EWGF/EPVF can be REC-only). Leave pending TX to
-    // bxCAN automatic retransmission unless TX itself is bus-off or error-passive (fdcan.h rule).
-    if (((esr_reg & CAN_ESR_BOFF) != 0U) || (can_health[can_number].transmit_error_cnt >= 128U)) {
+    // bxCAN automatic retransmission unless TX itself reaches error-warning (TEC >= 96) or bus-off.
+    if (((esr_reg & CAN_ESR_BOFF) != 0U) || (can_health[can_number].transmit_error_cnt >= 96U)) {
       llcan_clear_send(CANx);
     } else {
       CANx->MSR = CAN_MSR_ERRI;

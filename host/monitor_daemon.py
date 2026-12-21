@@ -294,7 +294,7 @@ class MonitorDaemon:
     self.nag_latched = None
     self.arm_latched = None
     self.arm_supported = protocol.fw_supports_arm_policy(info["fw_version"])
-    self.arm_clear_pending = False
+    self.arm_clear_pending = not self.arm_supported
     self.log(f"monitor: connected {info} session={self.live.session}")
 
   def disconnect(self):

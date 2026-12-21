@@ -2277,10 +2277,12 @@ class TestCoopToggle(unittest.TestCase):
     p_m327.version = b"fsd-hybrid-m3.2.7"
     self.assertIsNone(pc.set_arm_policy(pc.MockTransport(p_m327), True))
     p_m327.requests.clear()
+    common.write_arm_policy(self.dir, True, "test")
     d_m327, clk_m327 = self.daemon(p_m327)
     self.steps(d_m327, clk_m327, 4)
     self.assertEqual([r for r in p_m327.requests if r[1] == 0xA7], [])  # never probed on < m3.2.8
     self.assertEqual(d_m327.bad_records, 0)
+    self.assertFalse(common.read_arm_policy(self.dir)["arm_while_ap_active"])  # cleared so upgrade won't enable it
     self.assertEqual(web_ui.arm_view(d_m327.live.snapshot())["label"], "FW OLD")
     self.assertEqual(web_ui.arm_view(d_m327.live.snapshot())["kind"], "locked")
 
@@ -2339,6 +2341,8 @@ class TestCoopToggle(unittest.TestCase):
     self.assertEqual(lab(status={"flags": 1 << 10}, arm_control={"desired": False}), "SYNC IDLE")
     self.assertEqual(lab(info={"fw_version": "fsd-hybrid-m2a"}), "M2A LOCK")
     self.assertEqual(lab(info={"fw_version": "fsd-hybrid-m3.2.7"}, arm_control={}), "FW OLD")
+    self.assertEqual(lab(info={"fw_version": "fsd-hybrid-m3.2.7-dirty"}, arm_control={}), "FW OLD")
+    self.assertEqual(lab(info={"fw_version": "fsd-hybrid-m3.2.8-dirty"}, arm_control={}), "OEM IDLE")
     self.assertEqual(lab(arm_control={"desired": True, "supported": False}), "FW OLD")
     self.assertEqual(lab(arm_control={"desired": True, "last_gate": 3}), "CFG ERROR")
     self.assertEqual(lab(connected=False), "ARM --")

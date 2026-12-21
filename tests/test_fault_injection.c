@@ -789,8 +789,85 @@ static void test_persistent_tx_failure_auto_recovery_bounded(void) {
   ASSERT_EQ(ctx.auto_recovery_cnt, 0U);
 }
 
+/* One bad 0x370 during COOP_ACTIVE exits to PASSTHROUGH and latches re-entry until deadzone release */
+static void test_bad_frame_during_coop_latches_reentry(void) {
+  const FsdHybridConfig cfg = fsd_config_default_m3();
+  FsdHybridContext ctx;
+  TestBusSim sim = {0};
+  fsd_hybrid_init(&ctx, &cfg);
+  sim_arm_to_passthrough_at_speed(&ctx, &sim, 20.0f);
+
+  FsdCanPacket out = {0};
+  int dest = -1;
+  sim_feed_healthy_cycle(&ctx, &sim, 20.0f, 0.0f, 1.8f, 1U, FSD_EAC_ACTIVE,
+                         FSD_AP_ACTIVE_FSD, 2U, 4U, 0U, FSD_GEAR_D, 1U, 1.0f, FSD_STEER_CTRL_FSD, true, &out, &dest);
+  ASSERT_EQ(ctx.state, HYBRID_STATE_COOP_ACTIVE);
+
+  /* Inject one corrupt 0x370: next 0x488 exits via RX_STALE and arms disengage_reentry_latch */
+  sim.now_us += 10000U;
+  FsdCanPacket bad = bad_0x370(&sim, true);
+  (void)fsd_hybrid_process_rx_and_fwd(&ctx, &bad);
+  sim.now_us += 10000U;
+  FsdCanPacket cmd = make_0x488(1.0f, FSD_STEER_CTRL_FSD, true, 0U, sim.cnt_488++ & 0x0FU, sim.now_us);
+  const FsdCanPacket orig = cmd;
+  ASSERT_EQ(fsd_hybrid_process_rx_and_fwd(&ctx, &cmd), FSD_BUS_PARTY);
+  ASSERT_EQ(memcmp(cmd.data, orig.data, 4U), 0);
+  ASSERT_EQ(ctx.state, HYBRID_STATE_PASSTHROUGH);
+  ASSERT_TRUE(ctx.disengage_reentry_latch);
+
+  /* Clean frames resume with driver torque still held: must NOT chatter back into COOP_ACTIVE */
+  for (int i = 0; i < 5; i++) {
+    const uint8_t cnt = sim.cnt_488 & 0x0FU;
+    const FsdCanPacket exp = make_0x488(1.0f, FSD_STEER_CTRL_FSD, true, 0U, cnt, sim.now_us + 20000U);
+    sim_feed_healthy_cycle(&ctx, &sim, 20.0f, 0.0f, 1.8f, 1U, FSD_EAC_ACTIVE,
+                           FSD_AP_ACTIVE_FSD, 2U, 4U, 0U, FSD_GEAR_D, 1U, 1.0f, FSD_STEER_CTRL_FSD, true, &out, &dest);
+    ASSERT_EQ(ctx.state, HYBRID_STATE_PASSTHROUGH);
+    ASSERT_EQ(memcmp(out.data, exp.data, 4U), 0);
+  }
+  /* Releasing into deadzone clears the latch and permits fresh coop entry */
+  sim_feed_healthy_cycle(&ctx, &sim, 20.0f, 0.0f, 0.1f, 0U, FSD_EAC_ACTIVE,
+                         FSD_AP_ACTIVE_FSD, 2U, 4U, 0U, FSD_GEAR_D, 1U, 1.0f, FSD_STEER_CTRL_FSD, true, &out, &dest);
+  ASSERT_TRUE(!ctx.disengage_reentry_latch);
+  sim_feed_healthy_cycle(&ctx, &sim, 20.0f, 0.0f, 1.8f, 1U, FSD_EAC_ACTIVE,
+                         FSD_AP_ACTIVE_FSD, 2U, 4U, 0U, FSD_GEAR_D, 1U, 1.0f, FSD_STEER_CTRL_FSD, true, &out, &dest);
+  ASSERT_EQ(ctx.state, HYBRID_STATE_COOP_ACTIVE);
+}
+
+/* EPAS_FAULT or OEM_AP_FAULT raised during active coop stays latched until validated ignition-off */
+static void test_coop_induced_vehicle_fault_never_auto_recovers(void) {
+  const FsdHybridConfig cfg = fsd_config_default_m3();
+  const InjectKind kinds[2] = {INJ_EPAS_FAULT, INJ_OEM_AP_FAULT};
+  for (int k = 0; k < 2; k++) {
+    FsdHybridContext ctx;
+    TestBusSim sim = {0};
+    fsd_hybrid_init(&ctx, &cfg);
+    sim_arm_to_passthrough_at_speed(&ctx, &sim, 20.0f);
+    sim_feed_healthy_cycle(&ctx, &sim, 20.0f, 0.0f, 1.8f, 1U, FSD_EAC_ACTIVE,
+                           FSD_AP_ACTIVE_FSD, 2U, 4U, 0U, FSD_GEAR_D, 1U, 1.0f, FSD_STEER_CTRL_FSD, true, NULL, NULL);
+    ASSERT_EQ(ctx.state, HYBRID_STATE_COOP_ACTIVE);
+    faulting_cycle(&ctx, &sim, kinds[k]);
+    ASSERT_EQ(ctx.state, HYBRID_STATE_FAULT_BYPASS);
+    ASSERT_TRUE(ctx.nonrecoverable_fault);
+    /* 10 s of healthy driving must NOT auto-recover */
+    for (int t = 0; t < 100; t++) {
+      idle_ticks(&ctx, &sim, 1);
+      ASSERT_EQ(ctx.state, HYBRID_STATE_FAULT_BYPASS);
+      ASSERT_TRUE(!fsd_hybrid_want_relay_intercept(&ctx));
+    }
+    /* Validated ignition-off clears it */
+    sim_feed_0x221(&ctx, &sim, 0U);
+    sim_feed_0x221(&ctx, &sim, 0U);
+    fsd_hybrid_tick_10hz(&ctx, sim.now_us, true, 13800U);
+    ASSERT_EQ(ctx.state, HYBRID_STATE_BOOT_BYPASS);
+    ASSERT_EQ(ctx.fault_mask, FSD_FAULT_NONE);
+    ASSERT_TRUE(!ctx.nonrecoverable_fault);
+  }
+}
+
 int main(void) {
   test_single_bad_frame_at_tick_rejects_sample_only();
+  test_bad_frame_during_coop_latches_reentry();
+  test_coop_induced_vehicle_fault_never_auto_recovers();
   test_recoverable_faults_auto_recover_while_driving();
   test_recovery_cooldown_restarts_on_glitch();
   test_transient_vehicle_fault_between_ticks_resets_windows();

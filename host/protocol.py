@@ -4,6 +4,7 @@ Python 3 stdlib only. Every multi-byte field is little-endian; every CRC32 is IE
 over all bytes before the crc32 field.
 """
 
+import re
 import struct
 import zlib
 from collections import namedtuple
@@ -227,9 +228,12 @@ def fw_supports_arm_policy(fw_version):
     return True
   parts = []
   for tok in s[len("fsd-hybrid-m3."):].split("."):
-    if not tok.isdigit():
+    m = re.match(r"(\d+)", tok)
+    if not m:
       break
-    parts.append(int(tok))
+    parts.append(int(m.group(1)))
+    if m.end() < len(tok):
+      break
   if not parts:
     return True
   while len(parts) < 2:
