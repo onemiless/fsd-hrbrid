@@ -11,7 +11,8 @@ Per Panda connection it records <data-dir>/sessions/<YYYYMMDD_HHMMSS>/:
   status.jsonl        2 Hz FsdFwStatusV1 and per-bus CAN health snapshots
   session.json        metadata + clock anchor
 The Panda never depends on this process: a crash, restart or unplug changes nothing on the CAN side.
-The monitor syncs coop_control.json and nag_control.json through the firmware's 0xA6 runtime gate.
+The monitor syncs coop_control.json and nag_control.json through the firmware's 0xA6 runtime gate,
+and the arm_policy.json test option through 0xA7.
 """
 
 import argparse
@@ -50,6 +51,7 @@ FLAG_COOP_ENABLED = 1 << 3
 FLAG_MAINT_UNLOCKED = 1 << 4
 FLAG_NAG_KILL = 1 << 8
 FLAG_NAG_SL = 1 << 9
+FLAG_ARM_WHILE_AP = 1 << 10
 NAG_MODE_INT = {"off": 0, "kill": 1, "sl": 2}
 
 
@@ -63,6 +65,13 @@ def coop_idle(rec=None):
 def nag_idle(rec=None):
   rec = rec or {}
   return {"desired": rec.get("desired_nag"), "actual": None, "pending": False, "maint_unlocked": None,
+          "last_gate": None, "last_gate_name": None, "updated_wall_s": rec.get("updated_wall_s"),
+          "source": rec.get("source")}
+
+
+def arm_idle(rec=None):
+  rec = rec or {}
+  return {"desired": rec.get("arm_while_ap_active"), "actual": None, "pending": False,
           "last_gate": None, "last_gate_name": None, "updated_wall_s": rec.get("updated_wall_s"),
           "source": rec.get("source")}
 
@@ -172,6 +181,7 @@ class LiveState:
     self.can_total = [0, 0, 0]
     self.coop_control = coop_idle()
     self.nag_control = nag_idle()
+    self.arm_control = arm_idle()
     self.driver_seen = {}
     self.last_coop_exit = None
 
@@ -213,6 +223,9 @@ class LiveState:
     nc = self.nag_control
     self.nag_control = nag_idle({"desired_nag": nc["desired"], "updated_wall_s": nc["updated_wall_s"],
                                  "source": nc["source"]})
+    ac = self.arm_control
+    self.arm_control = arm_idle({"arm_while_ap_active": ac["desired"], "updated_wall_s": ac["updated_wall_s"],
+                                 "source": ac["source"]})
 
   def snapshot(self, telem_n=None, steer_n=None):
     with self.lock:
@@ -228,7 +241,8 @@ class LiveState:
               "disconnected_at_mono_ns": self.disconnected_at_mono_ns, "mono_ns": mono, "wall_ns": wall,
               "snapshot_mono_ns": mono, "snapshot_wall_s": wall / 1e9,
               "driver_seen": dict(self.driver_seen), "last_coop_exit": self.last_coop_exit,
-              "coop_control": dict(self.coop_control), "nag_control": dict(self.nag_control)}
+              "coop_control": dict(self.coop_control), "nag_control": dict(self.nag_control),
+              "arm_control": dict(self.arm_control)}
 
 
 class MonitorDaemon:
@@ -250,6 +264,7 @@ class MonitorDaemon:
     self.bad_records = 0
     self.coop_latched = None  # (request key, gate) the firmware refused for good on this link
     self.nag_latched = None   # same, for nag_control
+    self.arm_latched = None   # same, for arm_policy (0xA7)
 
   # ---- connection
   def connect(self):
@@ -275,6 +290,7 @@ class MonitorDaemon:
     self.bad_records = 0
     self.coop_latched = None
     self.nag_latched = None
+    self.arm_latched = None
     self.log(f"monitor: connected {info} session={self.live.session}")
 
   def disconnect(self):
@@ -440,10 +456,12 @@ class MonitorDaemon:
     Gate 2/3 latches per request key until a new request or reconnect."""
     cc = coop_idle(common.read_coop_control(self.data_dir))
     nc = nag_idle(common.read_nag_control(self.data_dir))
+    ac = arm_idle(common.read_arm_policy(self.data_dir))
 
     def refresh(status):
       cc["actual"] = bool(status["flags"] & FLAG_COOP_ENABLED)
       nc["actual"] = nag_actual(status["flags"])
+      ac["actual"] = bool(status["flags"] & FLAG_ARM_WHILE_AP)
       cc["maint_unlocked"] = nc["maint_unlocked"] = bool(status["flags"] & FLAG_MAINT_UNLOCKED)
     refresh(st)
 
@@ -498,9 +516,33 @@ class MonitorDaemon:
         nc["last_gate_name"] = protocol.GATE_NAMES.get(nag_gate) if nag_gate is not None else None
         nc["pending"] = nc["desired"] != nc["actual"]
 
+    if ac["desired"] is not None and ac["desired"] != ac["actual"]:
+      arm_key = (ac["desired"], ac["updated_wall_s"])
+      if self.arm_latched is not None and self.arm_latched[0] == arm_key:
+        gate = self.arm_latched[1]
+      else:
+        try:
+          gate = pc.set_arm_policy(c._t, ac["desired"])
+        except protocol.ProtocolError:
+          self._record_error()
+          gate = None
+        self.log(f"monitor: arm_while_ap_active {ac['desired']}: gate {gate}")
+        if gate == 0:
+          try:
+            st = protocol.describe_status(c.get_status())
+          except protocol.ProtocolError:
+            self._record_error()
+          refresh(st)
+        elif gate in (2, 3):  # permanent for this request: no retry loop
+          self.arm_latched = (arm_key, gate)
+      ac["last_gate"] = gate
+      ac["last_gate_name"] = protocol.GATE_NAMES.get(gate) if gate is not None else None
+      ac["pending"] = ac["desired"] != ac["actual"]
+
     with self.live.lock:
       self.live.coop_control = cc
       self.live.nag_control = nc
+      self.live.arm_control = ac
     return st
 
   def write_live(self):

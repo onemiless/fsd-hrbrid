@@ -415,9 +415,10 @@ class MockPanda:
   def _apply_config(self, cfg):
     stage = protocol.CONFIG.pack(cfg)
     self.config, self.cfg_stage = stage, bytearray(stage)
-    flags = self.status["flags"] & ~((1 << 3) | (1 << 8) | (1 << 9))
+    flags = self.status["flags"] & ~((1 << 3) | (1 << 8) | (1 << 9) | (1 << 10))
     flags |= (1 << 3) if cfg["enabled"] else 0
     flags |= {1: (1 << 8), 2: (1 << 9)}.get(cfg["nag_mode"], 0)
+    flags |= (1 << 10) if cfg["arm_while_ap_active"] else 0
     self.status["flags"] = flags
     return b"\x00"
 
@@ -469,8 +470,8 @@ class MockPanda:
       return b"\x00"
     if req == 0xA5:
       stage, self.cfg_stage = bytes(self.cfg_stage), bytearray(self.config)
-      # stage[6] = enabled, stage[88] = nag_mode: M2a images reject either being non-zero
-      if not self.allow_m3_coop and (stage[6] or stage[88]):
+      # stage[6] = enabled, stage[88] = nag_mode, stage[89] = arm_while_ap_active: M2a rejects any non-zero
+      if not self.allow_m3_coop and (stage[6] or stage[88] or stage[89]):
         return b"\x02"
       if not self.maint_unlocked:
         return b"\x01"
@@ -478,7 +479,8 @@ class MockPanda:
         cfg = protocol.CONFIG.unpack(stage)
       except ProtocolError:
         return b"\x03"
-      if cfg["nag_mode"] not in (0, 1, 2) or list(cfg["nag_reserved"]) != [0, 0, 0]:
+      if (cfg["nag_mode"] not in (0, 1, 2) or cfg["arm_while_ap_active"] not in (0, 1)
+          or list(cfg["nag_reserved"]) != [0, 0]):
         return b"\x03"
       return self._apply_config(cfg)
     if req == 0xA6:
@@ -493,6 +495,15 @@ class MockPanda:
           self.status["state"] = 4
       if index != 0xFF:
         cfg["nag_mode"] = index
+      return self._apply_config(cfg)
+    if req == 0xA7:
+      if value not in (0, 1, 0xFF) or index not in (0, 0xFF):
+        return b"\x03"
+      if not self.allow_m3_coop and value == 1:
+        return b"\x02"
+      cfg = protocol.CONFIG.unpack(self.config)
+      if value != 0xFF:
+        cfg["arm_while_ap_active"] = value
       return self._apply_config(cfg)
     if req == 0xA8:
       self.micros = (self.micros + 1000) & 0xFFFFFFFF
@@ -638,6 +649,13 @@ def set_runtime_modes(transport, enabled=None, nag_mode=None):
     raise ValueError("invalid runtime mode")
   return _gate(transport.control_in(0xA6, 0xFF if enabled is None else int(enabled),
                                     0xFF if nag_mode is None else int(nag_mode), 1))
+
+
+def set_arm_policy(transport, arm_while_ap):
+  """Test option (0xA7): True opens the relay even while OEM AP/FSD is active. RAM only, any state."""
+  if arm_while_ap not in (0, 1):  # bools compare equal to 0/1
+    raise ValueError("invalid arm policy")
+  return _gate(transport.control_in(0xA7, int(arm_while_ap), 0, 1))
 
 
 def set_config_fields(transport, **updates):

@@ -54,9 +54,9 @@ void update_can_health_pkt(uint8_t can_number, uint32_t ir_reg) {
       can_health[can_number].total_rx_lost_cnt += 1U;
       CANx->RF0R &= ~(CAN_RF0R_FOVR0);
     }
-    // ERRI also fires on receive errors. Leave pending TX to bxCAN automatic
-    // retransmission unless the controller has reached an error threshold.
-    if ((esr_reg & (CAN_ESR_EWGF | CAN_ESR_EPVF | CAN_ESR_BOFF)) != 0U) {
+    // ERRI also fires on receive errors (EWGF/EPVF can be REC-only). Leave pending TX to
+    // bxCAN automatic retransmission unless TX itself is bus-off or error-passive (fdcan.h rule).
+    if (((esr_reg & CAN_ESR_BOFF) != 0U) || (can_health[can_number].transmit_error_cnt >= 128U)) {
       llcan_clear_send(CANx);
     } else {
       CANx->MSR = CAN_MSR_ERRI;
@@ -94,7 +94,10 @@ void process_can(uint8_t can_number) {
           fsd_bsp_can_tx_done_hook(bus_number, done_addr, done_ext, false);
         } else {
           can_health[can_number].total_tx_lost_cnt += 1U;
-          fsd_bsp_can_tx_failed_hook();
+          // Only forwarded party buses (0, 2) feed the split-relay forward fault; Bus 1 is not forwarded.
+          if (bus_number != 1U) {
+            fsd_bsp_can_tx_failed_hook();
+          }
         }
       }
 
@@ -109,7 +112,9 @@ void process_can(uint8_t can_number) {
           CANx->sTxMailBox[0].TIR |= 0x1U;
         } else {
           can_health[can_number].total_tx_checksum_error_cnt += 1U;
-          fsd_bsp_can_tx_failed_hook();
+          if (bus_number != 1U) {
+            fsd_bsp_can_tx_failed_hook();
+          }
         }
 
         refresh_can_tx_slots_available();

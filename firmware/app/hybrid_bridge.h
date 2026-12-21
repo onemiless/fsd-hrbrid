@@ -50,7 +50,7 @@
 #if FSD_PASSIVE_LISTEN_ONLY
 #define FSD_FW_VERSION_STR "fsd-hybrid-m2a-listen"
 #elif FSD_ALLOW_M3_COOP
-#define FSD_FW_VERSION_STR "fsd-hybrid-m3.2.7"
+#define FSD_FW_VERSION_STR "fsd-hybrid-m3.2.8"
 #else
 #define FSD_FW_VERSION_STR "fsd-hybrid-m2a"
 #endif
@@ -75,6 +75,7 @@
 #define FSD_REQ_CONFIG_STAGE    0xA4U
 #define FSD_REQ_CONFIG_COMMIT   0xA5U
 #define FSD_REQ_SET_RUNTIME_MODES 0xA6U
+#define FSD_REQ_SET_ARM_POLICY  0xA7U
 #define FSD_REQ_GET_MICROS      0xA8U
 #define FSD_REQ_SET_FAN_POWER   0xB1U
 #define FSD_REQ_GET_FAN_RPM     0xB2U
@@ -121,6 +122,7 @@
 #define FSD_FW_FLAG_RELAY_MALFUNCTION (1U << 7) /* Detected at least once since boot */
 #define FSD_FW_FLAG_NAG_KILL          (1U << 8) /* cfg.nag_mode == FSD_NAG_MODE_KILL */
 #define FSD_FW_FLAG_NAG_SL            (1U << 9) /* cfg.nag_mode == FSD_NAG_MODE_SL */
+#define FSD_FW_FLAG_ARM_WHILE_AP      (1U << 10) /* cfg.arm_while_ap_active == 1 (test option) */
 
 #define FSD_FW_STATIC_ASSERT(cond, name) typedef char fsd_fw_assert_##name[(cond) ? 1 : -1]
 
@@ -505,6 +507,7 @@ static inline FsdFwStatusV1 fsd_fw_build_status(FsdFw *fw, uint32_t now_us) {
   if (fw->relay_malfunction_cnt > 0U)             { flags |= FSD_FW_FLAG_RELAY_MALFUNCTION; }
   if (fw->ctx.cfg.nag_mode == (uint8_t)FSD_NAG_MODE_KILL) { flags |= FSD_FW_FLAG_NAG_KILL; }
   if (fw->ctx.cfg.nag_mode == (uint8_t)FSD_NAG_MODE_SL)   { flags |= FSD_FW_FLAG_NAG_SL; }
+  if (fw->ctx.cfg.arm_while_ap_active != 0U)              { flags |= FSD_FW_FLAG_ARM_WHILE_AP; }
 
   FsdFwStatusV1 st;
   memset(&st, 0, sizeof(st));
@@ -615,7 +618,8 @@ static inline uint32_t fsd_fw_on_host_control(FsdFw *fw, uint8_t transport, uint
 
     case FSD_REQ_CONFIG_COMMIT:
       if (!fw->allow_m3_coop && ((fw->cfg_stage.enabled != 0U) ||
-                                (fw->cfg_stage.nag_mode != (uint8_t)FSD_NAG_MODE_OFF))) {
+                                (fw->cfg_stage.nag_mode != (uint8_t)FSD_NAG_MODE_OFF) ||
+                                (fw->cfg_stage.arm_while_ap_active != 0U))) {
         n = fsd_fw_reject(fw, request, resp); /* M2a pass-through lock, even when parked */
       } else {
         n = fsd_fw_gate_reply(fsd_hybrid_update_config_from_host(ctx, &fw->cfg_stage, now_us), resp);
@@ -633,6 +637,19 @@ static inline uint32_t fsd_fw_on_host_control(FsdFw *fw, uint8_t transport, uint
         const int8_t coop = (param1 == 0xFFU) ? -1 : (int8_t)param1;
         const int8_t nag = (param2 == 0xFFU) ? -1 : (int8_t)param2;
         n = fsd_fw_gate_reply(fsd_hybrid_set_runtime_modes(ctx, coop, nag, now_us), resp);
+        fw->cfg_stage = ctx->cfg;
+      }
+      break;
+
+    case FSD_REQ_SET_ARM_POLICY:
+      /* param1: 0 wait for OEM idle, 1 arm while AP/FSD active, 0xFF unchanged; param2 reserved (0/0xFF) */
+      if (((param1 > 1U) && (param1 != 0xFFU)) || ((param2 != 0U) && (param2 != 0xFFU))) {
+        n = fsd_fw_gate_reply(FSD_HOST_ERR_UNKNOWN_CMD, resp);
+      } else if (!fw->allow_m3_coop && (param1 == 1U)) {
+        n = fsd_fw_reject(fw, request, resp);
+      } else {
+        const uint8_t arm = (param1 == 0xFFU) ? ctx->cfg.arm_while_ap_active : (uint8_t)param1;
+        n = fsd_fw_gate_reply(fsd_hybrid_set_arm_policy(ctx, arm, now_us), resp);
         fw->cfg_stage = ctx->cfg;
       }
       break;

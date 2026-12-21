@@ -36,6 +36,12 @@ typedef enum {
   FSD_FAULT_FWD_TX_FAILURE    = (1U << 8)  /* Firmware could not enqueue a split-relay forward */
 } FsdFaultBits;
 
+/* Never auto-recovered while driving: cleared only by validated ignition-off (or a valid config upload) */
+#define FSD_FAULT_FATAL_MASK \
+  ((uint32_t)FSD_FAULT_LIMITER_VIOLATION | (uint32_t)FSD_FAULT_RELAY_MALFUNCTION | (uint32_t)FSD_FAULT_INVALID_CONFIG)
+/* Every other fault clears after this long continuously healthy in FAULT_BYPASS, then re-arms */
+#define FSD_FAULT_RECOVERY_HEALTHY_MS 3000U
+
 typedef struct {
   FsdHybridConfig cfg;
   FsdSafetyMonitor safety;
@@ -119,6 +125,7 @@ static inline void fsd_hybrid_enter_fault(FsdHybridContext *ctx, uint32_t fault_
   ctx->fault_mask |= fault_bit;
   ctx->state = HYBRID_STATE_FAULT_BYPASS;
   ctx->ignition_off_confirmed = false; /* Clear requires a fresh validated ignition-off frame */
+  ctx->healthy_window_active = false;  /* Auto-recovery needs a fresh uninterrupted healthy window */
   ctx->force_return_latch = false;
   ctx->pending_exit_guard = FSD_GUARD_NONE;
   ctx->last_0x488_modified = false;
@@ -248,6 +255,21 @@ static inline FsdHostGateResult fsd_hybrid_set_runtime_modes(FsdHybridContext *c
     fsd_tesla_nag_on_mode_change(&ctx->nag, ctx->cfg.nag_mode, (uint8_t)nag_mode);
     ctx->cfg.nag_mode = (uint8_t)nag_mode;
   }
+  fsd_config_seal(&ctx->cfg);
+  return FSD_HOST_OK;
+}
+
+/* RAM only test option: 1 lets ARMING_WAIT open the relay while OEM AP/FSD is already active. */
+static inline FsdHostGateResult fsd_hybrid_set_arm_policy(FsdHybridContext *ctx, uint8_t arm_while_ap,
+                                                         uint32_t now_us) {
+  if (arm_while_ap > 1U) {
+    return FSD_HOST_ERR_UNKNOWN_CMD;
+  }
+  const FsdHostGateResult gate = fsd_hybrid_check_host_cmd(ctx, FSD_HOST_CMD_SET_RUNTIME_MODES, now_us);
+  if (gate != FSD_HOST_OK) {
+    return gate;
+  }
+  ctx->cfg.arm_while_ap_active = arm_while_ap;
   fsd_config_seal(&ctx->cfg);
   return FSD_HOST_OK;
 }
@@ -926,7 +948,8 @@ static inline void fsd_hybrid_tick_10hz(FsdHybridContext *ctx, uint32_t now_us,
       const bool oem_idle = !ctx->last_di_state.cruise_enabled &&
                             !fsd_is_ap_active_state(ctx->last_das_status.autopilot_state) &&
                             (ctx->last_steer_ctrl.logical_ctrl_type == FSD_STEER_CTRL_NONE);
-      if (oem_idle && (fsd_elapsed_us(now_us, ctx->healthy_since_us) >= (ctx->cfg.arming_healthy_ms * 1000U))) {
+      if ((oem_idle || (ctx->cfg.arm_while_ap_active != 0U)) &&
+          (fsd_elapsed_us(now_us, ctx->healthy_since_us) >= (ctx->cfg.arming_healthy_ms * 1000U))) {
         ctx->state = HYBRID_STATE_PASSTHROUGH;
         fsd_coop_reset(&ctx->coop, ctx->last_epas.sas_deg);
       }
@@ -945,14 +968,20 @@ static inline void fsd_hybrid_tick_10hz(FsdHybridContext *ctx, uint32_t now_us,
         fsd_coop_reset(&ctx->coop, 0.0f);
         break;
       }
+      /*
+       * A single bad checksum/QF frame only rejects that sample (coop falls back to unmodified
+       * passthrough via RX_STALE); only timeouts, speed mismatch or sustained errors fault.
+       */
       if (!rx_fresh_ok) {
         fsd_hybrid_enter_fault(ctx, FSD_FAULT_RX_TIMEOUT);
-      } else if (!all_healthy) {
-        fsd_hybrid_enter_fault(ctx, ctx->safety.speed_mismatch ? FSD_FAULT_SPEED_MISMATCH : FSD_FAULT_RX_INVALID);
+      } else if (ctx->safety.speed_mismatch) {
+        fsd_hybrid_enter_fault(ctx, FSD_FAULT_SPEED_MISMATCH);
+      } else if (fsd_safety_has_hard_rx_fault(&ctx->safety)) {
+        fsd_hybrid_enter_fault(ctx, FSD_FAULT_RX_INVALID);
       }
       break;
 
-    case HYBRID_STATE_FAULT_BYPASS:
+    case HYBRID_STATE_FAULT_BYPASS: {
       /*
        * Clear latched fault only on a positively validated (checksum + consecutive counter)
        * 0x221 reporting drive inactive; a missing/timed-out 0x221 never clears it.
@@ -963,8 +992,28 @@ static inline void fsd_hybrid_tick_10hz(FsdHybridContext *ctx, uint32_t now_us,
         fsd_safety_init(&ctx->safety);
         ctx->healthy_window_active = false;
         ctx->state = HYBRID_STATE_BOOT_BYPASS;
+        break;
+      }
+      /* Relay stays closed (read-only) until every stream and the vehicle are healthy again */
+      const bool vehicle_ok = (ctx->last_epas.eac_status != FSD_EAC_FAULT) && !ctx->last_epas.steering_fault &&
+                              !fsd_is_ap_fault_state(ctx->last_das_status.autopilot_state);
+      if (((ctx->fault_mask & FSD_FAULT_FATAL_MASK) != 0U) || !harness_ready || !ctx->ignition_drive ||
+          had_rx_break || !all_healthy || !fsd_safety_coop_fresh(&ctx->safety, now_us) ||
+          !fsd_safety_arming_samples_ok(&ctx->safety) || !vehicle_ok) {
+        ctx->healthy_window_active = false;
+        break;
+      }
+      if (!ctx->healthy_window_active) {
+        ctx->healthy_window_active = true;
+        ctx->healthy_since_us = now_us;
+      }
+      if (fsd_elapsed_us(now_us, ctx->healthy_since_us) >= (FSD_FAULT_RECOVERY_HEALTHY_MS * 1000U)) {
+        ctx->fault_mask = FSD_FAULT_NONE;
+        ctx->healthy_window_active = false;
+        ctx->state = HYBRID_STATE_ARMING_WAIT;
       }
       break;
+    }
 
     default:
       fsd_hybrid_enter_fault(ctx, FSD_FAULT_RX_INVALID);

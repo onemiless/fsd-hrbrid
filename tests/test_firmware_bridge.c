@@ -757,6 +757,15 @@ static void test_mailbox_failure_latches_bypass(void) {
   ASSERT_EQ(fw.tx_overflow_cnt, 0U);
   fsd_fw_forward_failed(&fw);
   ASSERT_EQ(hw.abort_calls, 1U);
+
+  /* Recoverable: read-only bypass for the 3 s healthy cooldown, then re-arms without Park */
+  fw_run(&fw, &sim, &CYC_IDLE_DRIVE, 150);
+  ASSERT_EQ(fw.ctx.state, HYBRID_STATE_FAULT_BYPASS);
+  ASSERT_TRUE(!hw.relay && fw.ctx.ignition_drive);
+  fw_run(&fw, &sim, &CYC_IDLE_DRIVE, 60);
+  ASSERT_EQ(fw.ctx.state, HYBRID_STATE_PASSTHROUGH);
+  ASSERT_EQ(fw.ctx.fault_mask, FSD_FAULT_NONE);
+  ASSERT_TRUE(hw.relay && fw.relay_engaged);
 }
 
 static void test_forward_enqueue_failure_latches_bypass(void) {
@@ -1221,7 +1230,7 @@ static void test_m3_default_boot_parked_toggle(void) {
   if (FSD_PASSIVE_LISTEN_ONLY) {
     ASSERT_EQ(strcmp(FSD_FW_VERSION_STR, "fsd-hybrid-m2a-listen"), 0);
   } else if (FSD_ALLOW_M3_COOP) {
-    ASSERT_EQ(strcmp(FSD_FW_VERSION_STR, "fsd-hybrid-m3.2.7"), 0);
+    ASSERT_EQ(strcmp(FSD_FW_VERSION_STR, "fsd-hybrid-m3.2.8"), 0);
   } else {
     ASSERT_EQ(strcmp(FSD_FW_VERSION_STR, "fsd-hybrid-m2a"), 0);
   }
@@ -1297,6 +1306,70 @@ static void test_per_transport_telemetry_staging(void) {
   ASSERT_EQ(tu.seq + 1U, ts.seq);
 }
 
+/* 0xA7 arm policy: test option to open the relay while OEM AP/FSD is active (RAM only, any state) */
+static void test_arm_policy_request(void) {
+  FsdFw fw;
+  TestBusSim sim = {0};
+  uint8_t resp[FSD_FW_CTRL_MAX_RESP];
+  fw_reset(&fw, FSD_FW_HW_TYPE_DOS);
+  fw.allow_m3_coop = false;
+  ASSERT_EQ(FSD_REQ_SET_ARM_POLICY, 0xA7U);
+  ASSERT_EQ(FSD_FW_FLAG_ARM_WHILE_AP, 1U << 10);
+  const FsdHybridConfig before = fw.ctx.cfg;
+  const uint16_t bad[][2] = {{2U, 0U}, {0x100U, 0U}, {0U, 1U}, {0U, 0x100U}, {1U, 0x1FFU}};
+  for (uint32_t i = 0U; i < sizeof(bad) / sizeof(bad[0]); i++) {
+    ASSERT_EQ(ctrl(&fw, 0xA7U, bad[i][0], bad[i][1], resp, 0U), 1U);
+    ASSERT_EQ(resp[0], FSD_HOST_ERR_UNKNOWN_CMD);
+  }
+  /* M2a: enabling is a counted permanent rejection; 0 and 0xFF are harmless */
+  ASSERT_EQ(ctrl(&fw, 0xA7U, 1U, 0U, resp, 0U), 1U);
+  ASSERT_EQ(resp[0], FSD_HOST_ERR_DISABLED_IN_ROUTE1);
+  ASSERT_EQ(fw.ctx.host_stats.rejected_cnt, 1U);
+  ASSERT_EQ(ctrl(&fw, 0xA7U, 0U, 0xFFU, resp, 0U), 1U);
+  ASSERT_EQ(resp[0], FSD_HOST_OK);
+  ASSERT_EQ(ctrl(&fw, 0xA7U, 0xFFU, 0U, resp, 0U), 1U);
+  ASSERT_EQ(resp[0], FSD_HOST_OK);
+  ASSERT_EQ(memcmp(&before, &fw.ctx.cfg, sizeof(before)), 0);
+  ASSERT_EQ(fsd_fw_build_status(&fw, 0U).flags & FSD_FW_FLAG_ARM_WHILE_AP, 0U);
+  /* M2a also refuses the option through a parked 0xA5 commit */
+  fw_run(&fw, &sim, &CYC_PARKED, 40);
+  FsdHybridConfig arm_cfg = fsd_config_default_passthrough();
+  arm_cfg.arm_while_ap_active = 1U;
+  fsd_config_seal(&arm_cfg);
+  ASSERT_TRUE(fsd_config_validate(&arm_cfg));
+  ASSERT_EQ(stage_commit(&fw, &arm_cfg, sim.now_us), FSD_HOST_ERR_DISABLED_IN_ROUTE1);
+  ASSERT_EQ(fw.ctx.cfg.arm_while_ap_active, 0U);
+
+  /* M3 (fresh drive): default waits for OEM idle while FSD is active */
+  fw_reset(&fw, FSD_FW_HW_TYPE_DOS);
+  memset(&sim, 0, sizeof(sim));
+  fw.allow_m3_coop = true;
+  const Cycle fsd_on = {20.0f, 0.0f, 0.0f, 0U, FSD_EAC_ACTIVE, FSD_AP_ACTIVE_FSD, 2U, 4U, FSD_GEAR_D, 1.0f,
+                        FSD_STEER_CTRL_FSD, 0U};
+  fw_run(&fw, &sim, &fsd_on, 100);
+  ASSERT_EQ(fw.ctx.state, HYBRID_STATE_ARMING_WAIT);
+  ASSERT_TRUE(!hw.relay);
+  /* Enabled while driving: the relay opens with FSD still active, status bit 10 set */
+  ASSERT_EQ(ctrl_on(&fw, FSD_FW_TRANSPORT_SPI, 0xA7U, 1U, 0xFFU, resp, sim.now_us), 1U);
+  ASSERT_EQ(resp[0], FSD_HOST_OK);
+  ASSERT_EQ(fw.ctx.cfg.arm_while_ap_active, 1U);
+  ASSERT_TRUE(fsd_config_validate(&fw.ctx.cfg));
+  ASSERT_EQ(memcmp(&fw.cfg_stage, &fw.ctx.cfg, sizeof(before)), 0);
+  ASSERT_TRUE((fsd_fw_build_status(&fw, sim.now_us).flags & FSD_FW_FLAG_ARM_WHILE_AP) != 0U);
+  fw_run(&fw, &sim, &fsd_on, 40);
+  ASSERT_EQ(fw.ctx.state, HYBRID_STATE_PASSTHROUGH);
+  ASSERT_TRUE(hw.relay && fw.relay_engaged);
+  /* 0xFF leaves it unchanged; 0 clears it without dropping the armed relay */
+  ASSERT_EQ(ctrl(&fw, 0xA7U, 0xFFU, 0xFFU, resp, sim.now_us), 1U);
+  ASSERT_EQ(resp[0], FSD_HOST_OK);
+  ASSERT_EQ(fw.ctx.cfg.arm_while_ap_active, 1U);
+  ASSERT_EQ(ctrl(&fw, 0xA7U, 0U, 0U, resp, sim.now_us), 1U);
+  ASSERT_EQ(resp[0], FSD_HOST_OK);
+  ASSERT_EQ(fsd_fw_build_status(&fw, sim.now_us).flags & FSD_FW_FLAG_ARM_WHILE_AP, 0U);
+  ASSERT_TRUE(fsd_config_validate(&fw.ctx.cfg));
+  ASSERT_EQ(fw.ctx.state, HYBRID_STATE_PASSTHROUGH);
+}
+
 int main(void) {
   test_hw4_das_status_cadence();
   test_can_wire_layout();
@@ -1310,6 +1383,7 @@ int main(void) {
   test_forward_enqueue_failure_latches_bypass();
   test_deferred_maintenance_recheck();
   test_runtime_mode_request();
+  test_arm_policy_request();
   test_stale_oem_idle_evidence_locks_parked_branch();
   test_relay_settle_latch_survives_u32_wrap();
   test_can_not_ready_blocks_interception();

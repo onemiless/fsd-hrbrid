@@ -149,10 +149,30 @@ static inline bool fsd_safety_rx_check(FsdSafetyMonitor *mon, const FsdCanPacket
   FsdRxSlot *slot = &mon->slots[idx];
   const bool csum_ok = fsd_tesla_verify_checksum(pkt);
   const uint8_t cnt = fsd_tesla_get_counter(pkt);
-  const bool gap = slot->seen && (fsd_elapsed_us(pkt->ts_us, slot->last_ts_us) > slot->coop_fresh_us);
 
-  slot->checksum_ok = csum_ok;
-  slot->qf_ok = qf_ok;
+  if (!csum_ok || !qf_ok) {
+    /*
+     * Reject this sample only. last_ts_us stays put so sustained corruption still times out,
+     * and wrong_counters escalates to a hard fault after FSD_MAX_WRONG_COUNTERS bad frames.
+     * A corrupt frame's counter is untrusted; a QF-invalid frame keeps counter continuity.
+     */
+    slot->checksum_ok = csum_ok;
+    slot->qf_ok = qf_ok;
+    if (csum_ok && slot->seen) {
+      slot->last_counter = cnt;
+    }
+    if (slot->wrong_counters < FSD_MAX_WRONG_COUNTERS) {
+      slot->wrong_counters++;
+    }
+    mon->rx_invalid_cnt++;
+    slot->valid_samples = 0U;
+    mon->continuity_broken = true;
+    return false;
+  }
+
+  const bool gap = slot->seen && (fsd_elapsed_us(pkt->ts_us, slot->last_ts_us) > slot->coop_fresh_us);
+  slot->checksum_ok = true;
+  slot->qf_ok = true;
   slot->last_ts_us = pkt->ts_us;
   slot->lagging = false;
 
@@ -218,6 +238,7 @@ static inline bool fsd_safety_take_continuity_break(FsdSafetyMonitor *mon) {
   return broken;
 }
 
+/* Marks timed-out slots lagging. True only when every slot has been seen and none is lagging. */
 static inline bool fsd_safety_check_timeouts(FsdSafetyMonitor *mon, uint32_t now_us) {
   bool all_ok = true;
   for (uint8_t i = 0U; i < FSD_RX_SLOT_COUNT; i++) {
@@ -231,11 +252,21 @@ static inline bool fsd_safety_check_timeouts(FsdSafetyMonitor *mon, uint32_t now
       slot->valid_samples = 0U;
       mon->continuity_broken = true;
     }
-    if (!fsd_safety_slot_valid(slot)) {
+    if (slot->lagging) {
       all_ok = false;
     }
   }
   return all_ok;
+}
+
+/* Sustained invalid/counter errors on any slot (a single bad frame never reaches this) */
+static inline bool fsd_safety_has_hard_rx_fault(const FsdSafetyMonitor *mon) {
+  for (uint8_t i = 0U; i < FSD_RX_SLOT_COUNT; i++) {
+    if (mon->slots[i].wrong_counters >= FSD_MAX_WRONG_COUNTERS) {
+      return true;
+    }
+  }
+  return false;
 }
 
 static inline bool fsd_safety_all_healthy(const FsdSafetyMonitor *mon) {

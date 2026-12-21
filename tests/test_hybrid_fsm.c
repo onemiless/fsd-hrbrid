@@ -555,7 +555,60 @@ static void test_runtime_coop_withdrawal(void) {
   ASSERT_TRUE(!ctx.last_0x488_modified && (ctx.fault_mask == 0U));
 }
 
+/* Runtime test option: arm_while_ap_active lets ARMING_WAIT open the relay while OEM FSD is active */
+static void test_arm_while_ap_active_policy(void) {
+  const FsdHybridConfig cfg = fsd_config_default_m3();
+  ASSERT_EQ(cfg.arm_while_ap_active, 0U);
+  FsdHybridConfig bad = cfg;
+  bad.arm_while_ap_active = 2U;
+  fsd_config_seal(&bad);
+  ASSERT_TRUE(!fsd_config_validate(&bad));
+  bad = cfg;
+  bad.nag_reserved[1] = 1U;
+  fsd_config_seal(&bad);
+  ASSERT_TRUE(!fsd_config_validate(&bad));
+
+  FsdHybridContext ctx;
+  TestBusSim sim = {0};
+  fsd_hybrid_init(&ctx, &cfg);
+  ASSERT_EQ(fsd_hybrid_set_arm_policy(&ctx, 2U, 0U), FSD_HOST_ERR_UNKNOWN_CMD);
+  ASSERT_EQ(memcmp(&cfg, &ctx.cfg, sizeof(cfg)), 0);
+
+  /* Default 0: OEM FSD active while driving keeps the relay closed */
+  for (int i = 0; i < 100; i++) {
+    sim_feed_healthy_cycle(&ctx, &sim, 20.0f, 0.0f, 0.0f, 0U, FSD_EAC_ACTIVE,
+                           FSD_AP_ACTIVE_FSD, 2U, 4U, 0U, FSD_GEAR_D, 1U, 1.0f, FSD_STEER_CTRL_FSD, true, NULL, NULL);
+    if ((i % 5) == 0) {
+      fsd_hybrid_tick_10hz(&ctx, sim.now_us, true, 13800U);
+    }
+  }
+  ASSERT_EQ(ctx.state, HYBRID_STATE_ARMING_WAIT);
+  ASSERT_TRUE(ctx.ignition_drive);
+
+  /* Selectable while driving (RAM only, resealed); arms within one arming window with FSD still active */
+  ASSERT_EQ(fsd_hybrid_set_arm_policy(&ctx, 1U, sim.now_us), FSD_HOST_OK);
+  ASSERT_EQ(ctx.cfg.arm_while_ap_active, 1U);
+  ASSERT_TRUE(fsd_config_validate(&ctx.cfg));
+  for (int i = 0; i < 35 && (ctx.state != HYBRID_STATE_PASSTHROUGH); i++) {
+    sim_feed_healthy_cycle(&ctx, &sim, 20.0f, 0.0f, 0.0f, 0U, FSD_EAC_ACTIVE,
+                           FSD_AP_ACTIVE_FSD, 2U, 4U, 0U, FSD_GEAR_D, 1U, 1.0f, FSD_STEER_CTRL_FSD, true, NULL, NULL);
+    if ((i % 5) == 4) {
+      fsd_hybrid_tick_10hz(&ctx, sim.now_us, true, 13800U);
+    }
+  }
+  ASSERT_EQ(ctx.state, HYBRID_STATE_PASSTHROUGH);
+  ASSERT_TRUE(fsd_hybrid_want_relay_intercept(&ctx));
+  ASSERT_TRUE(fsd_is_ap_active_state(ctx.last_das_status.autopilot_state));
+
+  /* Turning it back off never drops an armed relay; it only affects the next arming */
+  ASSERT_EQ(fsd_hybrid_set_arm_policy(&ctx, 0U, sim.now_us), FSD_HOST_OK);
+  ASSERT_EQ(ctx.cfg.arm_while_ap_active, 0U);
+  ASSERT_TRUE(fsd_config_validate(&ctx.cfg));
+  ASSERT_EQ(ctx.state, HYBRID_STATE_PASSTHROUGH);
+}
+
 int main(void) {
+  test_arm_while_ap_active_policy();
   test_runtime_coop_withdrawal();
   test_deferred_relay_intercept_while_oem_active();
   test_m2_passthrough_mode_never_modifies_0x488();

@@ -346,6 +346,7 @@ def build_view_model(live, sys_info, brightness_pct=65, max_chart_pts=240):
   video_text, video_color = _video_summary(live.get("video"))
   coop = web_ui.coop_view(live)
   nag = web_ui.nag_view(live)
+  arm = web_ui.arm_view(live)
   decision = web_ui.steering_view(live)
   steering_line = f"PROTO {steer_proto}   |   PEDAL {pedal_str}"
   if connected and not stale and st and "harness_status" in st and not (flags & 2):
@@ -429,6 +430,10 @@ def build_view_model(live, sys_info, brightness_pct=65, max_chart_pts=240):
     "coop_label": coop["label"],
     "coop_kind": coop["kind"],
     "coop_color": COOP_COLORS[coop["kind"]],
+    "arm_label": arm["label"],
+    "arm_kind": arm["kind"],
+    "arm_enabled": bool(arm["actual"]),
+    "arm_desired": arm["desired"],
     "nag_view": nag,
     "nag_kind": nag["kind"],
     "nag_mode": nag.get("mode"),
@@ -506,6 +511,21 @@ def toggle_coop(data_dir, vm, log=print):
   return not current
 
 
+def toggle_arm_policy(data_dir, vm, log=print):
+  """Arm-while-AP test switch: persist the opposite of the effective desired policy for monitor_daemon.
+  Returns the new desired value, or None when locked (M2a / config error) or unknown."""
+  if vm["arm_kind"] in ("locked", "unknown"):
+    log(f"screen_ui: arm policy toggle ignored: {vm['arm_label']}")
+    return None
+  rec = common.read_arm_policy(data_dir)
+  current = rec["arm_while_ap_active"] if rec else vm.get("arm_desired")
+  if current is None:
+    current = bool(vm.get("arm_enabled"))
+  common.write_arm_policy(data_dir, not current, "screen_ui")
+  log(f"screen_ui: arm_while_ap_active desired -> {not current}")
+  return not current
+
+
 def toggle_nag(data_dir, vm, target_mode, log=print):
   """Reminder mode selection: mutually exclusive. If the effective desired mode already equals target_mode write
   'off', else write target_mode. Ignored when M2a-locked or unknown. Returns the new desired mode or None."""
@@ -560,7 +580,8 @@ FAULTS = {
 MODES = {"off": "原车", "kill": "分级", "sl": "渐变", None: "未知"}
 PAGES = ("驾驶", "功能", "排错")
 NAV = ("drive", "settings", "diagnose")
-CONTROLS = ("mode_btn", "driver_btn", "off_btn", "kill_nag_btn", "sl_nag_btn")
+CONTROLS = ("mode_btn", "driver_btn", "arm_btn", "off_btn", "kill_nag_btn", "sl_nag_btn")
+SETTING_ROW_PITCH = 205  # settings page: four rows between the top bar (y 181) and the bottom edge
 
 
 def compute_layout(width, height):
@@ -568,9 +589,10 @@ def compute_layout(width, height):
     **{key: (64 + i * 300, 32, 276, 118) for i, key in enumerate(NAV)},
     "dim_btn": (width - 614, 32, 298, 118), "sleep_btn": (width - 288, 32, 224, 118),
     "detail": (960, 250, 1136, 570),
-    "mode_btn": (1636, 254, 360, 136), "driver_btn": (1636, 514, 360, 136),
-    "off_btn": (1156, 814, 264, 132), "kill_nag_btn": (1444, 814, 264, 132),
-    "sl_nag_btn": (1732, 814, 264, 132), "page_btn": (1640, 222, 416, 114),
+    **{key: (1636, 212 + i * SETTING_ROW_PITCH, 360, 120)
+       for i, key in enumerate(("mode_btn", "driver_btn", "arm_btn"))},
+    "off_btn": (1156, 826, 264, 116), "kill_nag_btn": (1444, 826, 264, 116),
+    "sl_nag_btn": (1732, 826, 264, 116), "page_btn": (1640, 222, 416, 114),
   }
 
 
@@ -664,38 +686,42 @@ class RaylibDashboard:
       self.label(value, x, 946, 62)
 
   def settings(self, v):
-    self.label("协同转向", 104, 290, 68)
-    self.label("COOP / PASS", 405, 295, 46, C_MUTED)
-    self.label("开启 COOP 后按条件介入转向，关闭后仅转发（PASS）", 104, 377, 47, C_MUTED)
-    self.label("驾驶员信息", 104, 550, 68)
-    self.label("DRIVER VIEW", 475, 555, 46, C_MUTED)
-    self.label("在排错页显示方向盘握持和提醒状态", 104, 637, 47, C_MUTED)
-    self.label("握持提醒模式", 104, 795, 68)
-    self.label("NAG", 542, 800, 46, C_MUTED)
-    self.label("分级和渐变会修改发送给车辆的握持信号", 104, 878, 46, C_MUTED)
-    self.line(104, 458, 2056, 458)
-    self.line(104, 718, 2056, 718)
-    for key, on, locked in (("mode_btn", v["coop_enabled"], v["coop_kind"] in ("locked","unknown")),
-                            ("driver_btn", v["driver_view"]["enabled"], False)):
+    rows = (("协同转向", "COOP / PASS", 405, "开启 COOP 后按条件介入转向，关闭后仅转发（PASS）"),
+            ("驾驶员信息", "DRIVER VIEW", 475, "在排错页显示方向盘握持和提醒状态"),
+            ("继电器接入", "ARM WHILE AP", 475, "开启后辅助驾驶运行中就接入（检测用）"),
+            ("握持提醒模式", "NAG", 542, "分级和渐变会修改发送给车辆的握持信号"))
+    for i, (title, tag, tag_x, desc) in enumerate(rows):
+      top = 196 + i * SETTING_ROW_PITCH
+      self.label(title, 104, top + 50, 68)
+      self.label(tag, tag_x, top + 55, 46, C_MUTED)
+      self.label(desc, 104, top + 120, 46, C_MUTED, limit=1240)
+      if i:
+        self.line(104, top - 10, 2056, top - 10)
+    for key, on, kind, desired, lock_label in (
+        ("mode_btn", v["coop_enabled"], v["coop_kind"], v["coop_desired"], v["coop_label"]),
+        ("driver_btn", v["driver_view"]["enabled"], "on", None, None),
+        ("arm_btn", v["arm_enabled"], v["arm_kind"], v["arm_desired"], v["arm_label"])):
       x, y, w, h = self.layout[key]
-      unknown = key == "mode_btn" and v["coop_kind"] == "unknown"
+      unknown = kind == "unknown"
+      locked = kind in ("locked", "unknown")
       self.box((x,y,w,h), PANEL, .5)
       self.label("未知" if unknown else "开启" if on else "关闭", x+40, y+h/2, 52, C_MUTED if locked else C_TEXT)
-      self.box((x+185,y+28,143,80), C_DIM if locked or not on else ACCENT, 1)
-      self.rl.draw_circle(x+self.ox+(288 if on and not unknown else 225), y+self.oy+68, 31,
+      self.box((x+185,y+(h-80)/2,143,80), C_DIM if locked or not on else ACCENT, 1)
+      self.rl.draw_circle(x+self.ox+(288 if on and not unknown else 225), y+self.oy+h//2, 31,
                           self.rl.Color(*(INK if on and not locked else C_TEXT)))
-    if v["coop_kind"] == "pending":
-      self.label("等待开启" if v["coop_desired"] else "等待关闭", 1570, 322, 50, C_AMBER, 1)
-    elif v["coop_kind"] in ("unknown","locked"):
-      self.label("数据不可用" if v["coop_kind"] == "unknown" else "配置错误" if v["coop_label"] == "CFG ERROR" else "配置已锁定", 1570, 322, 50, C_AMBER, 1)
-    for key, mode, name in zip(CONTROLS[2:], ("off", "kill", "sl"), ("OFF", "KILL NAG", "SL NAG")):
+      if kind == "pending":
+        self.label("等待开启" if desired else "等待关闭", 1570, y+h/2, 50, C_AMBER, 1)
+      elif locked:
+        self.label("数据不可用" if unknown else "配置错误" if lock_label == "CFG ERROR" else "配置已锁定",
+                   1570, y+h/2, 50, C_AMBER, 1)
+    for key, mode, name in zip(CONTROLS[3:], ("off", "kill", "sl"), ("OFF", "KILL NAG", "SL NAG")):
       self.button(key, MODES[mode], v["nag_actual"] == mode, v["nag_locked"] or v["nag_kind"] == "unknown", name)
     msg = "选择原车 OFF 可关闭修改。"
     if v["nag_pending"]:
       msg = "当前 " + MODES[v["nag_actual"]] + "   等待切换到 " + MODES[v["nag_desired"]]
     elif v["nag_locked"] or v["nag_kind"] == "unknown":
       msg = "配置错误" if v["nag_view"]["lock_label"] == "CFG ERROR" else "提醒模式已锁定" if v["nag_locked"] else "提醒模式未知"
-    self.label(msg, 104, 997, 43, C_AMBER if v["nag_pending"] else C_MUTED)
+    self.label(msg, 104, 1008, 43, C_AMBER if v["nag_pending"] else C_MUTED)
 
   def diagnose(self, v, graph):
     title, detail, color = status_copy(v)
@@ -874,6 +900,8 @@ def run_screen_ui(data_dir, drm_sock=DRM_SOCK_PATH, drm_device=DRM_DEVICE_PATH, 
                 toggle_coop(data_dir, vm, log)
               elif action == "driver_btn":
                 common.atomic_write_json(Path(data_dir) / common.DRIVER_VIEW_FILE, not common.driver_view_enabled(data_dir))
+              elif action == "arm_btn":
+                toggle_arm_policy(data_dir, vm, log)
               else:
                 target = {"off_btn": "off", "kill_nag_btn": "kill", "sl_nag_btn": "sl"}[action]
                 if target != vm["nag_mode"]:
