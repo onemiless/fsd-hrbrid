@@ -4,6 +4,7 @@ Python 3 stdlib only. Every multi-byte field is little-endian; every CRC32 is IE
 over all bytes before the crc32 field.
 """
 
+import re
 import struct
 import zlib
 from collections import namedtuple
@@ -93,7 +94,7 @@ CONFIG = Record("FsdHybridConfig", "<IHBB8f5f5fII4BI",
                    "slew_gain_center_deg_s_nm", "min_return_rate_deg_s", "return_snap_deg")
                 + [("override_cap_speeds_mps", 5), ("override_cap_deg", 5)]
                 + _f("max_intervention_ms", "arming_healthy_ms")
-                + [("nag_mode", 1), ("nag_reserved", 3)]
+                + [("nag_mode", 1), ("arm_while_ap_active", 1), ("nag_reserved", 2)]
                 + _f("crc32"),
                 magic=0x46534448, version=2, size=96)
 
@@ -201,7 +202,7 @@ FAULT_BIT_NAMES = {0: "RX_INVALID", 1: "RX_TIMEOUT", 2: "SPEED_MISMATCH", 3: "OE
                    5: "LIMITER_VIOLATION", 6: "RELAY_MALFUNCTION", 7: "INVALID_CONFIG", 8: "FWD_TX_FAILURE"}
 STATUS_FLAG_NAMES = {0: "RELAY_ENGAGED", 1: "HARNESS_READY", 2: "IGNITION_DRIVE", 3: "COOP_ENABLED",
                      4: "MAINT_UNLOCKED", 5: "HOST_PING", 6: "TELEM_STAGED", 7: "RELAY_MALFUNCTION_SEEN",
-                     8: "NAG_KILL", 9: "NAG_SL"}
+                     8: "NAG_KILL", 9: "NAG_SL", 10: "ARM_WHILE_AP"}
 NAG_MODE_NAMES = {0: "OFF", 1: "KILL_NAG", 2: "SL_NAG"}
 TFLAG_NAMES = {0: "RELAY_INTERCEPT", 1: "IGNITION_DRIVE", 2: "BRAKE_PRESSED", 3: "GAS_PRESSED", 4: "STANDSTILL",
                5: "AEB_ACTIVE", 6: "STOCK_PARKING", 7: "COOP_ENABLED", 8: "MAINT_UNLOCKED", 9: "MODIFIED_0X488"}
@@ -218,6 +219,26 @@ ENUMS = {
   "epas_eac_status": EAC_STATUS_NAMES, "fault_bits": FAULT_BIT_NAMES, "status_flags": STATUS_FLAG_NAMES,
   "tflags": TFLAG_NAMES, "nag_mode": NAG_MODE_NAMES,
 }
+
+
+def fw_supports_arm_policy(fw_version):
+  """True unless fw_version is a versioned M3 release older than m3.2.8 (which lacks 0xA7)."""
+  s = str(fw_version or "")
+  if not s.startswith("fsd-hybrid-m3."):
+    return True
+  parts = []
+  for tok in s[len("fsd-hybrid-m3."):].split("."):
+    m = re.match(r"(\d+)", tok)
+    if not m:
+      break
+    parts.append(int(m.group(1)))
+    if m.end() < len(tok):
+      break
+  if not parts:
+    return True
+  while len(parts) < 2:
+    parts.append(0)
+  return (3, parts[0], parts[1]) >= (3, 2, 8)
 
 
 def bit_names(mask, table):

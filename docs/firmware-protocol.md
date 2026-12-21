@@ -19,13 +19,14 @@ final XOR `0xFFFFFFFF`) over all bytes that come before the `crc32` field.
 - Reset and DFU return `1` during `COOP_ACTIVE` or `COOP_RETURNING`. They are available
   in `BOOT_BYPASS` without CAN evidence, `ARMING_WAIT`, `PASSTHROUGH` and `FAULT_BYPASS`.
   Acceptance does not establish that the vehicle is stationary.
-- Runtime selections (`0xA6`) are available in every state. All config changes live in RAM.
+- Runtime selections (`0xA6`, `0xA7`) are available in every state. All config changes live in RAM.
   Reset restores build defaults. M3 may boot with coop enabled via `FSD_DEFAULT_COOP_ENABLED`.
 - **M2a pass-through lock:** M2a images are built with `FSD_ALLOW_M3_COOP=0` (the
   `firmware/Makefile` default). `0xA5` then rejects any staged config with `enabled != 0`
   **or** `nag_mode != 0` with `2` (DISABLED_IN_ROUTE1, counted), even when parked, so an
   M2a image can never arm cooperative steering or the Tesla hands-on nag. Only an M3 build
-  (`make FSD_ALLOW_M3_COOP=1`) accepts either. The same lock applies to `0xA6` requests.
+  (`make FSD_ALLOW_M3_COOP=1`) accepts either. The same lock applies to `0xA6` requests, to
+  `arm_while_ap_active != 0` in `0xA5`, and to `0xA7` with `p1 = 1`.
 
 `FsdHostGateResult` (1 byte): `0` OK, `1` LOCKED_DRIVING, `2` DISABLED_IN_ROUTE1,
 `3` UNKNOWN_CMD (also used for an invalid argument or a config that fails validation).
@@ -127,6 +128,7 @@ bytes 6..  : payload, len = dlc_to_len[DLC] = {0..8,12,16,20,24,32,48,64}
 | `0xA4` | Config stage word | `p1` = **byte offset** (even, `p1+2 ≤ 96`), `p2` = u16 value | gate. Writes `p2` (LE) into the staging buffer. A bad offset returns `3`. Locked returns `1` and stages nothing. |
 | `0xA5` | Config commit | – | gate. On M2a builds, a staged config with `enabled != 0` **or** `nag_mode != 0` returns `2` (§1). Otherwise runs `fsd_hybrid_update_config_from_host(staged)`. A bad magic, version, CRC or range returns `3`. The staging buffer then resets to the active config. |
 | `0xA6` | Set runtime modes | `p1` = coop (0 off, 1 on), `p2` = nag (0 off, 1 KillNag, 2 SLNag). Either may be `0xFF` to leave unchanged. | One byte. Invalid 16-bit fields return `3`. M2a rejects enabling either feature with `2`. Success returns `0`, reseals the active config and replaces any partial staging buffer. |
+| `0xA7` | Set arm policy (test) | `p1` = 0 arm only while OEM idle (default), 1 arm while AP/FSD is active, `0xFF` unchanged. `p2` must be 0 or `0xFF`. | One byte. Invalid 16-bit fields return `3`. M2a rejects `p1 = 1` with `2`. Success returns `0`, reseals the active config and replaces any partial staging buffer. |
 | `0xA8` | Microsecond timer | – | u32 LE (free-running TIM2, wraps every ~71.6 min). |
 | `0xB1` | Set fan power | `p1` = percent, clamped to 0..100 | gate (always `0`). |
 | `0xB2` | Fan RPM | – | u16 LE. |
@@ -135,16 +137,24 @@ bytes 6..  : payload, len = dlc_to_len[DLC] = {0..8,12,16,20,24,32,48,64}
 | `0xC2` | CAN health | `p1` = bus (< 3) | Panda `can_health_t` (64 B, packed), or 0 bytes. A snapshot the CAN ISRs maintain (error fields refresh on CAN error interrupts); the request never reads controller registers, so it cannot clear FDCAN `LEC`/`DLEC`. |
 | `0xC3` | MCU UID | – | 12 B. |
 | `0xD1` | Enter bootloader | `p1=0`: ST ROM DFU. `p1=1`: Panda bootstub softloader. | gate (`3` if `p1 > 1`). On `0`, the firmware replies first. Execution waits for the next 100 ms tick. Coop entry or a failed tick recheck cancels the request and increments `maint_cancel_cnt` and `rejected_cnt`. |
-| `0xD6` | Firmware version | – | ASCII `fsd-hybrid-m3.2.9`, `fsd-hybrid-m2a` or `fsd-hybrid-m2a-listen`, no NUL. |
+| `0xD6` | Firmware version | – | ASCII `fsd-hybrid-m3.3.0`, `fsd-hybrid-m2a` or `fsd-hybrid-m2a-listen`, no NUL. |
 | `0xD8` | MCU reset | – | gate. On `0`, the next tick rechecks for coop intervention as for `0xD1`. |
 | `0xF1` | Clear queue | `p1=0xFFFF`: clear the CAN mirror RX queue. | gate `0`. Any other `p1` (TX queue clear) returns `2` and is counted. |
 | `0xF3` | 845 alive ping | – | 0 bytes. Only tells bootkick that the SOM is up. |
 | `0xD3` / `0xD4` | Panda firmware signature read | – | Not supported: empty reply. Check images offline with `firmware/tools/verify_signed.py` (§7). |
 | `0xC5 0xDB 0xDC 0xDE 0xDF 0xE5 0xE7 0xE9 0xEA 0xF8` | Panda debug relay, OBD mux, safety mode, bitrate, alt experience, loopback, power save, TX whitelist ×2, disable heartbeat | any | gate `2`, counted in `rejected_cnt`. |
 
-### Runtime selections (M3 `fsd-hybrid-m3.2.9`)
+### Runtime selections (M3 `fsd-hybrid-m3.3.0`)
 
 `0xA6` applies both fields atomically. Read `0xA2` bits 3, 8 and 9 for the selected modes.
+`0xA7` sets `arm_while_ap_active` (bit 10). With 1, `ARMING_WAIT` opens the relay after the
+healthy window even while OEM TACC/AP/FSD is active, to test whether direct engagement drops
+FSD. Forwarding remains unmodified through the 100 ms post-split settle window and until a
+fresh post-settle `0x488` TX reference is observed. It never drops a relay that is already armed;
+it only changes the next arming. On the MCU `0xA6`/`0xA7` are RAM-only (reset restores defaults);
+the host `monitor_daemon` persists user toggles in `coop_control.json`, `nag_control.json`, and
+`arm_policy.json` and re-applies them across reconnects/drives until turned off. Older firmware
+without `0xA7` returns 0 bytes; `monitor_daemon` locks the toggle per connection (`FW OLD`).
 These flags change immediately. Disabling active coop starts a bounded return to OEM steering.
 Leaving an injecting SLNag starts a 320 ms release to live OEM torque while its guards hold.
 A successful request discards any staged full config, so restart an interrupted upload.
@@ -171,7 +181,7 @@ A successful request discards any staged full config, so restart an interrupted 
 | 6 | u8 | harness_status (0 NC, 1 normal, 2 flipped) |
 | 7 | u8 | relay_driven: the commanded relay coil state. Panda hardware has no relay-contact feedback pin, so this is **not** an electrical readback (see §6). |
 | 8 | u32 | fault_mask (`FsdFaultBits`: bit0 RX_INVALID, 1 RX_TIMEOUT, 2 SPEED_MISMATCH, 3 OEM_AP_FAULT, 4 EPAS_FAULT, 5 LIMITER_VIOLATION, 6 RELAY_MALFUNCTION, 7 INVALID_CONFIG, 8 FWD_TX_FAILURE) |
-| 12 | u16 | flags: bit0 relay engaged, 1 harness ready (harness present **and** CAN1 + CAN3 initialized), 2 ignition drive, 3 coop enabled (`cfg.enabled`), 4 maintenance unlocked, 5 host ping this second, 6 telemetry staged, 7 relay malfunction seen since boot, 8 nag KILL (`cfg.nag_mode == 1`), 9 nag SL (`cfg.nag_mode == 2`) |
+| 12 | u16 | flags: bit0 relay engaged, 1 harness ready (harness present **and** CAN1 + CAN3 initialized), 2 ignition drive, 3 coop enabled (`cfg.enabled`), 4 maintenance unlocked, 5 host ping this second, 6 telemetry staged, 7 relay malfunction seen since boot, 8 nag KILL (`cfg.nag_mode == 1`), 9 nag SL (`cfg.nag_mode == 2`), 10 arm while AP active (`cfg.arm_while_ap_active == 1`) |
 | 14 | u16 | voltage_mv |
 | 16 | u32 | uptime_s |
 | 20 | u32 | rx_overflow_cnt (mirror drops) |
@@ -242,7 +252,8 @@ A successful request discards any staged full config, so restart an interrupted 
 | 80 | u32 | max_intervention_ms |
 | 84 | u32 | arming_healthy_ms |
 | 88 | u8 | nag_mode (`FsdNagMode`: 0 OFF, 1 KILL, 2 SL; see `core/tesla_nag.h`) |
-| 89 | u8[3] | nag_reserved (must be 0) |
+| 89 | u8 | arm_while_ap_active (0 wait for OEM idle, 1 test: arm while AP/FSD active) |
+| 90 | u8[2] | nag_reserved (must be 0) |
 | 92 | u32 | crc32 over `[0..91]` |
 
 Valid ranges are enforced by `fsd_config_validate()` in `core/config.h`.
@@ -263,13 +274,31 @@ Valid ranges are enforced by `fsd_config_validate()` in `core/config.h`.
   succeed. Failure releases the relay and requests silent recovery. The 100 ms
   relay check window does not delay forwarding.
 - **DOS bxCAN:** An RX-only warning leaves automatic retransmission enabled. With a
-  pending forward, TEC >= 96 at warning, error-passive or bus-off triggers protective
+  pending forward, TEC >= 96 or bus-off triggers protective
   bypass. A relay-release abort without TXOK, TERR or ALST is neither a successful
   transmission nor a new TX loss. Other unsuccessful mailbox completions still fault
   while the relay is engaged.
 - **Forward enqueue failure:** if a forward cannot be queued, the firmware latches
   `FSD_FAULT_FWD_TX_FAILURE` (FAULT_BYPASS), releases the relay, cancels pending TX, drops
-  core's TX reference and emits no TX receipt. It clears like any other latched fault.
+  core's TX reference and emits no TX receipt. On Dos (bxCAN) only a forwarded bus (0 or 2)
+  mailbox failure counts, and a pending mailbox is aborted only at bus-off or TEC >= 96, so
+  receive errors alone (EWGF/EPVF from REC) leave automatic retransmission running.
+- **Fault recovery:** a single bad checksum / QF frame only rejects that sample (coop falls
+  back to unmodified pass-through and latches re-entry until the driver releases into the
+  deadzone); counter tracking resyncs after checksum loss without double-charging the expected
+  skip. `RX_TIMEOUT` is raised when `last_ts_us` (last valid sample) exceeds a slot's deadline
+  (2 s for 2 Hz `0x39B`, 1 s for the other 7 critical slots, so sustained invalid frames also
+  expire); `RX_INVALID` is raised after 5 net bad frames or counter errors (each valid
+  in-sequence frame decrements the counter by 1). Every fault except `LIMITER_VIOLATION`,
+  `RELAY_MALFUNCTION`, `INVALID_CONFIG`, and any `EPAS_FAULT`/`OEM_AP_FAULT` raised during
+  active coop clears on its own after 3 s of continuously healthy streams and cleared vehicle
+  faults (including transient faults between ticks) while in drive, then re-arms through
+  `ARMING_WAIT`. Consecutive auto-recoveries are capped at 3 (reset after 30 s of fault-free
+  intercept or validated ignition-off) to prevent relay chattering on persistent TX-only
+  failures. After entering intercept, forwarding remains unmodified through the 100 ms
+  relay-settling window and until a fresh post-settle `0x488` TX reference is observed. Those
+  non-recoverable faults stay latched until validated ignition-off (`INVALID_CONFIG`: a valid
+  config upload).
 - **Relay malfunction:** the firmware latches `FSD_FAULT_RELAY_MALFUNCTION` when
   1. the OEM 0x488 (standard ID) is received on bus 0 after the 100 ms settle window
      following the relay split (the window is latched closed, so a 71.6 min

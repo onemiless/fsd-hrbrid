@@ -56,7 +56,7 @@ int main(void) {
   process_can(0);
   assert(done == 1U && can_health[0].total_tx_cnt == 1U);
 
-  const uint32_t errors[] = {CAN_ESR_EWGF | (96U << CAN_ESR_TEC_Pos), CAN_ESR_EPVF, CAN_ESR_BOFF};
+  const uint32_t errors[] = {CAN_ESR_EWGF | (96U << CAN_ESR_TEC_Pos), CAN_ESR_EPVF | (128U << CAN_ESR_TEC_Pos), CAN_ESR_BOFF};
   for (unsigned i = 0; i < 3; ++i) {
     CAN1->ESR = errors[i];
     CAN1->TSR = EMPTY;

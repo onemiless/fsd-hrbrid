@@ -58,10 +58,8 @@ void update_can_health_pkt(uint8_t can_number, uint32_t ir_reg) {
     CANx->MSR = CAN_MSR_ERRI;
     // EWGF is shared by REC and TEC. An RX warning must not abort a healthy forward.
     // For severe errors release the relay first, then cancel through can_abort_all_tx.
-    const bool tx_warning = can_health[can_number].error_warning &&
-                            (can_health[can_number].transmit_error_cnt >= 96U);
-    if ((tx_warning || can_health[can_number].error_passive || can_health[can_number].bus_off) &&
-        ((CANx->TSR & CAN_TSR_TME0) == 0U)) {
+    if (((can_health[can_number].transmit_error_cnt >= 96U) || can_health[can_number].bus_off) &&
+        (BUS_NUM_FROM_CAN_NUM(can_number) != 1U) && ((CANx->TSR & CAN_TSR_TME0) == 0U)) {
       fsd_bsp_can_tx_failed_hook();
     }
   }
@@ -100,7 +98,10 @@ void process_can(uint8_t can_number) {
           fsd_bsp_can_tx_done_hook(bus_number, done_addr, done_ext, false);
         } else if (!cancelled) {
           can_health[can_number].total_tx_lost_cnt += 1U;
-          fsd_bsp_can_tx_failed_hook();
+          // Only forwarded party buses (0, 2) feed the split-relay forward fault; Bus 1 is not forwarded.
+          if (bus_number != 1U) {
+            fsd_bsp_can_tx_failed_hook();
+          }
         }
       }
 
@@ -115,7 +116,9 @@ void process_can(uint8_t can_number) {
           CANx->sTxMailBox[0].TIR |= 0x1U;
         } else {
           can_health[can_number].total_tx_checksum_error_cnt += 1U;
-          fsd_bsp_can_tx_failed_hook();
+          if (bus_number != 1U) {
+            fsd_bsp_can_tx_failed_hook();
+          }
         }
 
         refresh_can_tx_slots_available();

@@ -555,7 +555,130 @@ static void test_runtime_coop_withdrawal(void) {
   ASSERT_TRUE(!ctx.last_0x488_modified && (ctx.fault_mask == 0U));
 }
 
+/* Runtime test option: arm_while_ap_active lets ARMING_WAIT open the relay while OEM FSD is active */
+static void test_arm_while_ap_active_policy(void) {
+  const FsdHybridConfig cfg = fsd_config_default_m3();
+  ASSERT_EQ(cfg.arm_while_ap_active, 0U);
+  FsdHybridConfig bad = cfg;
+  bad.arm_while_ap_active = 2U;
+  fsd_config_seal(&bad);
+  ASSERT_TRUE(!fsd_config_validate(&bad));
+  bad = cfg;
+  bad.nag_reserved[1] = 1U;
+  fsd_config_seal(&bad);
+  ASSERT_TRUE(!fsd_config_validate(&bad));
+
+  FsdHybridContext ctx;
+  TestBusSim sim = {0};
+  fsd_hybrid_init(&ctx, &cfg);
+  ASSERT_EQ(fsd_hybrid_set_arm_policy(&ctx, 2U, 0U), FSD_HOST_ERR_UNKNOWN_CMD);
+  ASSERT_EQ(memcmp(&cfg, &ctx.cfg, sizeof(cfg)), 0);
+
+  /* Default 0: OEM FSD active while driving keeps the relay closed */
+  for (int i = 0; i < 100; i++) {
+    sim_feed_healthy_cycle(&ctx, &sim, 20.0f, 0.0f, 0.0f, 0U, FSD_EAC_ACTIVE,
+                           FSD_AP_ACTIVE_FSD, 2U, 4U, 0U, FSD_GEAR_D, 1U, 1.0f, FSD_STEER_CTRL_FSD, true, NULL, NULL);
+    if ((i % 5) == 0) {
+      fsd_hybrid_tick_10hz(&ctx, sim.now_us, true, 13800U);
+    }
+  }
+  ASSERT_EQ(ctx.state, HYBRID_STATE_ARMING_WAIT);
+  ASSERT_TRUE(ctx.ignition_drive);
+
+  /* Selectable while driving (RAM only, resealed); arms within one arming window with FSD + driver torque active */
+  ASSERT_EQ(fsd_hybrid_set_arm_policy(&ctx, 1U, sim.now_us), FSD_HOST_OK);
+  ASSERT_EQ(ctx.cfg.arm_while_ap_active, 1U);
+  ASSERT_TRUE(fsd_config_validate(&ctx.cfg));
+  for (int i = 0; i < 35 && (ctx.state != HYBRID_STATE_PASSTHROUGH); i++) {
+    sim_feed_healthy_cycle(&ctx, &sim, 20.0f, 0.0f, 1.5f, 1U, FSD_EAC_ACTIVE,
+                           FSD_AP_ACTIVE_FSD, 2U, 4U, 0U, FSD_GEAR_D, 1U, 1.0f, FSD_STEER_CTRL_FSD, true, NULL, NULL);
+    if ((i % 5) == 4) {
+      fsd_hybrid_tick_10hz(&ctx, sim.now_us, true, 13800U);
+    }
+  }
+  ASSERT_EQ(ctx.state, HYBRID_STATE_PASSTHROUGH);
+  ASSERT_TRUE(fsd_hybrid_want_relay_intercept(&ctx));
+  ASSERT_TRUE(fsd_is_ap_active_state(ctx.last_das_status.autopilot_state));
+  ASSERT_TRUE(!ctx.intercept_settled);
+  ASSERT_TRUE(!ctx.last_tx_angle_valid);
+
+  /*
+   * During the 100 ms post-split relay-settling window, active FSD + nonzero driver torque must
+   * forward 0x488 strictly unmodified (NO_TX_REF) and keep last_tx_angle_valid false.
+   */
+  for (int i = 0; i < 4; i++) { /* +20, +40, +60, +80 ms: still settling */
+    const uint8_t next_cnt = sim.cnt_488 & 0x0FU;
+    const FsdCanPacket expected = make_0x488(1.0f, FSD_STEER_CTRL_FSD, true, 0U, next_cnt, sim.now_us + 20000U);
+    FsdCanPacket out = {0};
+    int dest = -1;
+    sim_feed_healthy_cycle(&ctx, &sim, 20.0f, 0.0f, 1.5f, 1U, FSD_EAC_ACTIVE,
+                           FSD_AP_ACTIVE_FSD, 2U, 4U, 0U, FSD_GEAR_D, 1U, 1.0f, FSD_STEER_CTRL_FSD, true, &out, &dest);
+    ASSERT_EQ(dest, FSD_BUS_PARTY);
+    ASSERT_EQ(memcmp(out.data, expected.data, 4U), 0);
+    ASSERT_EQ(ctx.state, HYBRID_STATE_PASSTHROUGH);
+    ASSERT_TRUE(!ctx.intercept_settled);
+    ASSERT_TRUE(!ctx.last_tx_angle_valid);
+  }
+  /* +100 ms: settling completes, but BEFORE a post-settle 0x488 arrives, Nag must still leave 0x370 unmodified */
+  ASSERT_EQ(fsd_hybrid_set_runtime_modes(&ctx, -1, (int8_t)FSD_NAG_MODE_KILL, sim.now_us), FSD_HOST_OK);
+  {
+    sim.now_us += 20000U; /* +100 ms since split */
+    FsdCanPacket p39b_nag = make_0x39b(FSD_AP_ACTIVE_FSD, 0U, 2U, 0U, 0U, 80U, sim.cnt_39b++ & 0x0FU, sim.now_us);
+    (void)fsd_hybrid_process_rx_and_fwd(&ctx, &p39b_nag);
+    ASSERT_TRUE(ctx.intercept_settled);
+    ASSERT_TRUE(!ctx.last_tx_angle_valid);
+    FsdCanPacket p370_before = make_0x370(0.0f, 0.0f, 0U, FSD_EAC_ACTIVE, 0U, false, true,
+                                          sim.cnt_370++ & 0x0FU, sim.now_us);
+    const FsdCanPacket orig_370 = p370_before;
+    ASSERT_EQ(fsd_hybrid_process_rx_and_fwd(&ctx, &p370_before), FSD_BUS_AP_PARTY);
+    ASSERT_EQ(memcmp(p370_before.data, orig_370.data, 8U), 0); /* Nag held off until valid post-settle 0x488 */
+  }
+  /* First post-settle 0x488 forwards unmodified and records the fresh post-split TX ref */
+  {
+    const uint8_t next_cnt = sim.cnt_488 & 0x0FU;
+    const FsdCanPacket expected = make_0x488(1.0f, FSD_STEER_CTRL_FSD, true, 0U, next_cnt, sim.now_us + 20000U);
+    FsdCanPacket out = {0};
+    int dest = -1;
+    sim_feed_healthy_cycle(&ctx, &sim, 20.0f, 0.0f, 1.5f, 1U, FSD_EAC_ACTIVE,
+                           FSD_AP_ACTIVE_FSD, 2U, 4U, 0U, FSD_GEAR_D, 1U, 1.0f, FSD_STEER_CTRL_FSD, true, &out, &dest);
+    ASSERT_EQ(dest, FSD_BUS_PARTY);
+    ASSERT_EQ(memcmp(out.data, expected.data, 4U), 0);
+    ASSERT_EQ(ctx.state, HYBRID_STATE_PASSTHROUGH);
+    ASSERT_TRUE(ctx.intercept_settled);
+    ASSERT_TRUE(ctx.last_tx_angle_valid);
+  }
+  /* With post-settle TX ref valid, Nag can now modify forwarded 0x370 when hands-on=0 and DAS requests hands */
+  {
+    sim.now_us += 10000U;
+    FsdCanPacket p39b_nag = make_0x39b(FSD_AP_ACTIVE_FSD, 0U, 2U, 0U, 0U, 80U, sim.cnt_39b++ & 0x0FU, sim.now_us);
+    (void)fsd_hybrid_process_rx_and_fwd(&ctx, &p39b_nag);
+    FsdCanPacket p370_after = make_0x370(0.0f, 0.0f, 0U, FSD_EAC_ACTIVE, 0U, false, true,
+                                         sim.cnt_370++ & 0x0FU, sim.now_us);
+    const FsdCanPacket orig_370 = p370_after;
+    ASSERT_EQ(fsd_hybrid_process_rx_and_fwd(&ctx, &p370_after), FSD_BUS_AP_PARTY);
+    ASSERT_TRUE(memcmp(p370_after.data, orig_370.data, 8U) != 0);
+    ASSERT_EQ(fsd_hybrid_set_runtime_modes(&ctx, -1, (int8_t)FSD_NAG_MODE_OFF, sim.now_us), FSD_HOST_OK);
+  }
+  /* +120 ms: settled with a fresh post-split TX ref, coop modification is now permitted */
+  {
+    FsdCanPacket out = {0};
+    int dest = -1;
+    sim_feed_healthy_cycle(&ctx, &sim, 20.0f, 0.0f, 1.5f, 1U, FSD_EAC_ACTIVE,
+                           FSD_AP_ACTIVE_FSD, 2U, 4U, 0U, FSD_GEAR_D, 1U, 1.0f, FSD_STEER_CTRL_FSD, true, &out, &dest);
+    ASSERT_EQ(dest, FSD_BUS_PARTY);
+    ASSERT_EQ(ctx.state, HYBRID_STATE_COOP_ACTIVE);
+    ASSERT_TRUE(ctx.last_0x488_modified);
+  }
+
+  /* Turning it back off never drops an armed relay; it only affects the next arming */
+  ASSERT_EQ(fsd_hybrid_set_arm_policy(&ctx, 0U, sim.now_us), FSD_HOST_OK);
+  ASSERT_EQ(ctx.cfg.arm_while_ap_active, 0U);
+  ASSERT_TRUE(fsd_config_validate(&ctx.cfg));
+  ASSERT_TRUE(fsd_hybrid_want_relay_intercept(&ctx));
+}
+
 int main(void) {
+  test_arm_while_ap_active_policy();
   test_runtime_coop_withdrawal();
   test_deferred_relay_intercept_while_oem_active();
   test_m2_passthrough_mode_never_modifies_0x488();

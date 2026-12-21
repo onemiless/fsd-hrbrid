@@ -2198,6 +2198,234 @@ class TestCoopToggle(unittest.TestCase):
       srv.shutdown()
       srv.server_close()
 
+  # ---------------------------------------------------------------- arm-while-AP test option (0xA7)
+
+  def test_arm_policy_protocol_and_mock(self):
+    names = [n for n, _ in protocol.CONFIG.fields]
+    self.assertEqual(names[names.index("nag_mode"):], ["nag_mode", "arm_while_ap_active", "nag_reserved", "crc32"])
+    self.assertEqual(protocol.CONFIG.size, 96)
+    self.assertEqual(protocol.STATUS_FLAG_NAMES[10], "ARM_WHILE_AP")
+    self.assertEqual(protocol.CONFIG.unpack(pc.MockPanda(6).config)["arm_while_ap_active"], 0)
+
+    self.assertIsNone(common.read_arm_policy(self.dir))
+    rec = common.write_arm_policy(self.dir, True, "web_ui")
+    self.assertEqual((rec["arm_while_ap_active"], rec["source"]), (True, "web_ui"))
+    self.assertTrue(common.read_arm_policy(self.dir)["arm_while_ap_active"])
+    common.atomic_write_json(self.dir / common.ARM_POLICY_FILE, {"arm_while_ap_active": 1})
+    self.assertIsNone(common.read_arm_policy(self.dir))
+
+    p = pc.MockPanda(6)
+    p.maint_unlocked = False  # works while driving
+    t = pc.MockTransport(p)
+    self.assertEqual(pc.set_arm_policy(t, True), 0)
+    self.assertEqual(p.requests[-1], ("app", 0xA7, 1, 0))
+    self.assertEqual(protocol.CONFIG.unpack(p.config)["arm_while_ap_active"], 1)
+    self.assertTrue(p.status["flags"] & (1 << 10))
+    self.assertIn("ARM_WHILE_AP", protocol.bit_names(p.status["flags"], protocol.STATUS_FLAG_NAMES))
+    self.assertEqual(t.control_in(0xA7, 2, 0, 1), b"\x03")
+    self.assertEqual(t.control_in(0xA7, 0, 1, 1), b"\x03")
+    self.assertEqual(t.control_in(0xA7, 0xFF, 0xFF, 1), b"\x00")
+    self.assertTrue(p.status["flags"] & (1 << 10))
+    with self.assertRaises(ValueError):
+      pc.set_arm_policy(t, 2)
+    self.assertEqual(pc.set_arm_policy(t, False), 0)
+    self.assertFalse(p.status["flags"] & (1 << 10))
+    p.allow_m3_coop = False  # M2a image
+    self.assertEqual(pc.set_arm_policy(t, True), 2)
+    self.assertEqual(pc.set_arm_policy(t, False), 0)
+    p.maint_unlocked = True
+    self.assertEqual(pc.set_config_fields(t, arm_while_ap_active=1), 2)  # parked commit is locked too
+    self.assertEqual(protocol.CONFIG.unpack(p.config)["arm_while_ap_active"], 0)
+
+  def test_monitor_syncs_arm_policy(self):
+    p = pc.MockPanda(6)
+    p.maint_unlocked = False
+    d, clk = self.daemon(p)
+    self.steps(d, clk)
+    ac = d.live.snapshot()["arm_control"]
+    self.assertEqual((ac["desired"], ac["actual"], ac["pending"]), (None, False, False))
+    common.write_arm_policy(self.dir, True, "test")
+    self.steps(d, clk, 1)
+    ac = d.live.snapshot()["arm_control"]
+    self.assertEqual((ac["desired"], ac["actual"], ac["pending"], ac["last_gate_name"]), (True, True, False, "OK"))
+    self.steps(d, clk, 4)
+    self.assertEqual([r for r in p.requests if r[1] == 0xA7], [("app", 0xA7, 1, 0)])  # once, then in sync
+    self.assertEqual(web_ui.arm_view(dict(d.live.snapshot(), info={"fw_version": "fsd-hybrid-m3.2.8"}))["label"],
+                     "DIRECT")
+
+    p.allow_m3_coop = False  # M2a: one refused attempt, latched until a new request
+    pc.set_arm_policy(pc.MockTransport(p), False)
+    p.requests.clear()
+    self.steps(d, clk, 4)
+    self.assertEqual(len([r for r in p.requests if r[1] == 0xA7]), 1)
+    ac = d.live.snapshot()["arm_control"]
+    self.assertEqual((ac["pending"], ac["last_gate"]), (True, 2))
+    self.assertEqual(web_ui.arm_view(d.live.snapshot())["label"], "M2A LOCK")
+    d.disconnect()
+    ac = d.live.snapshot()["arm_control"]
+    self.assertEqual((ac["desired"], ac["actual"], ac["last_gate"]), (True, None, None))
+
+    # Older versioned firmware (< M3.2.8): proactively detected as FW OLD on connect (zero 0xA7 sent)
+    class OldFwPanda(pc.MockPanda):
+      def control(self, t, req, value, index):
+        if req == 0xA7:
+          self.requests.append((self.mode, req, value, index))
+          return b""
+        return super().control(t, req, value, index)
+
+    p_m327 = OldFwPanda(6)
+    p_m327.version = b"fsd-hybrid-m3.2.7"
+    self.assertIsNone(pc.set_arm_policy(pc.MockTransport(p_m327), True))
+    p_m327.requests.clear()
+    common.write_arm_policy(self.dir, True, "test")
+    d_m327, clk_m327 = self.daemon(p_m327)
+    self.steps(d_m327, clk_m327, 4)
+    self.assertEqual([r for r in p_m327.requests if r[1] == 0xA7], [])  # never probed on < m3.2.8
+    self.assertEqual(d_m327.bad_records, 0)
+    self.assertFalse(common.read_arm_policy(self.dir)["arm_while_ap_active"])  # cleared so upgrade won't enable it
+    self.assertEqual(web_ui.arm_view(d_m327.live.snapshot())["label"], "FW OLD")
+    self.assertEqual(web_ui.arm_view(d_m327.live.snapshot())["kind"], "locked")
+
+    # Unversioned/custom firmware returning 0 B for 0xA7: disable toggle once, clear stale True, no bad_records storm
+    p_old = OldFwPanda(6)
+    p_old.version = b"fsd-hybrid-m3"
+    common.write_arm_policy(self.dir, True, "test")
+    d_old, clk_old = self.daemon(p_old)
+    self.steps(d_old, clk_old, 60)  # > 50 status polls: must never hit TransportError("too many corrupt records")
+    self.assertEqual(len([r for r in p_old.requests if r[1] == 0xA7]), 1)
+    self.assertEqual(d_old.bad_records, 0)
+    ac_old = d_old.live.snapshot()["arm_control"]
+    self.assertEqual((ac_old["supported"], ac_old["pending"], ac_old["desired"]), (False, False, False))
+    self.assertFalse(common.read_arm_policy(self.dir)["arm_while_ap_active"])  # cleared so upgrade won't surprise user
+    self.assertEqual(web_ui.arm_view(d_old.live.snapshot())["label"], "FW OLD")
+    self.assertEqual(web_ui.arm_view(d_old.live.snapshot())["kind"], "locked")
+
+    # Disk error while clearing rejected arm_policy.json reports failure and retries until persisted
+    p_retry = OldFwPanda(6)
+    p_retry.version = b"fsd-hybrid-m3"
+    common.write_arm_policy(self.dir, True, "test")
+    d_retry, clk_retry = self.daemon(p_retry)
+    with mock.patch.object(common, "write_arm_policy", side_effect=OSError("disk full")):
+      self.steps(d_retry, clk_retry, 1)
+    ac_retry = d_retry.live.snapshot()["arm_control"]
+    self.assertEqual(ac_retry.get("clear_error"), "disk full")
+    self.assertTrue(common.read_arm_policy(self.dir)["arm_while_ap_active"])
+    self.steps(d_retry, clk_retry, 1)  # next poll succeeds and clears arm_policy.json
+    self.assertFalse(common.read_arm_policy(self.dir)["arm_while_ap_active"])
+    self.assertNotIn("clear_error", d_retry.live.snapshot()["arm_control"])
+    self.assertEqual(len([r for r in p_retry.requests if r[1] == 0xA7]), 1)
+
+    # Non-empty malformed 0xA7 reply still raises ProtocolError and counts as a bad record
+    class BadArmPanda(pc.MockPanda):
+      def control(self, t, req, value, index):
+        if req == 0xA7:
+          self.requests.append((self.mode, req, value, index))
+          return b"\xFF"
+        return super().control(t, req, value, index)
+
+    p_bad = BadArmPanda(6)
+    common.write_arm_policy(self.dir, True, "test")
+    with self.assertRaises(protocol.ProtocolError):
+      pc.set_arm_policy(pc.MockTransport(p_bad), True)
+    d_bad, clk_bad = self.daemon(p_bad)
+    self.steps(d_bad, clk_bad, 1)
+    self.assertGreater(d_bad.bad_records, 0)
+
+  def test_arm_view_web_api_and_screen_toggle(self):
+    live = {"connected": True, "snapshot_wall_s": None, "status": {"flags": 0},
+            "info": {"fw_version": "fsd-hybrid-m3.2.8"}, "arm_control": {"desired": True}}
+    lab = lambda **kw: web_ui.arm_view(dict(live, **kw))["label"]  # noqa: E731
+    self.assertEqual(lab(), "SYNC DIRECT")
+    self.assertEqual(lab(arm_control={}), "OEM IDLE")
+    self.assertEqual(lab(status={"flags": 1 << 10}, arm_control={}), "DIRECT")
+    self.assertEqual(lab(status={"flags": 1 << 10}, arm_control={"desired": False}), "SYNC IDLE")
+    self.assertEqual(lab(info={"fw_version": "fsd-hybrid-m2a"}), "M2A LOCK")
+    self.assertEqual(lab(info={"fw_version": "fsd-hybrid-m3.2.7"}, arm_control={}), "FW OLD")
+    self.assertEqual(lab(info={"fw_version": "fsd-hybrid-m3.2.7-dirty"}, arm_control={}), "FW OLD")
+    self.assertEqual(lab(info={"fw_version": "fsd-hybrid-m3.2.8-dirty"}, arm_control={}), "OEM IDLE")
+    self.assertEqual(lab(arm_control={"desired": True, "supported": False}), "FW OLD")
+    self.assertEqual(lab(arm_control={"desired": True, "last_gate": 3}), "CFG ERROR")
+    self.assertEqual(lab(connected=False), "ARM --")
+
+    srv = web_ui.make_server(self.dir, "127.0.0.1", 0, live_fn=lambda: dict(live, snapshot_wall_s=time.time()))
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+    def req(method, path, body=None, ctype="application/json"):
+      c = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+      c.request(method, path, body=body, headers={"Content-Type": ctype})
+      r = c.getresponse()
+      out = (r.status, r.read())
+      c.close()
+      return out
+
+    try:
+      code, body = req("POST", "/api/arm-policy", '{"enabled": true}')
+      self.assertEqual((code, json.loads(body)["arm_policy"]["arm_while_ap_active"]), (200, True))
+      self.assertEqual(common.read_arm_policy(self.dir)["source"], "web_ui")
+      for bad in ('{"enabled": 1}', '{"mode": "on"}', "nope"):
+        self.assertEqual(req("POST", "/api/arm-policy", bad)[0], 400, bad)
+      self.assertEqual(req("POST", "/api/arm-policy", '{"enabled": false}', "text/plain")[0], 415)
+      self.assertTrue(common.read_arm_policy(self.dir)["arm_while_ap_active"])  # rejected posts change nothing
+      snap = json.loads(req("GET", "/api/live")[1])
+      self.assertEqual(snap["arm_view"]["kind"], "pending")
+      html = req("GET", "/")[1].decode()
+      self.assertIn('id="armPolicy"', html)
+      self.assertIn("/api/arm-policy", html)
+    finally:
+      srv.shutdown()
+      srv.server_close()
+
+    layout = su.compute_layout(2160, 1080)
+    rects = [layout[k] for k in su.CONTROLS]
+    for i, (x, y, w, h) in enumerate(rects):
+      self.assertTrue(181 < y and y + h + 6 <= 1080 and x + w + 6 <= 2160, su.CONTROLS[i])
+      for (x2, y2, w2, h2) in rects[i + 1:]:
+        self.assertTrue(x + w <= x2 or x2 + w2 <= x or y + h <= y2 or y2 + h2 <= y, su.CONTROLS[i])
+    self.assertGreaterEqual(min(layout["kill_nag_btn"][3], layout["sl_nag_btn"][3]), 110)
+    x, y, w, h = layout["arm_btn"]
+    self.assertEqual(su.screen_action(1, layout, x + w / 2, y + h / 2), "arm_btn")
+
+    vm = su.build_view_model(dict(live, arm_control={}), {})
+    self.assertEqual((vm["arm_kind"], vm["arm_enabled"]), ("off", False))
+    logs = []
+    self.assertIs(su.toggle_arm_policy(self.dir, vm, logs.append), False)  # the file (True) wins
+    self.assertIs(su.toggle_arm_policy(self.dir, vm, logs.append), True)
+    (self.dir / common.ARM_POLICY_FILE).unlink()
+    self.assertIs(su.toggle_arm_policy(self.dir, vm, logs.append), True)   # effective = actual (off)
+    locked = su.build_view_model(dict(live, info={"fw_version": "fsd-hybrid-m2a"}), {})
+    self.assertIsNone(su.toggle_arm_policy(self.dir, locked, logs.append))
+    self.assertIsNone(su.toggle_arm_policy(self.dir, su.build_view_model(dict(live, connected=False), {}),
+                                           logs.append))
+    self.assertTrue(common.read_arm_policy(self.dir)["arm_while_ap_active"])
+
+  def test_screen_ui_glyphs_in_dashboard_font(self):
+    """Dashboard.ttf is a CJK subset: every non-ASCII character screen_ui.py draws must be in its cmap."""
+    data = (ROOT / "host" / "Dashboard.ttf").read_bytes()
+    tables = {data[12 + 16 * i:16 + 16 * i]: struct.unpack_from(">I", data, 20 + 16 * i)[0]
+              for i in range(struct.unpack_from(">H", data, 4)[0])}
+    base, cmap = tables[b"cmap"], set()
+    for i in range(struct.unpack_from(">H", data, base + 2)[0]):
+      sub = base + struct.unpack_from(">I", data, base + 8 + 8 * i)[0]
+      fmt = struct.unpack_from(">H", data, sub)[0]
+      if fmt == 4:
+        seg = struct.unpack_from(">H", data, sub + 6)[0] // 2
+        ends, starts, deltas, offs = (struct.unpack_from(f">{seg}{c}", data, sub + 14 + k * 2 * seg + (2 if k else 0))
+                                      for k, c in enumerate("HHhH"))
+        ro = sub + 16 + 6 * seg
+        for j in range(seg):
+          for cp in range(starts[j], ends[j] + 1):
+            g = cp + deltas[j] if not offs[j] else struct.unpack_from(">H", data, ro + 2 * j + offs[j] + 2 * (cp - starts[j]))[0]
+            if g & 0xFFFF and cp != 0xFFFF:
+              cmap.add(cp)
+      elif fmt == 12:
+        for j in range(struct.unpack_from(">I", data, sub + 12)[0]):
+          lo, hi, _ = struct.unpack_from(">III", data, sub + 16 + 12 * j)
+          cmap.update(range(lo, hi + 1))
+    used = {c for c in (ROOT / "host" / "screen_ui.py").read_text(encoding="utf-8") if ord(c) > 126}
+    self.assertGreater(len(used), 100)
+    self.assertEqual(sorted(c for c in used if ord(c) not in cmap), [])
+
   # ---------------------------------------------------------------- Tesla nag (KillNag / SLNag)
 
   def test_nag_control_file(self):

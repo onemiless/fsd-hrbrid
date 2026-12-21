@@ -415,7 +415,7 @@ class TestRlogReplay(unittest.TestCase):
                   for i, (ts, b, a, d) in enumerate(frames)]
         log, out = self.tmp / "c7.csv", self.tmp / "c7_telem.csv"
         write_csv(log, frames)
-        rc, s = run_tool(log, "--inject-torque-nm", "1.8", "--inject-start-s", "4.0", "--inject-end-s", "7.0",
+        rc, s = run_tool(log, "--inject-torque-nm", "1.8", "--inject-start-s", "3.0", "--inject-end-s", "7.0",
                          "--out-csv", str(out))
         self.assertEqual(rc, 0, s["violations"])
         self.assertEqual(s["inject_skipped_bad_checksum"], 3)
@@ -423,7 +423,8 @@ class TestRlogReplay(unittest.TestCase):
         with open(out, newline="") as f:
             rows = list(csv.DictReader(f))
         self.assertGreaterEqual(int(rows[-1]["rx_invalid_cnt"]), 3)
-        self.assertGreater(s["x488_modified"], 50)
+        self.assertGreater(s["x488_modified"], 50)   # 3.0..4.5 s modifies ~75 frames before corruption
+        self.assertLess(s["x488_modified"], 100)     # RX_STALE latches re-entry until release at 7.0 s (no chatter)
 
     # ------------------------------------------------------------------ negative: every invariant fires
 

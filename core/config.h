@@ -47,7 +47,8 @@ typedef struct {
   uint32_t arming_healthy_ms;     /* Required healthy RX duration before opening relay */
 
   uint8_t nag_mode;               /* FsdNagMode: OFF / KILL / SL (host-synced, parked only) */
-  uint8_t nag_reserved[3];        /* Must be zero; keeps the struct 4-byte aligned at 96 B */
+  uint8_t arm_while_ap_active;    /* 0 = open relay only while OEM idle, 1 = test: arm while AP/FSD active */
+  uint8_t nag_reserved[2];        /* Must be zero; keeps the struct 4-byte aligned at 96 B */
 
   uint32_t crc32;                 /* IEEE 802.3 CRC32 over all preceding bytes */
 } FsdHybridConfig;
@@ -97,7 +98,8 @@ static inline FsdHybridConfig fsd_config_default_m3(void) {
     .max_intervention_ms = 10000U,
     .arming_healthy_ms = 500U,
     .nag_mode = FSD_NAG_MODE_OFF,
-    .nag_reserved = {0U, 0U, 0U},
+    .arm_while_ap_active = 0U,
+    .nag_reserved = {0U, 0U},
     .crc32 = 0U,
   };
   fsd_config_seal(&cfg);
@@ -125,10 +127,10 @@ static inline bool fsd_config_validate(const FsdHybridConfig *cfg) {
   if ((cfg->enabled > 1U) || (cfg->force_steering_proto > FSD_PROTO_OVERRIDE_THREE_BIT)) {
     return false;
   }
-  if (cfg->nag_mode > (uint8_t)FSD_NAG_MODE_SL) {
+  if ((cfg->nag_mode > (uint8_t)FSD_NAG_MODE_SL) || (cfg->arm_while_ap_active > 1U)) {
     return false;
   }
-  for (uint32_t i = 0U; i < 3U; i++) {
+  for (uint32_t i = 0U; i < 2U; i++) {
     if (cfg->nag_reserved[i] != 0U) {
       return false;
     }

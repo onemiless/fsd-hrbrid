@@ -16,6 +16,8 @@ Serves one self-contained HTML page (no CDN, fonts or packages; works offline) a
   POST /api/driver-view                   {"enabled": true|false}: local read-only display preference
   POST /api/coop                          {"enabled": true|false}: desired coop mode (coop_control.json);
                                           monitor_daemon syncs it at the next status poll
+  POST /api/arm-policy                    {"enabled": true|false}: test option, arm the relay while OEM
+                                          AP/FSD is active (arm_policy.json, synced through 0xA7)
 Binds 127.0.0.1 by default. From a PC: `adb forward tcp:8088 tcp:8088`, then open
 http://localhost:8088/ (or pass --host 0.0.0.0 to serve the LAN).
 """
@@ -244,6 +246,30 @@ def nag_view(live):
           "locked": False, "lock_label": None}
 
 
+def arm_view(live):
+  """Arm-while-AP test toggle shared by the web page and the C3 screen; mirrors coop_view.
+  desired = arm_policy.json's value (None = never set), actual = firmware ARM_WHILE_AP flag (bit 10).
+  kind: on/off/pending/locked/unknown."""
+  ac = live.get("arm_control") if isinstance(live.get("arm_control"), dict) else {}
+  st = live.get("status") if isinstance(live.get("status"), dict) else None
+  info = live.get("info") if isinstance(live.get("info"), dict) else {}
+  desired = ac.get("desired") if isinstance(ac.get("desired"), bool) else None
+  if live.get("stale") or not live.get("connected") or st is None or "flags" not in st:
+    return {"label": "ARM --", "kind": "unknown", "desired": desired, "actual": None}
+  actual = bool(int(st.get("flags") or 0) & (1 << 10))  # STATUS_FLAG ARM_WHILE_AP
+  if ac.get("supported") is False or not protocol.fw_supports_arm_policy(info.get("fw_version")):
+    label, kind = "FW OLD", "locked"  # Older firmware (< M3.2.8): 0xA7 unsupported
+  elif str(info.get("fw_version") or "").startswith("fsd-hybrid-m2a") or ac.get("last_gate") == 2:
+    label, kind = "M2A LOCK", "locked"  # M2a image: 0xA7 refuses enabling (DISABLED_IN_ROUTE1)
+  elif ac.get("last_gate") == 3:
+    label, kind = "CFG ERROR", "locked"
+  elif desired is not None and desired != actual:
+    label, kind = ("SYNC DIRECT" if desired else "SYNC IDLE"), "pending"
+  else:
+    label, kind = ("DIRECT", "on") if actual else ("OEM IDLE", "off")
+  return {"label": label, "kind": kind, "desired": desired, "actual": actual}
+
+
 class FrameCache:
   """Frame offsets of AVI segments, rescanned when a file grows (live segment)."""
 
@@ -361,6 +387,7 @@ class Dashboard:
     state["driver_view"] = driver_view(state, self.data_dir)
     state["coop_view"] = coop_view(state)
     state["nag_view"] = nag_view(state)
+    state["arm_view"] = arm_view(state)
     state["steering_view"] = steering_view(state)
     return state
 
@@ -437,7 +464,7 @@ class Handler(BaseHTTPRequestHandler):
   def do_POST(self):
     try:
       path = urlsplit(self.path).path
-      if path not in ("/api/coop", "/api/driver-view", "/api/nag"):
+      if path not in ("/api/coop", "/api/driver-view", "/api/nag", "/api/arm-policy"):
         return self._err(404, "not found")
       # application/json forces a CORS preflight, so a foreign web page cannot flip the mode
       if self.headers.get("Content-Type", "").split(";")[0].strip().lower() != "application/json":
@@ -462,6 +489,9 @@ class Handler(BaseHTTPRequestHandler):
       if path == "/api/driver-view":
         common.atomic_write_json(self.dash.data_dir / common.DRIVER_VIEW_FILE, body["enabled"])
         return self._json({"ok": True, "enabled": body["enabled"]})
+      if path == "/api/arm-policy":
+        rec = common.write_arm_policy(self.dash.data_dir, body["enabled"], "web_ui")
+        return self._json({"ok": True, "arm_policy": rec})
       rec = common.write_coop_control(self.dash.data_dir, body["enabled"], "web_ui")
       return self._json({"ok": True, "coop_control": rec})
     except (BrokenPipeError, ConnectionResetError):
@@ -651,6 +681,7 @@ td,th{padding:2px 6px;border-bottom:1px solid #262626;text-align:left}th{color:v
 #ctl{display:flex;gap:8px;align-items:center;margin-top:6px}#ctl input{flex:1}
 body.stale main{opacity:.4;filter:grayscale(1)}
 #coop.on{background:#0d4a1a;border-color:var(--good)}#coop.waiting,#coop.pending{border-color:var(--warn);color:var(--warn)}#coop.locked{opacity:.6}
+#armPolicy.on{background:#4a3a0d;border-color:var(--warn)}#armPolicy.pending{border-color:var(--warn);color:var(--warn)}#armPolicy.locked{opacity:.6}
 #killNag.on,#slNag.on{background:#0d4a1a;border-color:var(--good)}#killNag.pending,#slNag.pending{border-color:var(--warn);color:var(--warn)}#killNag.locked,#slNag.locked{opacity:.6}
 </style></head><body>
 <header><h1>fsd-hybrid monitor</h1>
@@ -660,6 +691,7 @@ body.stale main{opacity:.4;filter:grayscale(1)}
 <button disabled id="driverView" aria-pressed="false" title="Read-only driver signals on Web and OLED">Driver view: OFF</button>
 <button disabled id="killNag" title="Tesla hands-on KillNag">KillNag: -</button>
 <button disabled id="slNag" title="Tesla hands-on SLNag">SLNag: -</button>
+<button disabled id="armPolicy" title="Relay arming: wait for OEM idle, or arm directly while AP/FSD is active (test)">Arm: -</button>
 <span id="hint">Wheel = zoom · drag = pan · double-click = reset · click = move cursor</span></header>
 <div id="bar" aria-live="polite"></div>
 <main><section id="charts"></section>
@@ -860,14 +892,22 @@ $("coop").onclick=async()=>{if(!COOP||S.mode!=="live")return;const want=!(COOP.d
  if(!confirm(want?"Enable cooperative steering?":"Switch to pass-through only?"))return;
  try{const r=await fetch("/api/coop",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({enabled:want})});
   if(!r.ok)throw new Error((await r.json()).error||r.status);$("coop").textContent="Mode: syncing"}catch(e){alert("Mode change failed: "+e.message)}};
-function showStale(L){driverDisplay(L&&L.driver_view);coopBtn(null);nagBtns(L);lastLiveOkMs=0;S.liveT=[];S.liveS=[];S.tc=S.sc=null;S.prevSt=S.barPrev=null;document.body.classList.add("stale");
+let ARM=null;
+function armBtn(L){ARM=(L&&L.arm_view)||null;const b=$("armPolicy"),v=ARM||{label:"ARM --",kind:"unknown"};
+ b.textContent="Arm: "+v.label;b.className=v.kind;b.disabled=v.kind==="locked"||v.kind==="unknown";
+ b.title=v.kind==="pending"?"Syncing with Panda":v.kind==="locked"?v.label:"Relay arming: wait for OEM idle, or arm directly while AP/FSD is active (test; saved in arm_policy.json until turned off)"}
+$("armPolicy").onclick=async()=>{if(!ARM||S.mode!=="live")return;const want=!(ARM.desired??ARM.actual);
+ if(!confirm(want?"TEST: arm the relay directly while Autopilot/FSD is active?\nSaved in arm_policy.json and re-applied across reconnects/drives until turned off.":"Wait for OEM idle before arming?"))return;
+ try{const r=await fetch("/api/arm-policy",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({enabled:want})});
+  if(!r.ok)throw new Error((await r.json()).error||r.status);$("armPolicy").textContent="Arm: syncing"}catch(e){alert("Arm policy change failed: "+e.message)}};
+function showStale(L){driverDisplay(L&&L.driver_view);coopBtn(null);armBtn(null);nagBtns(L);lastLiveOkMs=0;S.liveT=[];S.liveS=[];S.tc=S.sc=null;S.prevSt=S.barPrev=null;document.body.classList.add("stale");
  $("sig").innerHTML='<tr><td class="muted">DISCONNECTED / STALE: no live Panda data</td></tr>';$("can").innerHTML="";
  renderBar(null,videoBadge(L&&L.video));drawAll()}
 function merge(buf,rows,keep){const last=buf.length?buf[buf.length-1].mono_ns:-1;for(const r of rows||[])if(r.mono_ns>last)buf.push(r);
  const cut=(buf.length?buf[buf.length-1].mono_ns:0)-keep*1e9;while(buf.length&&buf[0].mono_ns<cut)buf.shift()}
 setInterval(()=>{if(S.mode==="live"&&lastLiveOkMs>0&&Date.now()-lastLiveOkMs>3500){showStale(null);renderBar(null,badge("Web API","live feed stalled","crit"))}},1000);
 async function pollLive(g){if(S.mode!=="live"||g!==GEN)return;try{const L=await getJSON("/api/live",2500);if(S.mode!=="live"||g!==GEN)return;
-  coopBtn(L);nagBtns(L);if(!L.connected||L.stale||!L.status){showStale(L);liveVideo(L.video);return}
+  coopBtn(L);armBtn(L);nagBtns(L);if(!L.connected||L.stale||!L.status){showStale(L);liveVideo(L.video);return}
   lastLiveOkMs=Date.now();document.body.classList.remove("stale");
   merge(S.liveT,L.telemetry,60);merge(S.liveS,L.steer_events,60);S.tc=rowsToCols(S.liveT);derive(S.tc);S.sc=rowsToCols(S.liveS);derive(S.sc);
   S.liveNow=L.mono_ns/1e9;S.t0=S.liveNow;S.cursor=null;if(S.follow!==false)fitView();
@@ -892,7 +932,7 @@ async function openSession(id){if(!id)return;const g=newGen();S.session=id;const
  S.cursor=S.bounds[0];
  S.sessBadges=badge("Session",id)+badge("Firmware",meta.fw_version||"-")+badge("Telemetry rows",t.rows)+badge("Steer events",s.rows)+badge("Video clips",v.length);
  drawAll();showVideo()}
-function setMode(m){driverDisplay(null);coopBtn(null);nagBtns(null);const g=newGen();document.body.classList.remove("stale");S.mode=m;S.playing=false;$("play").textContent="Play";$("mLive").classList.toggle("on",m==="live");$("mReplay").classList.toggle("on",m==="replay");
+function setMode(m){driverDisplay(null);coopBtn(null);armBtn(null);nagBtns(null);const g=newGen();document.body.classList.remove("stale");S.mode=m;S.playing=false;$("play").textContent="Play";$("mLive").classList.toggle("on",m==="live");$("mReplay").classList.toggle("on",m==="replay");
  $("sess").hidden=m!=="replay";$("cancard").hidden=m!=="live";$("ctl").style.display=m==="replay"?"flex":"none";S.follow=true;S.tc=S.sc=null;S.vidx=[];
  if(m==="live"){S.liveT=[];S.liveS=[];pollLive(g)}else loadSessions(g).catch(e=>{if(!aborted(e)&&g===GEN)renderBar(null,badge("Web API",e.message,"crit"))})}
 $("mLive").onclick=()=>setMode("live");$("mReplay").onclick=()=>setMode("replay");$("sess").onchange=e=>openSession(e.target.value);

@@ -31,7 +31,7 @@
    - `|torsionBarTorque| >= 4.5 Nm` or `handsOnLevel >= 3` or `(eacStatus == 0 && eacErrorCode == 9)` → immediate exit to `PASSTHROUGH` (zero override).
    - Continuous single intervention timeout (maximum 10.0 s, including reapplication before return completes) → force ramp back to `0` (`COOP_RETURNING`) to prevent stuck bias.
 4. **Input integrity**:
-   - All critical RX messages (`0x488`, `0x2B9`, `0x370`, `0x257`, `0x155`, `0x145`, `0x286`, `0x39B`) checked for checksum, rolling counter continuity (`max 5` wrong counters), quality flags (`ESP_wheelSpeedsQF`, `ESP_driverBrakeApply`, `EPAS3S_internalSASQF`), and timeout (`max(10 * period, 1.0 s)`).
+   - All critical RX messages (`0x488`, `0x2B9`, `0x370`, `0x257`, `0x155`, `0x145`, `0x286`, `0x39B`) checked for checksum, rolling counter continuity (`max 5` wrong counters), quality flags (`ESP_wheelSpeedsQF`, `ESP_driverBrakeApply`, `EPAS3S_internalSASQF`), and timeout (`2.0 s` for 2 Hz `0x39B`, `1.0 s` for the other 7 critical slots, measured from the last valid sample).
    - Dual speed check trips above 2.0 m/s. ESP supplies speed magnitude. Compare DI magnitude only with fresh checksum-valid R, or while still rolling backwards for at most one second after a verified R to D transition with fresh D. Otherwise DI stays signed. Reverse gear or backward travel blocks cooperative angle changes.
 5. **Host isolation**:
    - C3 Snapdragon 845 crash, reboot, hang, or SPI/USB flooding never triggers `FAULT_BYPASS` and never delays CAN forwarding.
@@ -46,8 +46,12 @@
 ## 3b. Tesla hands-on nag (`TeslaKillNag` / `TeslaSLNag`, `core/tesla_nag.h`)
 
 - The MCU runs the selected mode independently of host traffic. Boot defaults to `FSD_NAG_MODE_OFF`.
-  Runtime selection via `0xA6` preserves validated DAS and speed timestamps. SL still requires
-  300 ms of confirmed motion. An idle or paused mode switches immediately.
+  Runtime selection via `0xA6` preserves validated DAS and speed timestamps. The `0xA7` test
+  option `arm_while_ap_active` (default 0, RAM only on MCU; host persists toggle in
+  `arm_policy.json` until turned off, M3 only) lets arming open the relay while OEM AP/FSD
+  is active; forwarding stays unmodified through the 100 ms post-split settle window and until a
+  fresh post-settle `0x488` TX reference is observed, and every coop guard and the ISO limiter still
+  apply. SL still requires 300 ms of confirmed motion. An idle or paused mode switches immediately.
 - When leaving an injecting SL phase, the forwarded torque follows a 320 ms smoothstep from
   the last output to the live source. One unmodified frame ends the release before the next mode.
   A new request updates the destination without restarting the release. All injection guards
@@ -68,7 +72,9 @@
 | Failure Mode | Detection | Immediate Action |
 | :--- | :--- | :--- |
 | MCU hang / clock stall / power loss | STM32 IWDG / power rail drop | Hardware relay de-energizes -> mechanical direct wire pass-through |
-| Single corrupt `0x370` or `0x488` frame | Checksum / counter check | Reject corrupt sample; `0x488` passed unmodified; `>= 5` bad counters -> `FAULT_BYPASS` |
+| Single corrupt `0x370` or `0x488` frame | Checksum / QF / counter check | Reject that sample only (no fault); `0x488` passed unmodified and coop latches re-entry until deadzone release; `>= 5` net bad frames / counters (leaky bucket, `-1` per valid in-sequence frame) -> `FAULT_BYPASS` (`RX_INVALID`) |
+| Recoverable fault (`RX_TIMEOUT`, `RX_INVALID`, `SPEED_MISMATCH`, `FWD_TX_FAILURE`, or passthrough `OEM_AP_FAULT`/`EPAS_FAULT`) | 10 Hz supervisor + RX vehicle-fault latch | Read-only `FAULT_BYPASS` while faulting; after 3 s continuously healthy in drive -> `ARMING_WAIT` -> re-arm (no Park needed); capped at 3 consecutive auto-recoveries (resets after 30 s fault-free intercept or key-off) |
+| Fatal / coop-induced fault (`LIMITER_VIOLATION`, `RELAY_MALFUNCTION`, `INVALID_CONFIG`, or `EPAS_FAULT`/`OEM_AP_FAULT` raised during active coop) | Limiter / relay readback / config CRC / coop fault latch | Latched `FAULT_BYPASS` until validated ignition-off (`INVALID_CONFIG`: valid config upload) |
 | Speed sensor divergence (`DI` vs `ESP`) | Speed difference over 2.0 m/s (see dual speed check above) | Immediate `FAULT_BYPASS` (relay closed to OEM direct) |
 | Sudden large `θ_fsd` jump during `COOP_ACTIVE` | `steer_angle_cmd_checks_vm` + `MAX_ANGLE_RATE = 5°/20ms` | Output clamped & anti-windup applied; if base OEM frame itself exits active state -> immediate `PASSTHROUGH` |
 | FSD computer rejects `internalSAS` vs `θ_fsd` delta (M3 empirical check) | `DAS_autopilotState` transitions to `8/9` (`ABORTING`/`ABORTED`) | `hybrid_fsm` immediately exits `COOP_ACTIVE` -> `PASSTHROUGH`; 845 `fsd-monitor` logs full trace for M4 analysis |

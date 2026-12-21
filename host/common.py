@@ -17,6 +17,7 @@ VIDEO_STATUS_FILE = "video_status.json"
 DRIVER_VIEW_FILE = "driver_view.json"
 COOP_CONTROL_FILE = "coop_control.json"  # user's desired coop mode; monitor_daemon applies it while parked
 NAG_CONTROL_FILE = "nag_control.json"    # user's desired nag mode; monitor_daemon applies it while parked
+ARM_POLICY_FILE = "arm_policy.json"      # test option: arm the relay while OEM AP/FSD is active (0xA7)
 NAG_MODES = ("off", "kill", "sl")
 QUIET_S = 120.0  # a directory with a file written in the last QUIET_S seconds is still in use
 SESSION_RE = re.compile(r"^\d{8}_\d{6}(?:_\d+)?$")
@@ -94,6 +95,24 @@ def read_nag_control(data_dir):
     return None
   ts = rec.get("updated_wall_s")
   return {"desired_nag": rec["desired_nag"],
+          "updated_wall_s": float(ts) if type(ts) in (int, float) and math.isfinite(ts) else None,
+          "source": str(rec.get("source", ""))}
+
+
+def write_arm_policy(data_dir, enabled, source):
+  """Persist the arm-while-AP-active test option; returns the written record."""
+  rec = {"arm_while_ap_active": bool(enabled), "updated_wall_s": time.time(), "source": str(source)}
+  atomic_write_json(Path(data_dir) / ARM_POLICY_FILE, rec)
+  return rec
+
+
+def read_arm_policy(data_dir):
+  """The validated arm_policy.json record, or None when missing or malformed."""
+  rec = read_json(Path(data_dir) / ARM_POLICY_FILE)
+  if not isinstance(rec, dict) or not isinstance(rec.get("arm_while_ap_active"), bool):
+    return None
+  ts = rec.get("updated_wall_s")
+  return {"arm_while_ap_active": rec["arm_while_ap_active"],
           "updated_wall_s": float(ts) if type(ts) in (int, float) and math.isfinite(ts) else None,
           "source": str(rec.get("source", ""))}
 

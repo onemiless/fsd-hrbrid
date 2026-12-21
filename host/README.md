@@ -213,7 +213,13 @@ POST `{"mode":"off"|"kill"|"sl"}` to `/api/nag` (same JSON content-type guard as
 `nag_view` in `GET /api/live`.
 
 `monitor_daemon` sends changed COOP and nag selections together at the next status poll
-using `0xA6` (M3.2.7). The UI shows syncing until the Panda confirms the selection.
+using `0xA6` (M3.2.7+), and syncs the optional direct relay arming test toggle (`arm_policy.json`,
+`POST /api/arm-policy`) using `0xA7` (M3.2.8+). On the Panda MCU these runtime selections live in
+RAM (reset restores build defaults), while `monitor_daemon` persists the user's selections in
+`coop_control.json`, `nag_control.json`, and `arm_policy.json` and re-applies them across
+reconnects and drives until turned off. Older firmware without `0xA7` replies with 0 bytes;
+`monitor_daemon` detects this per connection and locks the direct-arm toggle (`FW OLD`) without
+counting protocol errors. The UI shows syncing until the Panda confirms the selection.
 This works while driving. Full config writes (`0xA4`/`0xA5`) still require `MAINT_UNLOCKED`.
 Turning COOP off during intervention starts a bounded steering return. Switching away from
 active SLNag takes 320 ms to restore live torque while injection remains eligible. The
