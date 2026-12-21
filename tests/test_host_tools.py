@@ -2298,6 +2298,21 @@ class TestCoopToggle(unittest.TestCase):
     self.assertEqual(web_ui.arm_view(d_old.live.snapshot())["label"], "FW OLD")
     self.assertEqual(web_ui.arm_view(d_old.live.snapshot())["kind"], "locked")
 
+    # Disk error while clearing rejected arm_policy.json reports failure and retries until persisted
+    p_retry = OldFwPanda(6)
+    p_retry.version = b"fsd-hybrid-m3"
+    common.write_arm_policy(self.dir, True, "test")
+    d_retry, clk_retry = self.daemon(p_retry)
+    with mock.patch.object(common, "write_arm_policy", side_effect=OSError("disk full")):
+      self.steps(d_retry, clk_retry, 1)
+    ac_retry = d_retry.live.snapshot()["arm_control"]
+    self.assertEqual(ac_retry.get("clear_error"), "disk full")
+    self.assertTrue(common.read_arm_policy(self.dir)["arm_while_ap_active"])
+    self.steps(d_retry, clk_retry, 1)  # next poll succeeds and clears arm_policy.json
+    self.assertFalse(common.read_arm_policy(self.dir)["arm_while_ap_active"])
+    self.assertNotIn("clear_error", d_retry.live.snapshot()["arm_control"])
+    self.assertEqual(len([r for r in p_retry.requests if r[1] == 0xA7]), 1)
+
     # Non-empty malformed 0xA7 reply still raises ProtocolError and counts as a bad record
     class BadArmPanda(pc.MockPanda):
       def control(self, t, req, value, index):

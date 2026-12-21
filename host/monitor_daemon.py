@@ -265,7 +265,8 @@ class MonitorDaemon:
     self.coop_latched = None  # (request key, gate) the firmware refused for good on this link
     self.nag_latched = None   # same, for nag_control
     self.arm_latched = None   # same, for arm_policy (0xA7)
-    self.arm_supported = True  # set False per connection when firmware replies 0 B to 0xA7
+    self.arm_supported = True  # set False per connection when firmware lacks 0xA7
+    self.arm_clear_pending = False  # retry clearing rejected arm_policy.json after OSError
 
   # ---- connection
   def connect(self):
@@ -293,6 +294,7 @@ class MonitorDaemon:
     self.nag_latched = None
     self.arm_latched = None
     self.arm_supported = protocol.fw_supports_arm_policy(info["fw_version"])
+    self.arm_clear_pending = False
     self.log(f"monitor: connected {info} session={self.live.session}")
 
   def disconnect(self):
@@ -533,11 +535,7 @@ class MonitorDaemon:
           self.arm_supported = False
           ac["supported"] = False
           if ac["desired"]:
-            try:
-              common.write_arm_policy(self.data_dir, False, "unsupported_fw")
-            except OSError:
-              pass
-            ac["desired"] = False
+            self.arm_clear_pending = True
           self.log("monitor: arm_while_ap_active (0xA7) unsupported by firmware; disabling toggle")
         else:
           self.log(f"monitor: arm_while_ap_active {ac['desired']}: gate {gate if gate >= 0 else None}")
@@ -553,6 +551,18 @@ class MonitorDaemon:
         ac["last_gate"] = gate if gate is not None and gate >= 0 else None
         ac["last_gate_name"] = protocol.GATE_NAMES.get(ac["last_gate"]) if ac["last_gate"] is not None else None
         ac["pending"] = ac["desired"] != ac["actual"]
+    if self.arm_clear_pending:
+      if not ac["desired"]:
+        self.arm_clear_pending = False
+      else:
+        try:
+          common.write_arm_policy(self.data_dir, False, "unsupported_fw")
+        except OSError as e:
+          self.log(f"monitor: failed to clear unsupported arm_policy.json: {e}")
+          ac["clear_error"] = str(e)
+        else:
+          self.arm_clear_pending = False
+          ac["desired"] = False
 
     with self.live.lock:
       self.live.coop_control = cc
