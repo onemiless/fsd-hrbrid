@@ -2265,7 +2265,7 @@ class TestCoopToggle(unittest.TestCase):
     ac = d.live.snapshot()["arm_control"]
     self.assertEqual((ac["desired"], ac["actual"], ac["last_gate"]), (True, None, None))
 
-    # Older firmware (< M3.2.8) returning 0 B for 0xA7: disable toggle per connection, no bad_records storm
+    # Older versioned firmware (< M3.2.8): proactively detected as FW OLD on connect (zero 0xA7 sent)
     class OldFwPanda(pc.MockPanda):
       def control(self, t, req, value, index):
         if req == 0xA7:
@@ -2273,16 +2273,28 @@ class TestCoopToggle(unittest.TestCase):
           return b""
         return super().control(t, req, value, index)
 
+    p_m327 = OldFwPanda(6)
+    p_m327.version = b"fsd-hybrid-m3.2.7"
+    self.assertIsNone(pc.set_arm_policy(pc.MockTransport(p_m327), True))
+    p_m327.requests.clear()
+    d_m327, clk_m327 = self.daemon(p_m327)
+    self.steps(d_m327, clk_m327, 4)
+    self.assertEqual([r for r in p_m327.requests if r[1] == 0xA7], [])  # never probed on < m3.2.8
+    self.assertEqual(d_m327.bad_records, 0)
+    self.assertEqual(web_ui.arm_view(d_m327.live.snapshot())["label"], "FW OLD")
+    self.assertEqual(web_ui.arm_view(d_m327.live.snapshot())["kind"], "locked")
+
+    # Unversioned/custom firmware returning 0 B for 0xA7: disable toggle once, clear stale True, no bad_records storm
     p_old = OldFwPanda(6)
-    p_old.version = b"fsd-hybrid-m3.2.7"
-    self.assertIsNone(pc.set_arm_policy(pc.MockTransport(p_old), True))
-    p_old.requests.clear()
+    p_old.version = b"fsd-hybrid-m3"
+    common.write_arm_policy(self.dir, True, "test")
     d_old, clk_old = self.daemon(p_old)
     self.steps(d_old, clk_old, 60)  # > 50 status polls: must never hit TransportError("too many corrupt records")
     self.assertEqual(len([r for r in p_old.requests if r[1] == 0xA7]), 1)
     self.assertEqual(d_old.bad_records, 0)
     ac_old = d_old.live.snapshot()["arm_control"]
-    self.assertEqual((ac_old["supported"], ac_old["pending"]), (False, False))
+    self.assertEqual((ac_old["supported"], ac_old["pending"], ac_old["desired"]), (False, False, False))
+    self.assertFalse(common.read_arm_policy(self.dir)["arm_while_ap_active"])  # cleared so upgrade won't surprise user
     self.assertEqual(web_ui.arm_view(d_old.live.snapshot())["label"], "FW OLD")
     self.assertEqual(web_ui.arm_view(d_old.live.snapshot())["kind"], "locked")
 
@@ -2295,6 +2307,7 @@ class TestCoopToggle(unittest.TestCase):
         return super().control(t, req, value, index)
 
     p_bad = BadArmPanda(6)
+    common.write_arm_policy(self.dir, True, "test")
     with self.assertRaises(protocol.ProtocolError):
       pc.set_arm_policy(pc.MockTransport(p_bad), True)
     d_bad, clk_bad = self.daemon(p_bad)
@@ -2310,6 +2323,7 @@ class TestCoopToggle(unittest.TestCase):
     self.assertEqual(lab(status={"flags": 1 << 10}, arm_control={}), "DIRECT")
     self.assertEqual(lab(status={"flags": 1 << 10}, arm_control={"desired": False}), "SYNC IDLE")
     self.assertEqual(lab(info={"fw_version": "fsd-hybrid-m2a"}), "M2A LOCK")
+    self.assertEqual(lab(info={"fw_version": "fsd-hybrid-m3.2.7"}, arm_control={}), "FW OLD")
     self.assertEqual(lab(arm_control={"desired": True, "supported": False}), "FW OLD")
     self.assertEqual(lab(arm_control={"desired": True, "last_gate": 3}), "CFG ERROR")
     self.assertEqual(lab(connected=False), "ARM --")

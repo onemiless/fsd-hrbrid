@@ -292,7 +292,7 @@ class MonitorDaemon:
     self.coop_latched = None
     self.nag_latched = None
     self.arm_latched = None
-    self.arm_supported = True
+    self.arm_supported = protocol.fw_supports_arm_policy(info["fw_version"])
     self.log(f"monitor: connected {info} session={self.live.session}")
 
   def disconnect(self):
@@ -532,6 +532,12 @@ class MonitorDaemon:
         if gate is None:
           self.arm_supported = False
           ac["supported"] = False
+          if ac["desired"]:
+            try:
+              common.write_arm_policy(self.data_dir, False, "unsupported_fw")
+            except OSError:
+              pass
+            ac["desired"] = False
           self.log("monitor: arm_while_ap_active (0xA7) unsupported by firmware; disabling toggle")
         else:
           self.log(f"monitor: arm_while_ap_active {ac['desired']}: gate {gate if gate >= 0 else None}")

@@ -257,7 +257,7 @@ def arm_view(live):
   if live.get("stale") or not live.get("connected") or st is None or "flags" not in st:
     return {"label": "ARM --", "kind": "unknown", "desired": desired, "actual": None}
   actual = bool(int(st.get("flags") or 0) & (1 << 10))  # STATUS_FLAG ARM_WHILE_AP
-  if ac.get("supported") is False:
+  if ac.get("supported") is False or not protocol.fw_supports_arm_policy(info.get("fw_version")):
     label, kind = "FW OLD", "locked"  # Older firmware (< M3.2.8): 0xA7 unsupported
   elif str(info.get("fw_version") or "").startswith("fsd-hybrid-m2a") or ac.get("last_gate") == 2:
     label, kind = "M2A LOCK", "locked"  # M2a image: 0xA7 refuses enabling (DISABLED_IN_ROUTE1)

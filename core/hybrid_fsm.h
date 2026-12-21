@@ -874,7 +874,7 @@ static inline int fsd_hybrid_fwd_transform(FsdHybridContext *ctx, FsdCanPacket *
    */
   if ((dest_bus == (int)FSD_BUS_AP_PARTY) && (pkt->extended == 0U) && (pkt->bus == FSD_BUS_PARTY) &&
       (pkt->addr == FSD_CAN_ID_EPAS_SYS_STATUS) && (pkt->len == 8U)) {
-    if (ctx->intercept_settled && ctx->last_epas_rx_valid) {
+    if (ctx->intercept_settled && ctx->last_tx_angle_valid && ctx->last_epas_rx_valid) {
       (void)fsd_tesla_nag_transform_0x370(&ctx->nag, ctx->cfg.nag_mode, pkt);
     } else {
       ctx->nag.kill_prev_hands_on_req = 0U;
@@ -951,6 +951,9 @@ static inline void fsd_hybrid_tick_10hz(FsdHybridContext *ctx, uint32_t now_us,
       ctx->healthy_window_active = false;
       ctx->intercept_settled = false;
       ctx->intercept_stable_reset = false;
+      if (ctx->ignition_off_confirmed && !ctx->ignition_drive) {
+        ctx->auto_recovery_cnt = 0U;
+      }
       if (harness_ready && ctx->ignition_drive && ((ctx->fault_mask & FSD_FAULT_INVALID_CONFIG) == 0U)) {
         ctx->state = HYBRID_STATE_ARMING_WAIT;
       }
@@ -959,7 +962,9 @@ static inline void fsd_hybrid_tick_10hz(FsdHybridContext *ctx, uint32_t now_us,
     case HYBRID_STATE_ARMING_WAIT: {
       if (!harness_ready || !ctx->ignition_drive) {
         ctx->healthy_window_active = false;
-        ctx->auto_recovery_cnt = 0U;
+        if (ctx->ignition_off_confirmed && !ctx->ignition_drive) {
+          ctx->auto_recovery_cnt = 0U;
+        }
         ctx->state = HYBRID_STATE_BOOT_BYPASS;
         break;
       }
@@ -1004,7 +1009,9 @@ static inline void fsd_hybrid_tick_10hz(FsdHybridContext *ctx, uint32_t now_us,
         ctx->healthy_window_active = false;
         ctx->intercept_settled = false;
         ctx->intercept_stable_reset = false;
-        ctx->auto_recovery_cnt = 0U;
+        if (ctx->ignition_off_confirmed && !ctx->ignition_drive) {
+          ctx->auto_recovery_cnt = 0U;
+        }
         ctx->pending_exit_guard = FSD_GUARD_NONE;
         fsd_tesla_nag_reset(&ctx->nag);
         fsd_coop_reset(&ctx->coop, 0.0f);

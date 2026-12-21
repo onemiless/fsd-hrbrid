@@ -164,6 +164,7 @@ static inline bool fsd_safety_rx_check(FsdSafetyMonitor *mon, const FsdCanPacket
       slot->resync_counter = true;
     } else if (slot->seen) {
       slot->last_counter = cnt;
+      slot->resync_counter = false;
     }
     if (slot->wrong_counters < FSD_MAX_WRONG_COUNTERS) {
       slot->wrong_counters++;

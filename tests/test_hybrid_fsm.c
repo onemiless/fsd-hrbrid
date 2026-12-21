@@ -619,7 +619,21 @@ static void test_arm_while_ap_active_policy(void) {
     ASSERT_TRUE(!ctx.intercept_settled);
     ASSERT_TRUE(!ctx.last_tx_angle_valid);
   }
-  /* +100 ms: settling completes, this frame forwards unmodified and records the fresh post-split TX ref */
+  /* +100 ms: settling completes, but BEFORE a post-settle 0x488 arrives, Nag must still leave 0x370 unmodified */
+  ASSERT_EQ(fsd_hybrid_set_runtime_modes(&ctx, -1, (int8_t)FSD_NAG_MODE_KILL, sim.now_us), FSD_HOST_OK);
+  {
+    sim.now_us += 20000U; /* +100 ms since split */
+    FsdCanPacket p39b_nag = make_0x39b(FSD_AP_ACTIVE_FSD, 0U, 2U, 0U, 0U, 80U, sim.cnt_39b++ & 0x0FU, sim.now_us);
+    (void)fsd_hybrid_process_rx_and_fwd(&ctx, &p39b_nag);
+    ASSERT_TRUE(ctx.intercept_settled);
+    ASSERT_TRUE(!ctx.last_tx_angle_valid);
+    FsdCanPacket p370_before = make_0x370(0.0f, 0.0f, 0U, FSD_EAC_ACTIVE, 0U, false, true,
+                                          sim.cnt_370++ & 0x0FU, sim.now_us);
+    const FsdCanPacket orig_370 = p370_before;
+    ASSERT_EQ(fsd_hybrid_process_rx_and_fwd(&ctx, &p370_before), FSD_BUS_AP_PARTY);
+    ASSERT_EQ(memcmp(p370_before.data, orig_370.data, 8U), 0); /* Nag held off until valid post-settle 0x488 */
+  }
+  /* First post-settle 0x488 forwards unmodified and records the fresh post-split TX ref */
   {
     const uint8_t next_cnt = sim.cnt_488 & 0x0FU;
     const FsdCanPacket expected = make_0x488(1.0f, FSD_STEER_CTRL_FSD, true, 0U, next_cnt, sim.now_us + 20000U);
@@ -632,6 +646,18 @@ static void test_arm_while_ap_active_policy(void) {
     ASSERT_EQ(ctx.state, HYBRID_STATE_PASSTHROUGH);
     ASSERT_TRUE(ctx.intercept_settled);
     ASSERT_TRUE(ctx.last_tx_angle_valid);
+  }
+  /* With post-settle TX ref valid, Nag can now modify forwarded 0x370 when hands-on=0 and DAS requests hands */
+  {
+    sim.now_us += 10000U;
+    FsdCanPacket p39b_nag = make_0x39b(FSD_AP_ACTIVE_FSD, 0U, 2U, 0U, 0U, 80U, sim.cnt_39b++ & 0x0FU, sim.now_us);
+    (void)fsd_hybrid_process_rx_and_fwd(&ctx, &p39b_nag);
+    FsdCanPacket p370_after = make_0x370(0.0f, 0.0f, 0U, FSD_EAC_ACTIVE, 0U, false, true,
+                                         sim.cnt_370++ & 0x0FU, sim.now_us);
+    const FsdCanPacket orig_370 = p370_after;
+    ASSERT_EQ(fsd_hybrid_process_rx_and_fwd(&ctx, &p370_after), FSD_BUS_AP_PARTY);
+    ASSERT_TRUE(memcmp(p370_after.data, orig_370.data, 8U) != 0);
+    ASSERT_EQ(fsd_hybrid_set_runtime_modes(&ctx, -1, (int8_t)FSD_NAG_MODE_OFF, sim.now_us), FSD_HOST_OK);
   }
   /* +120 ms: settled with a fresh post-split TX ref, coop modification is now permitted */
   {

@@ -31,7 +31,7 @@
    - `|torsionBarTorque| >= 4.5 Nm` or `handsOnLevel >= 3` or `(eacStatus == 0 && eacErrorCode == 9)` → immediate exit to `PASSTHROUGH` (zero override).
    - Continuous single intervention timeout (maximum 10.0 s, including reapplication before return completes) → force ramp back to `0` (`COOP_RETURNING`) to prevent stuck bias.
 4. **Input integrity**:
-   - All critical RX messages (`0x488`, `0x2B9`, `0x370`, `0x257`, `0x155`, `0x145`, `0x286`, `0x39B`) checked for checksum, rolling counter continuity (`max 5` wrong counters), quality flags (`ESP_wheelSpeedsQF`, `ESP_driverBrakeApply`, `EPAS3S_internalSASQF`), and timeout (`max(10 * period, 1.0 s)`).
+   - All critical RX messages (`0x488`, `0x2B9`, `0x370`, `0x257`, `0x155`, `0x145`, `0x286`, `0x39B`) checked for checksum, rolling counter continuity (`max 5` wrong counters), quality flags (`ESP_wheelSpeedsQF`, `ESP_driverBrakeApply`, `EPAS3S_internalSASQF`), and timeout (`2.0 s` for 2 Hz `0x39B`, `1.0 s` for the other 7 critical slots, measured from the last valid sample).
    - Dual speed check trips above 2.0 m/s. ESP supplies speed magnitude. Compare DI magnitude only with fresh checksum-valid R, or while still rolling backwards for at most one second after a verified R to D transition with fresh D. Otherwise DI stays signed. Reverse gear or backward travel blocks cooperative angle changes.
 5. **Host isolation**:
    - C3 Snapdragon 845 crash, reboot, hang, or SPI/USB flooding never triggers `FAULT_BYPASS` and never delays CAN forwarding.

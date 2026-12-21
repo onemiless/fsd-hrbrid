@@ -480,6 +480,29 @@ static void test_single_bad_frame_at_tick_rejects_sample_only(void) {
     ASSERT_EQ(ctx.fault_mask, FSD_FAULT_RX_INVALID);
   }
 
+  /* Bad-checksum -> checksum-valid QF=0 must clear resync_counter so a subsequent counter skip is caught */
+  {
+    FsdHybridContext ctx;
+    TestBusSim sim = {0};
+    fsd_hybrid_init(&ctx, &cfg);
+    sim_arm_to_passthrough_at_speed(&ctx, &sim, 20.0f);
+    sim.now_us += 10000U;
+    FsdCanPacket bad_csum = bad_0x370(&sim, true);
+    (void)fsd_hybrid_process_rx_and_fwd(&ctx, &bad_csum);
+    ASSERT_TRUE(ctx.safety.slots[FSD_RX_SLOT_EPAS_STATUS].resync_counter);
+    sim.now_us += 10000U;
+    FsdCanPacket bad_qf = bad_0x370(&sim, false); /* checksum-valid, QF=0 -> restores trusted counter baseline */
+    (void)fsd_hybrid_process_rx_and_fwd(&ctx, &bad_qf);
+    ASSERT_TRUE(!ctx.safety.slots[FSD_RX_SLOT_EPAS_STATUS].resync_counter);
+    ASSERT_EQ(ctx.safety.slots[FSD_RX_SLOT_EPAS_STATUS].wrong_counters, 2U);
+    sim.now_us += 10000U;
+    sim.cnt_370 = (uint8_t)((sim.cnt_370 + 2U) & 0x0FU); /* genuine counter skip */
+    FsdCanPacket skipped = make_0x370(0.0f, 0.0f, 0U, FSD_EAC_AVAILABLE, 0U, false, true,
+                                      sim.cnt_370++ & 0x0FU, sim.now_us);
+    (void)fsd_hybrid_process_rx_and_fwd(&ctx, &skipped);
+    ASSERT_EQ(ctx.safety.slots[FSD_RX_SLOT_EPAS_STATUS].wrong_counters, 3U);
+  }
+
   /* Pure silence > 1 s is attributed to RX_TIMEOUT only */
   FsdHybridContext ctx;
   TestBusSim sim = {0};
@@ -716,11 +739,29 @@ static void test_persistent_tx_failure_auto_recovery_bounded(void) {
   fsd_hybrid_init(&ctx, &cfg);
   sim_arm_to_passthrough_at_speed(&ctx, &sim, 20.0f);
 
-  /* Repeated immediate TX failures: auto-recovers 3 times */
+  /* Repeated immediate TX failures: auto-recovers 3 times; harness drop / 0x221 timeout must NOT reset budget */
   for (uint8_t retry = 1U; retry <= FSD_FAULT_MAX_AUTO_RECOVERIES; retry++) {
     fsd_hybrid_enter_fault(&ctx, FSD_FAULT_FWD_TX_FAILURE);
     expect_auto_recovery(&ctx, &sim);
     ASSERT_EQ(ctx.auto_recovery_cnt, retry);
+    if (retry == 1U) {
+      /* Transient harness disconnect -> BOOT_BYPASS -> re-arm must keep auto_recovery_cnt == 1 */
+      fsd_hybrid_tick_10hz(&ctx, sim.now_us, false, 13800U);
+      ASSERT_EQ(ctx.state, HYBRID_STATE_BOOT_BYPASS);
+      ASSERT_EQ(ctx.auto_recovery_cnt, 1U);
+      idle_ticks(&ctx, &sim, 10);
+      ASSERT_EQ(ctx.state, HYBRID_STATE_PASSTHROUGH);
+      ASSERT_EQ(ctx.auto_recovery_cnt, 1U);
+    } else if (retry == 2U) {
+      /* Silent 0x221 timeout (> 2 s) without validated ignition-off must keep auto_recovery_cnt == 2 */
+      sim.now_us += 2500000U;
+      fsd_hybrid_tick_10hz(&ctx, sim.now_us, true, 13800U);
+      ASSERT_EQ(ctx.state, HYBRID_STATE_BOOT_BYPASS);
+      ASSERT_TRUE(!ctx.ignition_drive);
+      ASSERT_EQ(ctx.auto_recovery_cnt, 2U);
+      sim_arm_to_passthrough_at_speed(&ctx, &sim, 20.0f);
+      ASSERT_EQ(ctx.auto_recovery_cnt, 2U);
+    }
   }
   /* 4th failure exceeds cap: stays latched in FAULT_BYPASS despite 10 s of healthy RX */
   fsd_hybrid_enter_fault(&ctx, FSD_FAULT_FWD_TX_FAILURE);

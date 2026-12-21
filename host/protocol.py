@@ -220,6 +220,23 @@ ENUMS = {
 }
 
 
+def fw_supports_arm_policy(fw_version):
+  """True unless fw_version is a versioned M3 release older than m3.2.8 (which lacks 0xA7)."""
+  s = str(fw_version or "")
+  if not s.startswith("fsd-hybrid-m3."):
+    return True
+  parts = []
+  for tok in s[len("fsd-hybrid-m3."):].split("."):
+    if not tok.isdigit():
+      break
+    parts.append(int(tok))
+  if not parts:
+    return True
+  while len(parts) < 2:
+    parts.append(0)
+  return (3, parts[0], parts[1]) >= (3, 2, 8)
+
+
 def bit_names(mask, table):
   return [name for bit, name in sorted(table.items()) if mask & (1 << bit)]
 
