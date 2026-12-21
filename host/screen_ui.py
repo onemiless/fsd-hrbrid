@@ -31,19 +31,6 @@ DRM_SOCK_PATH = "/tmp/drmfd.sock"
 DRM_DEVICE_PATH = "/dev/dri/card0"
 BACKLIGHT_DIR = Path("/sys/class/backlight/panel0-backlight")
 POWER_SUPPLY_DIR = Path("/sys/class/power_supply")
-FONT_CANDIDATES_SANS = (
-  "/usr/local/venv/lib/python3.12/site-packages/matplotlib/mpl-data/fonts/ttf/DejaVuSans.ttf",
-  "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-)
-FONT_CANDIDATES_BOLD = (
-  "/usr/local/venv/lib/python3.12/site-packages/matplotlib/mpl-data/fonts/ttf/DejaVuSans-Bold.ttf",
-  "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-)
-FONT_CANDIDATES_MONO = (
-  "/usr/local/venv/lib/python3.12/site-packages/matplotlib/mpl-data/fonts/ttf/DejaVuSansMono.ttf",
-  "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
-)
-
 DIM_LEVELS_PCT = (65, 25, 8)
 BL_ON = 0
 BL_OFF = 4
@@ -405,7 +392,25 @@ def build_view_model(live, sys_info, brightness_pct=65, max_chart_pts=240):
   can_rx_total = sum(int(x or 0) for x in can_rx)
   can_fwd_total = sum(int(x or 0) for x in can_fwd)
 
+  online = state_name not in ("STALE", "DISCONNECTED")
+  sample_age = live.get("snapshot_mono_ns", 0) - last.get("mono_ns", 0)
+  health = live.get("can_health") or []
+  buses = []
+  for i in range(3):
+    b = health[i] if online and i < len(health) and health[i] else {}
+    bus_state = ("离线" if b.get("bus_off") else "被动" if b.get("error_passive") else
+                 "告警" if b.get("error_warning") else "—" if not b else "已收帧" if can_rx[i] else "未收帧")
+    buses.append((f"CAN {i}", can_rx[i] if online else "—", can_fwd[i] if online else "—",
+                  b.get("receive_error_cnt", "—"), b.get("transmit_error_cnt", "—"),
+                  b.get("total_tx_lost_cnt", "—"), bus_state))
+  reasons = [FAULTS.get(f, (f, ""))[0] for f in faults] if online else []
   return {
+    "online": online, "buses": buses, "reasons": reasons,
+    "vehicle": online and harness != "NC" and "v_ego_mps" in last and 0 <= sample_age <= 500_000_000,
+    "fault_mask": fault_mask if online else 0,
+    "advice": FAULTS.get(faults[0], ("", ""))[1] if reasons else "",
+    "init_failed": (st or {}).get("can_init_failed", []),
+    "coop_text": "未知" if coop["kind"] == "unknown" else "已开启" if coop_enabled else "已关闭",
     "connected": connected,
     "stale": stale,
     "state_name": state_name,
@@ -482,32 +487,8 @@ def build_view_model(live, sys_info, brightness_pct=65, max_chart_pts=240):
   }
 
 
-def compute_layout(width, height):
-  """Large touch button rectangles for 6-inch 400 PPI Comma 3 OLED (2160x1080)."""
-  pad = 32
-  btn_y = 26
-  btn_h = 100
-  gap = 18
-  sleep_w = 200
-  dim_w = 260
-  page_w = 260
-  sleep_x = width - pad - sleep_w
-  dim_x = sleep_x - gap - dim_w
-  page_x = dim_x - gap - page_w
-  return {
-    "mode_btn": (514, btn_y, 280, btn_h),  # header MODE pill, between the STATE pill and the HW text
-    "driver_btn": (width - 484, 164, 296, 54),
-    # Card 3 (SYSTEM) footer: mutually exclusive nag switches (x3 = 20+600+20+816+20 = 1476)
-    "kill_nag_btn": (width - 660, 374, 300, 54),
-    "sl_nag_btn": (width - 344, 374, 300, 54),
-    "page_btn": (page_x, btn_y, page_w, btn_h),
-    "dim_btn": (dim_x, btn_y, dim_w, btn_h),
-    "sleep_btn": (sleep_x, btn_y, sleep_w, btn_h),
-  }
-
-
 def toggle_coop(data_dir, vm, log=print):
-  """MODE tap: persist the opposite of the effective desired mode for monitor_daemon.
+  """Cooperative steering switch: persist the opposite of the effective desired mode for monitor_daemon.
   Returns the new desired value, or None when the firmware is an M2a image."""
   if vm["coop_kind"] in ("locked", "unknown"):
     log(f"screen_ui: coop toggle ignored: {vm['coop_label']}")
@@ -522,7 +503,7 @@ def toggle_coop(data_dir, vm, log=print):
 
 
 def toggle_nag(data_dir, vm, target_mode, log=print):
-  """Card 3 nag tap: mutually exclusive. If the effective desired mode already equals target_mode write
+  """Reminder mode selection: mutually exclusive. If the effective desired mode already equals target_mode write
   'off', else write target_mode. Ignored when M2a-locked or unknown. Returns the new desired mode or None."""
   if vm["nag_kind"] == "unknown" or vm["nag_locked"]:
     log(f"screen_ui: nag toggle ignored: {vm['nag_kind']}")
@@ -535,22 +516,6 @@ def toggle_nag(data_dir, vm, target_mode, log=print):
   common.write_nag_control(data_dir, new, "screen_ui")
   log(f"screen_ui: nag desired -> {new}")
   return new
-
-
-def nag_button_state(vm, short, mode):
-  """Compute (label, color) for one Card 3 nag switch, keeping actual firmware state visible while pending."""
-  nag = vm["nag_view"]
-  if vm["nag_kind"] == "unknown":
-    return f"{short} --", C_DIM
-  if vm["nag_locked"]:
-    return nag.get("lock_label") or "M2A LOCK", C_DIM
-  if nag["pending"] and nag["desired"] == mode:
-    return f"{short} SYNC", C_AMBER
-  if nag["pending"] and nag["actual"] == mode and nag["desired"] == "off":
-    return f"{short} OFF…", C_AMBER
-  if nag["actual"] == mode:
-    return f"{short} ON", C_GREEN
-  return f"{short} OFF", C_BLUE
 
 
 def hit_rect(x, y, rect, pad=0):
@@ -573,304 +538,237 @@ def pixel_shift_offset(now_mono_s, period_s=60.0, radius_px=6):
 # ------------------------------------------------------------------ raylib renderer (Comma 3 OLED)
 
 
-class RaylibDashboard:
-  """Hardware-accelerated 2160x1080 automotive HUD for 6-inch 400 PPI Comma 3 OLED."""
+MINT = (102, 234, 201, 255)
+PANEL = (23, 30, 36, 255)
+LINE = (44, 53, 60, 255)
+INK = (10, 16, 19, 255)
+FAULTS = {
+  "RX_INVALID": ("车辆报文无效", "检查报文校验、计数器和车辆协议。"),
+  "RX_TIMEOUT": ("车辆信号超时", "检查线束连接和各路接收帧数是否持续增加。"),
+  "SPEED_MISMATCH": ("两路车速不一致", "检查驱动系统和车身稳定系统的车速信号。"),
+  "OEM_AP_FAULT": ("原车辅助驾驶异常", "请查看车辆仪表上的辅助驾驶警告。"),
+  "EPAS_FAULT": ("转向系统异常", "请查看车辆的转向助力警告。"),
+  "LIMITER_VIOLATION": ("转向超出限制", "请停车后核对转向记录和限制参数。"),
+  "RELAY_MALFUNCTION": ("继电器异常", "请停车后检查线束、继电器和接线方向。"),
+  "INVALID_CONFIG": ("配置无效", "请检查固件版本和配置。"),
+  "FWD_TX_FAILURE": ("CAN 转发失败", "停车后检查线束和丢帧记录。累计值不能确定首个故障。"),
+}
+MODES = {"off": "原车", "kill": "分级", "sl": "渐变", None: "未知"}
+PAGES = ("驾驶", "功能", "排错")
+NAV = ("drive", "settings", "diagnose")
+CONTROLS = ("mode_btn", "driver_btn", "off_btn", "kill_nag_btn", "sl_nag_btn")
 
+
+def compute_layout(width, height):
+  return {
+    **{key: (64 + i * 300, 32, 276, 118) for i, key in enumerate(NAV)},
+    "dim_btn": (width - 614, 32, 298, 118), "sleep_btn": (width - 288, 32, 224, 118),
+    "detail": (960, 250, 1136, 570),
+    "mode_btn": (1636, 254, 360, 136), "driver_btn": (1636, 514, 360, 136),
+    "off_btn": (1156, 814, 264, 132), "kill_nag_btn": (1444, 814, 264, 132),
+    "sl_nag_btn": (1732, 814, 264, 132), "page_btn": (1640, 222, 416, 114),
+  }
+
+
+def screen_action(page, layout, x, y):
+  keys = (("detail",), CONTROLS, ("page_btn",), ("page_btn",))[page]
+  return next((k for k in NAV + ("dim_btn", "sleep_btn") + keys if hit_rect(x, y, layout[k])), None)
+
+
+def status_copy(v):
+  state = v["state_name"]
+  if state == "STALE":
+    return "数据已过期", "正在等待新数据，暂不显示上次车速", C_AMBER
+  if state == "DISCONNECTED":
+    return "设备未连接", "请检查 C3 与控制器的连接", C_RED
+  if v["fault_mask"] or state == "FAULT_BYPASS":
+    title = "故障旁路" if state == "FAULT_BYPASS" else "检测到故障"
+    return title, "、".join(v["reasons"]) or "请查看故障码", C_RED
+  if v["harness"] == "NC":
+    return "等待接车", "未检测到车辆线束", C_MUTED
+  if v["init_failed"]:
+    return "总线未就绪", "初始化失败  " + " / ".join(v["init_failed"]), C_AMBER
+  return {
+    "BOOT_BYPASS": ("启动旁路", "正在等待车辆信号", C_AMBER),
+    "ARMING_WAIT": ("准备中", "正在确认车辆信号", C_AMBER),
+    "PASSTHROUGH": ("正常转发", "原车转向指令正在转发", MINT),
+    "COOP_ACTIVE": ("协同转向中", "请保持对车辆的控制", MINT),
+    "COOP_RETURNING": ("转向回交中", "正在恢复原车转向指令", C_AMBER),
+  }.get(state, ("状态未知", "请检查控制器数据", C_AMBER))
+
+
+class RaylibDashboard:
   def __init__(self, rl, width, height):
     self.rl = rl
-    self.w = width
-    self.h = height
     self.layout = compute_layout(width, height)
-    # High-DPI glyph atlases so large HUD numbers stay razor-sharp at 400 PPI
-    self.font_sans = self._load_font(FONT_CANDIDATES_SANS, 72)
-    self.font_bold = self._load_font(FONT_CANDIDATES_BOLD, 128)
-    self.font_mono = self._load_font(FONT_CANDIDATES_MONO, 72)
-    self._owned_fonts = [f for f in (self.font_sans, self.font_bold, self.font_mono) if f is not None]
-
-  def _load_font(self, candidates, size):
-    rl = self.rl
-    for p in candidates:
-      if os.path.isfile(p):
-        try:
-          f = rl.load_font_ex(p, size, None, 0)
-          bilinear = getattr(getattr(rl, "TextureFilter", rl), "TEXTURE_FILTER_BILINEAR", 1)
-          rl.set_texture_filter(f.texture, bilinear)
-          return f
-        except Exception:
-          pass
-    return None
+    points = sorted(set(range(32, 127)) | {ord(c) for c in Path(__file__).read_text(encoding="utf-8") if ord(c) > 126})
+    self.font = rl.load_font_ex(str(Path(__file__).with_name("Dashboard.ttf")), 90,
+                                rl.ffi.new("int[]", points), len(points))
+    rl.set_texture_filter(self.font.texture, 1)
+    self.ox = self.oy = 0
 
   def unload(self):
-    for f in self._owned_fonts:
-      try:
-        self.rl.unload_font(f)
-      except Exception:
-        pass
-    self._owned_fonts.clear()
+    self.rl.unload_font(self.font)
 
-  def _col(self, rgba):
-    return self.rl.Color(rgba[0], rgba[1], rgba[2], rgba[3])
+  def box(self, rect, color, radius=0.22):
+    x, y, w, h = rect
+    self.rl.draw_rectangle_rounded(self.rl.Rectangle(x + self.ox, y + self.oy, w, h),
+                                   radius, 10, self.rl.Color(*color))
 
-  def _text(self, text, x, y, size, color, font=None, spacing=1.0):
+  def line(self, x, y, x2, y2, color=LINE, width=2):
     rl = self.rl
-    col = self._col(color)
-    if font is not None:
-      rl.draw_text_ex(font, text, rl.Vector2(float(x), float(y)), float(size), float(spacing), col)
-    else:
-      rl.draw_text(text, int(x), int(y), int(size), col)
+    rl.draw_line_ex(rl.Vector2(x+self.ox, y+self.oy), rl.Vector2(x2+self.ox, y2+self.oy), width, rl.Color(*color))
 
-  def _card(self, x, y, w, h, fill=C_CARD, border=C_BORDER, radius=0.06):
+  def label(self, text, x, cy, size=54, color=C_TEXT, align=0, limit=2000):
     rl = self.rl
-    rect = rl.Rectangle(float(x), float(y), float(w), float(h))
-    rl.draw_rectangle_rounded(rect, radius, 8, self._col(fill))
-    rl.draw_rectangle_rounded_lines_ex(rect, radius, 8, 2.0, self._col(border))
+    text = str(text)
+    w = rl.measure_text_ex(self.font, text, size, 1).x
+    if w > limit:
+      size = int(size * limit / w)
+      w = rl.measure_text_ex(self.font, text, size, 1).x
+    pos = rl.Vector2(round(x + self.ox - align*w), round(cy + self.oy - size/2))
+    rl.draw_text_ex(self.font, text, pos, size, 1, rl.Color(*color))
 
-  def _pill(self, text, x, y, w, h, fg, bg, size=28):
-    rl = self.rl
-    rect = rl.Rectangle(float(x), float(y), float(w), float(h))
-    rl.draw_rectangle_rounded(rect, 0.35, 8, self._col(bg))
-    rl.draw_rectangle_rounded_lines_ex(rect, 0.35, 8, 2.0, self._col(fg))
-    if self.font_bold is not None:
-      m = rl.measure_text_ex(self.font_bold, text, float(size), 1.0)
-      tx = x + (w - m.x) * 0.5
-      ty = y + (h - m.y) * 0.5
-    else:
-      tx = x + 18
-      ty = y + (h - size) * 0.5
-    self._text(text, tx, ty, size, fg, self.font_bold)
+  def button(self, key, title, active=False, disabled=False, subtitle=None):
+    x, y, w, h = self.layout[key]
+    self.box((x, y, w, h), (LINE if disabled else MINT) if active else PANEL, 0.44)
+    color = C_MUTED if disabled else INK if active else C_TEXT
+    self.label(title, x+w/2, y+h/2 - (24 if subtitle else 0), 56, color, .5, w-32)
+    if subtitle:
+      self.label(subtitle, x+w/2, y+h/2+28, 39, color if active else C_MUTED, .5, w-32)
 
-  def _measure(self, text, size, font):
-    if font is not None:
-      return self.rl.measure_text_ex(font, text, float(size), 1.0).x
-    return len(text) * size * 0.6
+  def drive(self, v):
+    title, detail, color = status_copy(v)
+    self.line(890, 298, 890, 894)
+    self.label("当前车速", 448, 321, 54, C_MUTED, .5)
+    speed = str(round(abs(v["speed_kph"]))) if v["vehicle"] else "—"
+    self.label(speed, 448, 566, 396, C_TEXT if v["vehicle"] else C_DIM, .5, 770)
+    self.label("km/h", 448, 776, 62, C_MUTED, .5)
+    gear = v["gear"] if v["vehicle"] and v["gear"] in ("D","R","P","N") else "—"
+    brake = "    紧急制动" if v["aeb_active"] else "    制动中" if v["brake_on"] else ""
+    self.label("挡位  " + gear + (brake if v["vehicle"] else ""), 448, 902, 60,
+               C_RED if v["vehicle"] and v["aeb_active"] else C_TEXT, .5)
+    self.label("系统状态", 1030, 321, 54, C_MUTED)
+    self.label(title, 1020, 458, 124, color, limit=1020)
+    self.label(detail, 1030, 583, 57, C_TEXT, limit=1010)
+    self.label("查看排错  ›" if v["fault_mask"] else "查看详情  ›", 1030, 699, 51, MINT)
+    self.line(1030, 794, 2050, 794)
+    for i, (name, value) in enumerate((("协同转向", v["coop_text"]), ("握持提醒模式", MODES[v["nag_actual"]]))):
+      x = 1030+i*525
+      self.label(name, x, 864, 46, C_MUTED)
+      self.label(value, x, 946, 62)
 
-  def _text_centered(self, text, cx, y, size, color, font=None):
-    tw = self._measure(text, size, font)
-    self._text(text, cx - tw * 0.5, y, size, color, font)
+  def settings(self, v):
+    self.label("协同转向", 104, 290, 68)
+    self.label("COOP / PASS", 405, 295, 46, C_MUTED)
+    self.label("开启 COOP 后按条件介入转向，关闭后仅转发（PASS）", 104, 377, 47, C_MUTED)
+    self.label("驾驶员信息", 104, 550, 68)
+    self.label("DRIVER VIEW", 475, 555, 46, C_MUTED)
+    self.label("在排错页显示方向盘握持和提醒状态", 104, 637, 47, C_MUTED)
+    self.label("握持提醒模式", 104, 795, 68)
+    self.label("NAG", 542, 800, 46, C_MUTED)
+    self.label("分级和渐变会修改发送给车辆的握持信号", 104, 878, 46, C_MUTED)
+    self.line(104, 458, 2056, 458)
+    self.line(104, 718, 2056, 718)
+    for key, on, locked in (("mode_btn", v["coop_enabled"], v["coop_kind"] in ("locked","unknown")),
+                            ("driver_btn", v["driver_view"]["enabled"], False)):
+      x, y, w, h = self.layout[key]
+      unknown = key == "mode_btn" and v["coop_kind"] == "unknown"
+      self.box((x,y,w,h), PANEL, .5)
+      self.label("未知" if unknown else "开启" if on else "关闭", x+40, y+h/2, 52, C_MUTED if locked else C_TEXT)
+      self.box((x+185,y+28,143,80), C_DIM if locked or not on else MINT, 1)
+      self.rl.draw_circle(x+self.ox+(288 if on and not unknown else 225), y+self.oy+68, 31,
+                          self.rl.Color(*(INK if on and not locked else C_TEXT)))
+    if v["coop_kind"] == "pending":
+      self.label("等待开启" if v["coop_desired"] else "等待关闭", 1570, 322, 50, C_AMBER, 1)
+    elif v["coop_kind"] in ("unknown","locked"):
+      self.label("数据不可用" if v["coop_kind"] == "unknown" else "配置错误" if v["coop_label"] == "CFG ERROR" else "配置已锁定", 1570, 322, 50, C_AMBER, 1)
+    for key, mode, name in zip(CONTROLS[2:], ("off", "kill", "sl"), ("OFF", "KILL NAG", "SL NAG")):
+      self.button(key, MODES[mode], v["nag_actual"] == mode, v["nag_locked"] or v["nag_kind"] == "unknown", name)
+    msg = "选择原车 OFF 可关闭修改。"
+    if v["nag_pending"]:
+      msg = "当前 " + MODES[v["nag_actual"]] + "   等待切换到 " + MODES[v["nag_desired"]]
+    elif v["nag_locked"] or v["nag_kind"] == "unknown":
+      msg = "配置错误" if v["nag_view"]["lock_label"] == "CFG ERROR" else "提醒模式已锁定" if v["nag_locked"] else "提醒模式未知"
+    self.label(msg, 104, 997, 43, C_AMBER if v["nag_pending"] else C_MUTED)
 
-  def _draw_series_chart(self, x, y, w, h, title, traces, min_span, compact=False):
-    rl = self.rl
-    self._card(x, y, w, h, radius=0.04)
-    title_sz = 36 if compact else 38
-    leg_sz = 28 if compact else 34
-    leg_gap = 42 if compact else 62
-    dot_r = 8.0 if compact else 9.0
-    self._text(title, x + 26, y + 20, title_sz, C_TEXT, self.font_bold)
+  def diagnose(self, v, graph):
+    title, detail, color = status_copy(v)
+    code = f"   0x{v['fault_mask']:03X}" if v["fault_mask"] else ""
+    self.label((detail if code else title) + code, 104, 271, 66, color, limit=1450)
+    self.button("page_btn", "返回总线" if graph else "查看曲线")
+    if graph:
+      self.trends(v)
+      return
+    self.label(v["advice"] or detail, 104, 361, 47, C_TEXT, limit=1920)
+    self.box((82,433,1996,393), PANEL, .11)
+    cols = (150, 565, 855, 1130, 1405, 1675, 1975)
+    for j, name in enumerate(("总线","接收帧","转发帧","接收错误","发送错误","发送丢帧","总线状态")):
+      self.label(name, cols[j], 490, 44, C_MUTED, int(j>0))
+    for i, row in enumerate(v["buses"]):
+      y = 586+i*91
+      for j, value in enumerate(row):
+        warn = (j in (3,4,5) and value not in (0,"—")) or (j == 6 and value in ("告警","离线","被动"))
+        self.label(value, cols[j], y, 49, C_AMBER if warn else C_TEXT, int(j>0), 240)
+    relay = "分离" if v["relay_text"] == "SPLIT" else "旁路"
+    harness = {"NC":"未连接","FLIPPED":"反向","NORMAL":"正向"}.get(v["harness"],"未知")
+    self.label(f"线束  {harness}      继电器指令  {relay}      运行  {v['uptime_text']}" if v["online"] else "控制器数据不可用",
+               104, 898, 46, limit=1270)
+    self.label(v["fw_ver"].removeprefix("fsd-hybrid-"), 2056, 898, 48, C_MUTED, 1, 510)
+    self.label(f"地址  {v['ip']}      剩余空间  {v['disk_text']}      {v['power_short']}",104,987,43,C_MUTED,limit=1310)
+    d = v["driver_view"]
+    if d["enabled"] and v["online"]:
+      req = {0:"无需提醒",1:"已握持",2:"未握持",3:"视觉提醒",4:"声音提醒",5:"声音提醒",6:"减速",7:"已退出",8:"已暂停"}
+      self.label("握持等级 " + str(d.get("hands") if d.get("hands") is not None else "—") + "    " +
+                 req.get(d.get("request"), "提醒未知"),2056,987,43,C_TEXT,1,580)
 
-    # Legend right-aligned on the header row so the full chart height goes to the curves
-    lx = x + w - 26
-    ly = y + (24 if compact else 22)
-    for item in reversed(traces):
-      name, vals, color = item[0], item[1], item[2]
-      cur = item[3] if len(item) > 3 else (vals[-1] if vals else 0.0)
-      lbl = f"{name} {cur:+.1f}" if not compact else f"{name}{cur:+.1f}"
-      tw = self._measure(lbl, leg_sz, self.font_mono)
-      lx -= tw + leg_gap
-      rl.draw_circle(int(lx + dot_r + 2), int(ly + leg_sz * 0.52), dot_r, self._col(color))
-      self._text(lbl, lx + dot_r * 2 + 8, ly, leg_sz, color, self.font_mono)
-
-    y_lbl_sz = 28 if compact else 32
-    px, py = x + (112 if compact else 128), y + 78
-    pw, ph = w - (136 if compact else 160), h - 106
-
-    all_vals = [v for item in traces for v in item[1]]
-    if all_vals:
-      lo, hi = min(all_vals), max(all_vals)
-    else:
-      lo, hi = -min_span * 0.5, min_span * 0.5
-    if hi - lo < min_span:
-      mid = (lo + hi) * 0.5
-      lo, hi = mid - min_span * 0.5, mid + min_span * 0.5
-    pad_v = (hi - lo) * 0.1
-    lo -= pad_v
-    hi += pad_v
-    span = max(1e-6, hi - lo)
-
-    # Horizontal grid + large Y-axis labels
-    for i in range(5):
-      gy = py + ph * (i / 4.0)
-      val = hi - span * (i / 4.0)
-      rl.draw_line_ex(rl.Vector2(float(px), gy), rl.Vector2(float(px + pw), gy), 1.5, self._col(C_GRID))
-      self._text(f"{val:5.1f}", x + 14, gy - y_lbl_sz * 0.52, y_lbl_sz, C_MUTED, self.font_mono)
-
-    if lo < 0.0 < hi:
-      zy = py + ph * (hi / span)
-      rl.draw_line_ex(rl.Vector2(float(px), zy), rl.Vector2(float(px + pw), zy), 2.5, self._col(C_BORDER))
-
-    # Thick polylines (stride to <= 120/160 points for crispness & low CPU)
-    max_pts = 110 if compact else 160
-    line_w = 4.5 if compact else 5.0
-    for item in traces:
-      vals, color = item[1], item[2]
-      n = len(vals)
-      if n < 2:
-        continue
-      stride = max(1, n // max_pts)
-      pts = vals[::stride]
-      if pts[-1] != vals[-1]:
-        pts = list(pts) + [vals[-1]]
-      m = len(pts)
-      col = self._col(color)
-      step_x = pw / float(m - 1)
-      prev_x = float(px)
-      prev_y = float(py + ph * ((hi - pts[0]) / span))
-      for idx in range(1, m):
-        nx = float(px + idx * step_x)
-        ny = float(py + ph * ((hi - pts[idx]) / span))
-        rl.draw_line_ex(rl.Vector2(prev_x, prev_y), rl.Vector2(nx, ny), line_w, col)
-        prev_x, prev_y = nx, ny
+  def trends(self, v):
+    if not v["vehicle"]:
+      self.label("等待车辆数据", 1080, 640, 76, C_MUTED, .5)
+      return
+    for i, traces in enumerate(((("原车转角","fsd_deg"), ("输出转角","out_deg"), ("实际转角","meas_deg")),
+                                (("车速","speed_kph"), ("设定车速","set_kph")))):
+      top = 418+i*322
+      values = [p for _, key in traces for p in v["series"][key]]
+      lo, hi = min(values), max(values)
+      for j, (name,key) in enumerate(traces):
+        data = v["series"][key]
+        color = (MINT,C_AMBER,C_BLUE)[j]
+        unit = "°" if i == 0 else " km/h"
+        self.label(f"{name}  {data[-1]:.1f}{unit}",110+j*650,top,50,color)
+        def point(k):
+          return 112+k*1930/max(1,len(data)-1), top+235-(data[k]-lo)*158/max(1,hi-lo)
+        for k in range(1,len(data)):
+          self.line(*point(k-1),*point(k),color,5)
+      self.line(110,top+239,2050,top+239)
+    self.label("最近采样    从左到右", 110, 1024, 39, C_MUTED)
 
   def render_sleeping(self):
-    rl = self.rl
-    rl.begin_drawing()
-    rl.clear_background(self._col((0, 0, 0, 255)))
-    rl.end_drawing()
+    self.rl.begin_drawing()
+    self.rl.clear_background(self.rl.Color(0,0,0,255))
+    self.rl.end_drawing()
 
-  def render(self, vm, shift_xy=(0, 0), tick=0, page=0):
-    rl = self.rl
-    ox, oy = shift_xy
-    w = self.w
-
-    rl.begin_drawing()
-    rl.clear_background(self._col(C_BG))
-
-    # ---- Top Header Bar (y=16..136, h=120)
-    self._card(20 + ox, 16 + oy, w - 40, 120, fill=C_CARD_ALT, radius=0.14)
-    self._pill(vm["state_label"], 36 + ox, 26 + oy, 460, 100, vm["state_fg"], vm["state_bg"], size=46)
-    mx, my, mw, mh = self.layout["mode_btn"]
-    self._pill(vm["coop_label"], mx + ox, my + oy, mw, mh, vm["coop_color"], C_CARD, size=40)
-    self._text(f"{vm['hw_name']}  |  {vm['relay_text']}", 820 + ox, 54 + oy, 40, vm["relay_color"], self.font_bold)
-
-    px, py, pw, ph = self.layout["page_btn"]
-    dx, dy, dw, dh = self.layout["dim_btn"]
-    sx, sy, sw, sh = self.layout["sleep_btn"]
-    page_lbl = ("BOTH", "STEER", "SPEED")[page % 3]
-    self._pill(page_lbl, px + ox, py + oy, pw, ph, C_BLUE, C_CARD, size=38)
-    self._pill(f"DIM {vm['brightness_pct']}%", dx + ox, dy + oy, dw, dh, C_TEXT, C_CARD, size=38)
-    self._pill("SLEEP", sx + ox, sy + oy, sw, sh, C_AMBER, C_CARD, size=38)
-
-    # ---- Row 1: 3 Big-Font KPI Cards (y=154..438, h=284)
-    ry, rh = 154 + oy, 284
-    gap = 20
-
-    # Card 1: SPEED (w=600)
-    x1, w1 = 20 + ox, 600
-    self._card(x1, ry, w1, rh, radius=0.06)
-    self._text("SPEED", x1 + 28, ry + 18, 34, C_MUTED, self.font_bold)
-    spd_str = f"{vm['speed_kph']:.0f}" if vm["speed_kph"] >= 10.0 else f"{vm['speed_kph']:.1f}"
-    self._text(spd_str, x1 + 28, ry + 58, 128, C_TEXT, self.font_bold)
-    self._text(f"SET {vm['set_speed_kph']:.0f}", x1 + 332, ry + 72, 38, C_PURPLE, self.font_mono)
-    self._text("km/h", x1 + 332, ry + 128, 42, C_MUTED, self.font_sans)
-    self._pill(f"GEAR {vm['gear']}", x1 + 26, ry + 202, 250, 64, C_BLUE, C_CARD_ALT, size=36)
-    if vm["brake_on"]:
-      self._pill("BRAKE ON", x1 + 292, ry + 202, 282, 64, C_RED, C_DARK_RED, size=36)
+  def render(self, vm, shift_xy=(0,0), tick=0, page=0):
+    self.ox, self.oy = shift_xy
+    self.rl.begin_drawing()
+    self.rl.clear_background(self.rl.Color(*C_BG))
+    for i, key in enumerate(NAV):
+      self.button(key, PAGES[i], min(page,2) == i)
+    if vm["fault_mask"] or vm["state_name"] in ("FAULT_BYPASS","DISCONNECTED","STALE"):
+      self.rl.draw_circle(914+self.ox,54+self.oy,15,self.rl.Color(*C_RED))
+    if vm["video_text"].startswith("REC"):
+      self.label("录像中", 1050, 91, 43, C_MUTED)
+    self.label(vm["clock"][:5], 1454, 91, 59, C_TEXT, 1)
+    self.button("dim_btn", f"亮度 {vm['brightness_pct']}%")
+    self.button("sleep_btn", "息屏")
+    self.line(64,181,2096,181)
+    if page == 0:
+      self.drive(vm)
+    elif page == 1:
+      self.settings(vm)
     else:
-      self._pill("BRAKE OK", x1 + 292, ry + 202, 282, 64, C_GREEN, C_DARK_GREEN, size=36)
-
-    # Card 2: STEERING 0x488 (w=816)
-    x2, w2 = x1 + w1 + gap, 816
-    self._card(x2, ry, w2, rh, radius=0.06)
-    self._text("STEERING 0x488 (deg / Nm)", x2 + 28, ry + 18, 34, C_MUTED, self.font_bold)
-    if vm["modified_488"]:
-      self._pill("MOD", x2 + w2 - 148, ry + 14, 122, 48, C_GREEN, C_DARK_GREEN, size=30)
-
-    self._text("FSD", x2 + 28, ry + 84, 34, C_MUTED, self.font_bold)
-    self._text(f"{vm['fsd_deg']:+6.1f}", x2 + 122, ry + 66, 66, C_BLUE, self.font_mono)
-    self._text("OUT", x2 + 422, ry + 84, 34, C_MUTED, self.font_bold)
-    self._text(f"{vm['out_deg']:+6.1f}", x2 + 520, ry + 66, 66, C_GREEN, self.font_mono)
-
-    trq_col = C_AMBER if abs(vm["torque_nm"]) >= 0.4 else C_TEXT
-    self._text("TRQ", x2 + 28, ry + 168, 34, C_MUTED, self.font_bold)
-    self._text(f"{vm['torque_nm']:+5.2f}", x2 + 122, ry + 150, 66, trq_col, self.font_mono)
-    self._text("MEAS", x2 + 422, ry + 168, 32, C_MUTED, self.font_bold)
-    self._text(f"{vm['meas_deg']:+6.1f}", x2 + 536, ry + 154, 60, C_TEXT, self.font_mono)
-
-    self._text(vm["steering_line"], x2 + 28, ry + 234, 24, C_MUTED, self.font_mono)
-
-    # Card 3: SYSTEM (w=664)
-    x3 = x2 + w2 + gap
-    w3 = (w - 20 + ox) - x3
-    self._card(x3, ry, w3, rh, radius=0.06)
-    self._text("SYSTEM", x3 + 28, ry + 18, 34, C_MUTED, self.font_bold)
-    driver = vm["driver_view"]
-    bx, by, bw, bh = self.layout["driver_btn"]
-    self._pill("VIEW ON" if driver["enabled"] else "VIEW OFF", bx + ox, by + oy, bw, bh,
-               C_BLUE if driver["enabled"] else C_MUTED, C_CARD_ALT, size=32)
-    if vm["aeb_active"]:
-      self._pill("AEB!", x3 + w3 - 150, ry + 14, 124, 48, C_RED, C_DARK_RED, size=32)
-
-    ap_short = vm["ap_state"].replace("ACTIVE_", "")
-    ap_col = C_GREEN if "ACTIVE" in vm["ap_state"] else C_TEXT
-    self._text("AP", x3 + 28, ry + 68, 32, C_MUTED, self.font_bold)
-    self._text(ap_short[:13], x3 + 210, ry + 62, 40, ap_col, self.font_mono)
-
-    self._text("FAULT", x3 + 28, ry + 118, 32, C_MUTED, self.font_bold)
-    self._text(vm["faults_text"][:13], x3 + 210, ry + 112, 40, vm["faults_color"], self.font_mono)
-
-    self._text("CAN RX", x3 + 28, ry + 168, 32, C_MUTED, self.font_bold)
-    self._text(f"{vm['can_rx_total']}  ({vm['harness']})", x3 + 210, ry + 162, 40, C_TEXT, self.font_mono)
-
-    # Card 3 footer: mutually exclusive Tesla nag switches
-    kx, kyy, kw, kh = self.layout["kill_nag_btn"]
-    sxx, syy, sw2, sh2 = self.layout["sl_nag_btn"]
-    k_lbl, k_col = nag_button_state(vm, "KILL", "kill")
-    s_lbl, s_col = nag_button_state(vm, "SL", "sl")
-    self._pill(k_lbl, kx + ox, kyy + oy, kw, kh, k_col, C_CARD_ALT, size=30)
-    self._pill(s_lbl, sxx + ox, syy + oy, sw2, sh2, s_col, C_CARD_ALT, size=30)
-
-    # ---- Row 2: Dual Side-by-Side (default) or Full-Width Live Curve Charts (y=456..966, h=510)
-    s = vm["series"]
-    steer_traces = [
-      ("FSD", s["fsd_deg"], C_BLUE, vm["fsd_deg"]),
-      ("OUT", s["out_deg"], C_GREEN, vm["out_deg"]),
-      ("MEAS", s["meas_deg"], C_MUTED, vm["meas_deg"]),
-      ("TRQ", [v * 10.0 for v in s["torque_nm"]], C_AMBER, vm["torque_nm"]),
-    ]
-    speed_traces = [
-      ("SPD", s["speed_kph"], C_BLUE, vm["speed_kph"]),
-      ("SET", s["set_kph"], C_PURPLE, vm["set_speed_kph"]),
-      ("A+", [v * 10.0 for v in s["accel_max"]], C_GREEN, vm["accel_max"]),
-      ("A-", [v * 10.0 for v in s["accel_min"]], C_RED, vm["accel_min"]),
-    ]
-    mode = page % 3
-    if mode == 0:
-      cw = (w - 40 - gap) // 2
-      self._draw_series_chart(20 + ox, 456 + oy, cw, 510, "STEER", steer_traces, min_span=10.0, compact=True)
-      self._draw_series_chart(20 + cw + gap + ox, 456 + oy, w - 40 - cw - gap, 510,
-                              "SPEED", speed_traces, min_span=20.0, compact=True)
-    elif mode == 1:
-      self._draw_series_chart(20 + ox, 456 + oy, w - 40, 510,
-                              "STEERING ANGLE & TORQUE (24s)", steer_traces, min_span=10.0, compact=False)
-    else:
-      self._draw_series_chart(20 + ox, 456 + oy, w - 40, 510,
-                              "LONGITUDINAL SPEED & ACCEL (24s)", speed_traces, min_span=20.0, compact=False)
-
-    # ---- Bottom Status Bar (y=982..1066, h=84)
-    by = 982 + oy
-    self._card(20 + ox, by, w - 40, 84, fill=C_CARD_ALT, radius=0.18)
-    hb_col = C_GREEN if (vm["connected"] and not vm["stale"] and (tick % 2 == 0)) else (
-      C_DARK_GREEN if (vm["connected"] and not vm["stale"]) else C_RED
-    )
-    rl.draw_circle(int(58 + ox), int(by + 42), 13.0, self._col(hb_col))
-    left_txt = f"IP {vm['ip']}  |  Web :8088  |  {vm['power_short']}  |  Disk {vm['disk_text']}"
-
-    right_txt = f"UP {vm['uptime_text']}  |  {vm['video_text'][:16]}  |  {vm['clock']}"
-    size = 34
-    if driver["enabled"]:
-      hands = driver["hands"] if driver["hands"] is not None else "--"
-      req = driver["request"] if driver["request"] is not None else "--"
-      seen = driver["bus1_3fd_recent"]
-      rx = "--" if seen is None else "RX" if seen else "STALE"
-      exit_event = driver["last_exit"]
-      reason = f"{exit_event['reason']} {exit_event['age_s']}s ago" if exit_event else "--"
-      left_txt = f"HANDS {hands}   DAS {req} {driver['request_name']}   DMS UNKNOWN   3FD {rx}"
-      right_txt = f"LAST COOP EXIT   {reason}"
-      size = 30
-    self._text(left_txt, 92 + ox, by + 24, size, C_TEXT, self.font_mono)
-    rw = self._measure(right_txt, size, self.font_mono)
-    self._text(right_txt, (w - 46 - rw) + ox, by + 24, size, C_MUTED, self.font_mono)
-
-    rl.end_drawing()
+      self.diagnose(vm, page == 3)
+    self.rl.end_drawing()
 
 
 # ------------------------------------------------------------------ main loop
@@ -947,39 +845,34 @@ def run_screen_ui(data_dir, drm_sock=DRM_SOCK_PATH, drm_device=DRM_DEVICE_PATH, 
           pct = power.wake()
           rl.set_target_fps(max(2, int(fps)))
           log(f"screen_ui: woke OLED ({pct}%) at ({tx:.0f},{ty:.0f})")
-        elif hit_rect(tx, ty, dash.layout["mode_btn"], pad=8):
-          try:
-            toggle_coop(data_dir, build_view_model(live, sys_info), log)
-          except OSError as e:
-            log(f"screen_ui: coop toggle failed: {e}")
-        elif hit_rect(tx, ty, dash.layout["driver_btn"]):
-          try:
-            common.atomic_write_json(Path(data_dir) / common.DRIVER_VIEW_FILE, not common.driver_view_enabled(data_dir))
-          except OSError as e:
-            log(f"screen_ui: driver view preference failed: {e}")
-        elif hit_rect(tx, ty, dash.layout["kill_nag_btn"], pad=6):
-          try:
-            toggle_nag(data_dir, build_view_model(live, sys_info), "kill", log)
-          except OSError as e:
-            log(f"screen_ui: nag toggle failed: {e}")
-        elif hit_rect(tx, ty, dash.layout["sl_nag_btn"], pad=6):
-          try:
-            toggle_nag(data_dir, build_view_model(live, sys_info), "sl", log)
-          except OSError as e:
-            log(f"screen_ui: nag toggle failed: {e}")
-        elif hit_rect(tx, ty, dash.layout["page_btn"], pad=16):
-          page = (page + 1) % 3
-          mode_name = ("BOTH", "STEER", "SPEED")[page]
-          log(f"screen_ui: chart -> {mode_name} at ({tx:.0f},{ty:.0f})")
-        elif hit_rect(tx, ty, dash.layout["dim_btn"], pad=16):
-          pct = power.cycle_dim()
-          log(f"screen_ui: brightness -> {pct}% at ({tx:.0f},{ty:.0f})")
-        elif hit_rect(tx, ty, dash.layout["sleep_btn"], pad=16):
-          power.sleep()
-          rl.set_target_fps(4)
-          log(f"screen_ui: OLED sleep (tap to wake) at ({tx:.0f},{ty:.0f})")
         else:
-          log(f"screen_ui: tap ({tx:.0f},{ty:.0f})")
+          ox, oy = pixel_shift_offset(now)
+          action = screen_action(page, dash.layout, tx-ox, ty-oy)
+          if action in NAV:
+            page = NAV.index(action)
+          elif action == "detail":
+            page = 2
+          elif action == "page_btn":
+            page = 3 if page == 2 else 2
+          elif action == "dim_btn":
+            power.cycle_dim()
+          elif action == "sleep_btn":
+            power.sleep()
+            rl.set_target_fps(4)
+          elif action in CONTROLS:
+            vm = build_view_model(load_live_snapshot(data_dir), sys_info)
+            try:
+              if action == "mode_btn":
+                toggle_coop(data_dir, vm, log)
+              elif action == "driver_btn":
+                common.atomic_write_json(Path(data_dir) / common.DRIVER_VIEW_FILE, not common.driver_view_enabled(data_dir))
+              else:
+                target = {"off_btn": "off", "kill_nag_btn": "kill", "sl_nag_btn": "sl"}[action]
+                if target != vm["nag_mode"]:
+                  toggle_nag(data_dir, vm, target, log)
+              last_live_t = 0
+            except OSError as e:
+              log(f"screen_ui: setting failed: {e}")
 
       if power.sleeping:
         dash.render_sleeping()

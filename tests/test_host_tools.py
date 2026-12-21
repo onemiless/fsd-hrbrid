@@ -1353,6 +1353,18 @@ class TestCodexRegressions(unittest.TestCase):
 
 
 class TestScreenUi(unittest.TestCase):
+  def test_dashboard_fault_and_stale_data(self):
+    live = dict(connected=True, status=dict(state=5, fault_mask=256, harness_status=2, flags=0),
+                telemetry=[dict(v_ego_mps=15)], can_health=[None, None, dict(receive_error_cnt=103,
+                transmit_error_cnt=8, total_tx_lost_cnt=1, error_warning=1)])
+    vm = su.build_view_model(live, {})
+    self.assertEqual(su.status_copy(vm)[:2], ("故障旁路", "CAN 转发失败"))
+    self.assertEqual(vm["buses"][2][3:], (103, 8, 1, "告警"))
+    stale = su.build_view_model(dict(live, stale=True), {})
+    self.assertFalse(stale["vehicle"])
+    self.assertEqual(stale["buses"][2][3:], ("—",)*4)
+    self.assertEqual(su.status_copy(stale)[0], "数据已过期")
+
   def test_acquire_drm_fd_over_unix_socket(self):
     import array as _arr
     with tempfile.TemporaryDirectory() as td:
@@ -2068,12 +2080,13 @@ class TestCoopToggle(unittest.TestCase):
 
   def test_screen_mode_button_and_toggle(self):
     layout = su.compute_layout(2160, 1080)
-    self.assertEqual(layout["mode_btn"], (514, 26, 280, 100))
-    mx, my, mw, mh = layout["mode_btn"]
-    self.assertTrue(su.hit_rect(mx + 5, my + 5, layout["mode_btn"], pad=8))
-    self.assertFalse(su.hit_rect(mx + 5, my + 5, layout["page_btn"], pad=16))
-    self.assertFalse(su.hit_rect(layout["page_btn"][0] + 5, my + 5, layout["mode_btn"], pad=8))
-    self.assertFalse(su.hit_rect(496 - 16, my + 5, layout["mode_btn"], pad=8))  # STATE pill ends at x=496
+    for page, keys in enumerate((("detail",), su.CONTROLS, ("page_btn",))):
+      for key in su.NAV + keys + ("dim_btn", "sleep_btn"):
+        x, y, w, h = layout[key]
+        self.assertEqual(su.screen_action(page, layout, x+w/2, y+h/2), key)
+        if key in su.CONTROLS:
+          for other in (0, 2, 3):
+            self.assertNotIn(su.screen_action(other, layout, x+w/2, y+h/2), su.CONTROLS)
 
     live = {"connected": True, "status": {"flags": 8}, "info": {"fw_version": "fsd-hybrid-m3"},
             "coop_control": {"desired": None}}
@@ -2115,8 +2128,6 @@ class TestCoopToggle(unittest.TestCase):
     self.assertEqual((v["hands"], v["request"], v["bus1_3fd_recent"]), (None, None, False))
     self.assertFalse(self.cfg_writes(p))
     self.assertIsNone(common.read_coop_control(self.dir))
-    self.assertFalse(su.hit_rect(1600, 185, su.compute_layout(2160, 1080)["mode_btn"], pad=8))
-    self.assertTrue(su.hit_rect(1800, 185, su.compute_layout(2160, 1080)["driver_btn"]))
     d.disconnect()
     self.assertEqual(d.live.driver_seen, {})
     self.assertIsNone(d.live.last_coop_exit)
@@ -2332,17 +2343,8 @@ class TestCoopToggle(unittest.TestCase):
 
   def test_screen_nag_layout_and_toggle(self):
     layout = su.compute_layout(2160, 1080)
-    self.assertEqual(layout["kill_nag_btn"], (1500, 374, 300, 54))
-    self.assertEqual(layout["sl_nag_btn"], (1816, 374, 300, 54))
-    # non-overlapping with each other and with driver / mode buttons
-    kx, ky = 1500 + 150, 374 + 27
-    self.assertTrue(su.hit_rect(kx, ky, layout["kill_nag_btn"], pad=6))
-    self.assertFalse(su.hit_rect(kx, ky, layout["sl_nag_btn"], pad=6))
-    self.assertFalse(su.hit_rect(kx, ky, layout["driver_btn"]))
-    self.assertFalse(su.hit_rect(kx, ky, layout["mode_btn"], pad=8))
-    sx = 1816 + 150
-    self.assertTrue(su.hit_rect(sx, ky, layout["sl_nag_btn"], pad=6))
-    self.assertFalse(su.hit_rect(sx, ky, layout["kill_nag_btn"], pad=6))
+    self.assertGreaterEqual(layout["kill_nag_btn"][3], 110)
+    self.assertGreaterEqual(layout["sl_nag_btn"][3], 110)
 
     live = {"connected": True, "status": {"flags": 0}, "info": {"fw_version": "fsd-hybrid-m3"},
             "nag_control": {"desired": None}}
@@ -2359,17 +2361,13 @@ class TestCoopToggle(unittest.TestCase):
     locked = su.build_view_model(dict(live, info={"fw_version": "fsd-hybrid-m2a"}), {})
     self.assertIsNone(su.toggle_nag(self.dir, locked, "kill", logs.append))
     self.assertEqual(common.read_nag_control(self.dir)["desired_nag"], "off")   # unchanged
-    self.assertEqual(su.nag_button_state(locked, "KILL", "kill")[0], "M2A LOCK")
+    self.assertEqual(locked["nag_view"]["lock_label"], "M2A LOCK")
     cfg_err_vm = su.build_view_model(dict(live, nag_control={"desired": "kill", "last_gate": 3}), {})
-    self.assertEqual(su.nag_button_state(cfg_err_vm, "KILL", "kill")[0], "CFG ERROR")
-    # Pending OFF while kill is active in firmware: KILL shows KILL OFF…, SL shows SL OFF
-    pend_off_vm = su.build_view_model(dict(live, status={"flags": 1 << 8}, nag_control={"desired": "off"}), {})
-    self.assertEqual(su.nag_button_state(pend_off_vm, "KILL", "kill")[0], "KILL OFF…")
-    self.assertEqual(su.nag_button_state(pend_off_vm, "SL", "sl")[0], "SL OFF")
-    # Pending cross-switch kill -> sl: KILL still shows KILL ON, SL shows SL SYNC
-    pend_sw_vm = su.build_view_model(dict(live, status={"flags": 1 << 8}, nag_control={"desired": "sl"}), {})
-    self.assertEqual(su.nag_button_state(pend_sw_vm, "KILL", "kill")[0], "KILL ON")
-    self.assertEqual(su.nag_button_state(pend_sw_vm, "SL", "sl")[0], "SL SYNC")
+    self.assertEqual(cfg_err_vm["nag_view"]["lock_label"], "CFG ERROR")
+    for target in ("off", "sl"):
+      pending = su.build_view_model(dict(live, status={"flags": 1 << 8}, nag_control={"desired": target}), {})
+      self.assertTrue(pending["nag_pending"])
+      self.assertEqual((pending["nag_actual"], pending["nag_desired"]), ("kill", target))
 
 
 if __name__ == "__main__":
