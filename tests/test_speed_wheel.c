@@ -36,13 +36,16 @@ int main(void) {
   ASSERT_TRUE(sample(&w, other, 500100, 35));
   ASSERT_EQ(out.addr, 0x3C2U);
   ASSERT_EQ(out.bus, 1U);
-  ASSERT_EQ(out.data[3], 0x01U);
-  out.data[3] = idle.data[3];
+  ASSERT_EQ(out.data[1], 0x59U);
+  out.data[1] = idle.data[1];
   ASSERT_EQ(memcmp(idle.data, out.data, 8), 0);
   ASSERT_TRUE(!sample(&w, other, 1000100, 35));
-  ctx.last_di_state.digital_speed_half = 62;
-  ASSERT_TRUE(sample(&w, idle, 1000200, 35));
-  ASSERT_TRUE(!sample(&w, idle, 2200200, 35));
+  ctx.last_di_state.digital_speed_half = 70;
+  ASSERT_TRUE(!sample(&w, idle, 1000200, 35));
+  ASSERT_TRUE(!w.blocked && !w.pending);
+  ASSERT_TRUE(!sample(&w, idle, 1000300, 40));
+  ASSERT_TRUE(sample(&w, idle, 1500300, 40));
+  ASSERT_TRUE(!sample(&w, idle, 2700300, 40));
   ASSERT_TRUE(w.blocked);
   ASSERT_TRUE(!sample(&w, idle, 5000000, 35));
   ctx.last_di_state.cruise_state = 0;
@@ -54,7 +57,8 @@ int main(void) {
   ctx.last_di_state.cruise_state = 2;
   ASSERT_TRUE(!sample(&w, idle, 5200000, 25));
   ASSERT_TRUE(sample(&w, other, 5700000, 25));
-  ASSERT_EQ(out.data[3], 0x3FU);
+  ASSERT_EQ(out.data[1], 0x56U);
+  ASSERT_EQ(out.data[3], 0U);
   ctx.last_di_state.digital_speed_half = 64;
   ASSERT_TRUE(!sample(&w, idle, 6300000, 25));
   ASSERT_TRUE(w.blocked);
@@ -72,7 +76,28 @@ int main(void) {
   ASSERT_TRUE(!sample(&w, idle, 0, 35));
   other.ts_us = 500000;
   ASSERT_TRUE(!fsd_speed_wheel(&w, &ctx, &other, 35, &out));
+  ctx.last_di_state.digital_speed_half = 60;
   const FsdHybridContext good = ctx;
+  // Exercise both directions from a non-aligned setting and require each readback.
+  for (int sign = -1; sign <= 1; sign += 2) {
+    ctx = good;
+    w = (FsdSpeedWheel){0};
+    int current = 80 - 14 * sign;
+    ctx.last_di_state.digital_speed_half = (uint16_t)(current * 2);
+    ASSERT_TRUE(!sample(&w, idle, 0U, 80));
+    for (unsigned i = 1; i <= 6; ++i) {
+      ASSERT_TRUE(sample(&w, idle, i * 500000U, 80));
+      const int amount = (i <= 2U) ? 5 : 1;
+      ASSERT_EQ(out.data[1], amount == 5 ? (sign > 0 ? 0x59U : 0x56U) : 0x55U);
+      ASSERT_EQ(out.data[3], amount == 5 ? 0U : (sign > 0 ? 1U : 63U));
+      current += sign * amount;
+      ctx.last_di_state.digital_speed_half = (uint16_t)(current * 2);
+    }
+    ASSERT_EQ(current, 80);
+    ASSERT_TRUE(!sample(&w, idle, 3500000U, 80));
+    ASSERT_TRUE(!w.blocked && !w.pending);
+  }
+  ctx = good;
   for (unsigned i = 0; i < 10; ++i) {
     ctx = good;
     w = (FsdSpeedWheel){0};
