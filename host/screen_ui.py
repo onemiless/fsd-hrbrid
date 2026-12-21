@@ -688,7 +688,7 @@ class RaylibDashboard:
   def settings(self, v):
     rows = (("协同转向", "COOP / PASS", 405, "开启 COOP 后按条件介入转向，关闭后仅转发（PASS）"),
             ("驾驶员信息", "DRIVER VIEW", 475, "在排错页显示方向盘握持和提醒状态"),
-            ("继电器接入", "ARM WHILE AP", 475, "开启后辅助驾驶运行中就接入（检测用）"),
+            ("继电器接入", "ARM WHILE AP", 475, "开启后辅助驾驶运行中接入，保持到关闭（测）"),
             ("握持提醒模式", "NAG", 542, "分级和渐变会修改发送给车辆的握持信号"))
     for i, (title, tag, tag_x, desc) in enumerate(rows):
       top = 196 + i * SETTING_ROW_PITCH
@@ -712,8 +712,9 @@ class RaylibDashboard:
       if kind == "pending":
         self.label("等待开启" if desired else "等待关闭", 1570, y+h/2, 50, C_AMBER, 1)
       elif locked:
-        self.label("数据不可用" if unknown else "配置错误" if lock_label == "CFG ERROR" else "配置已锁定",
-                   1570, y+h/2, 50, C_AMBER, 1)
+        lock_msg = ("数据不可用" if unknown else "需新版本" if lock_label == "FW OLD"
+                    else "配置错误" if lock_label == "CFG ERROR" else "配置已锁定")
+        self.label(lock_msg, 1570, y+h/2, 50, C_AMBER, 1)
     for key, mode, name in zip(CONTROLS[3:], ("off", "kill", "sl"), ("OFF", "KILL NAG", "SL NAG")):
       self.button(key, MODES[mode], v["nag_actual"] == mode, v["nag_locked"] or v["nag_kind"] == "unknown", name)
     msg = "选择原车 OFF 可关闭修改。"

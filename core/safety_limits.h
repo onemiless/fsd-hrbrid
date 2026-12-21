@@ -46,6 +46,7 @@ typedef struct {
   bool checksum_ok;
   bool qf_ok;
   bool lagging;
+  bool resync_counter;     /* True after bad checksum: accept next valid counter without double-charging */
   uint8_t last_counter;
   uint8_t wrong_counters;
   uint32_t last_ts_us;
@@ -154,11 +155,14 @@ static inline bool fsd_safety_rx_check(FsdSafetyMonitor *mon, const FsdCanPacket
     /*
      * Reject this sample only. last_ts_us stays put so sustained corruption still times out,
      * and wrong_counters escalates to a hard fault after FSD_MAX_WRONG_COUNTERS bad frames.
-     * A corrupt frame's counter is untrusted; a QF-invalid frame keeps counter continuity.
+     * A corrupt frame's counter is untrusted (resync on next valid frame without charging twice);
+     * a checksum-valid QF-invalid frame keeps counter continuity directly.
      */
     slot->checksum_ok = csum_ok;
     slot->qf_ok = qf_ok;
-    if (csum_ok && slot->seen) {
+    if (!csum_ok) {
+      slot->resync_counter = true;
+    } else if (slot->seen) {
       slot->last_counter = cnt;
     }
     if (slot->wrong_counters < FSD_MAX_WRONG_COUNTERS) {
@@ -181,6 +185,11 @@ static inline bool fsd_safety_rx_check(FsdSafetyMonitor *mon, const FsdCanPacket
     slot->seen = true;
     slot->last_counter = cnt;
     slot->wrong_counters = 0U;
+    slot->resync_counter = false;
+  } else if (slot->resync_counter) {
+    /* Re-establish baseline after checksum loss without double-charging the expected skip */
+    slot->last_counter = cnt;
+    slot->resync_counter = false;
   } else {
     const uint8_t expected = (uint8_t)((slot->last_counter + 1U) % (slot->max_counter + 1U));
     if (cnt == expected) {

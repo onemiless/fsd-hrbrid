@@ -638,8 +638,8 @@ def open_transport(kind="auto", pids=(APP_PID, BOOTSTUB_PID), uid=None):
 # ------------------------------------------------------------------ runtime modes and parked config
 
 def _gate(r):
-  if len(r) != 1:
-    raise ProtocolError(f"gate reply: {len(r)} bytes, expected 1")
+  if len(r) != 1 or r[0] not in protocol.GATE_NAMES:
+    raise ProtocolError(f"gate reply: {r!r}, expected 1 valid gate byte")
   return r[0]
 
 
@@ -652,10 +652,14 @@ def set_runtime_modes(transport, enabled=None, nag_mode=None):
 
 
 def set_arm_policy(transport, arm_while_ap):
-  """Test option (0xA7): True opens the relay even while OEM AP/FSD is active. RAM only, any state."""
+  """Test option (0xA7): True opens the relay even while OEM AP/FSD is active. RAM only, any state.
+  Returns the 1-byte gate code, or None when older firmware replies with 0 bytes (unsupported)."""
   if arm_while_ap not in (0, 1):  # bools compare equal to 0/1
     raise ValueError("invalid arm policy")
-  return _gate(transport.control_in(0xA7, int(arm_while_ap), 0, 1))
+  r = transport.control_in(0xA7, int(arm_while_ap), 0, 1)
+  if len(r) == 0:
+    return None
+  return _gate(r)
 
 
 def set_config_fields(transport, **updates):

@@ -47,9 +47,11 @@
 
 - The MCU runs the selected mode independently of host traffic. Boot defaults to `FSD_NAG_MODE_OFF`.
   Runtime selection via `0xA6` preserves validated DAS and speed timestamps. The `0xA7` test
-  option `arm_while_ap_active` (default 0, RAM only, M3 only) lets arming open the relay while OEM AP/FSD
-  is active; every coop guard and the ISO limiter still apply. SL still requires
-  300 ms of confirmed motion. An idle or paused mode switches immediately.
+  option `arm_while_ap_active` (default 0, RAM only on MCU; host persists toggle in
+  `arm_policy.json` until turned off, M3 only) lets arming open the relay while OEM AP/FSD
+  is active; forwarding stays unmodified through the 100 ms post-split settle window and until a
+  fresh post-settle `0x488` TX reference is observed, and every coop guard and the ISO limiter still
+  apply. SL still requires 300 ms of confirmed motion. An idle or paused mode switches immediately.
 - When leaving an injecting SL phase, the forwarded torque follows a 320 ms smoothstep from
   the last output to the live source. One unmodified frame ends the release before the next mode.
   A new request updates the destination without restarting the release. All injection guards
@@ -71,7 +73,7 @@
 | :--- | :--- | :--- |
 | MCU hang / clock stall / power loss | STM32 IWDG / power rail drop | Hardware relay de-energizes -> mechanical direct wire pass-through |
 | Single corrupt `0x370` or `0x488` frame | Checksum / QF / counter check | Reject that sample only (no fault); `0x488` passed unmodified; `>= 5` bad frames / counters -> `FAULT_BYPASS` (`RX_INVALID`) |
-| Recoverable fault (`RX_TIMEOUT`, `RX_INVALID`, `SPEED_MISMATCH`, `FWD_TX_FAILURE`, `OEM_AP_FAULT`, `EPAS_FAULT`) | 10 Hz supervisor | Read-only `FAULT_BYPASS` while faulting; after 3 s continuously healthy in drive -> `ARMING_WAIT` -> re-arm (no Park needed) |
+| Recoverable fault (`RX_TIMEOUT`, `RX_INVALID`, `SPEED_MISMATCH`, `FWD_TX_FAILURE`, `OEM_AP_FAULT`, `EPAS_FAULT`) | 10 Hz supervisor + RX vehicle-fault latch | Read-only `FAULT_BYPASS` while faulting; after 3 s continuously healthy in drive -> `ARMING_WAIT` -> re-arm (no Park needed); capped at 3 consecutive auto-recoveries (resets after 30 s fault-free intercept or key-off) |
 | Fatal fault (`LIMITER_VIOLATION`, `RELAY_MALFUNCTION`, `INVALID_CONFIG`) | Limiter / relay readback / config CRC | Latched `FAULT_BYPASS` until validated ignition-off (`INVALID_CONFIG`: valid config upload) |
 | Speed sensor divergence (`DI` vs `ESP`) | Speed difference over 2.0 m/s (see dual speed check above) | Immediate `FAULT_BYPASS` (relay closed to OEM direct) |
 | Sudden large `θ_fsd` jump during `COOP_ACTIVE` | `steer_angle_cmd_checks_vm` + `MAX_ANGLE_RATE = 5°/20ms` | Output clamped & anti-windup applied; if base OEM frame itself exits active state -> immediate `PASSTHROUGH` |

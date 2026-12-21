@@ -228,11 +228,13 @@ static void fw_run(FsdFw *fw, TestBusSim *sim, const Cycle *c, int cycles) {
 static void fw_arm(FsdFw *fw, TestBusSim *sim, float v) {
   Cycle c = CYC_IDLE_DRIVE;
   c.v = v;
-  fw_run(fw, sim, &c, 40);
+  fw_run(fw, sim, &c, 46);
   fw_tick(fw, sim);
   ASSERT_EQ(fw->ctx.state, HYBRID_STATE_PASSTHROUGH);
   ASSERT_TRUE(fw->relay_engaged);
   ASSERT_TRUE(hw.relay);
+  ASSERT_TRUE(fw->ctx.intercept_settled);
+  ASSERT_TRUE(fw->ctx.last_tx_angle_valid);
 }
 
 static uint32_t ctrl_on(FsdFw *fw, uint8_t transport, uint8_t req, uint16_t p1, uint16_t p2, uint8_t *resp,

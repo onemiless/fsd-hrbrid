@@ -71,7 +71,7 @@ def nag_idle(rec=None):
 
 def arm_idle(rec=None):
   rec = rec or {}
-  return {"desired": rec.get("arm_while_ap_active"), "actual": None, "pending": False,
+  return {"desired": rec.get("arm_while_ap_active"), "actual": None, "pending": False, "supported": True,
           "last_gate": None, "last_gate_name": None, "updated_wall_s": rec.get("updated_wall_s"),
           "source": rec.get("source")}
 
@@ -265,6 +265,7 @@ class MonitorDaemon:
     self.coop_latched = None  # (request key, gate) the firmware refused for good on this link
     self.nag_latched = None   # same, for nag_control
     self.arm_latched = None   # same, for arm_policy (0xA7)
+    self.arm_supported = True  # set False per connection when firmware replies 0 B to 0xA7
 
   # ---- connection
   def connect(self):
@@ -291,6 +292,7 @@ class MonitorDaemon:
     self.coop_latched = None
     self.nag_latched = None
     self.arm_latched = None
+    self.arm_supported = True
     self.log(f"monitor: connected {info} session={self.live.session}")
 
   def disconnect(self):
@@ -516,7 +518,8 @@ class MonitorDaemon:
         nc["last_gate_name"] = protocol.GATE_NAMES.get(nag_gate) if nag_gate is not None else None
         nc["pending"] = nc["desired"] != nc["actual"]
 
-    if ac["desired"] is not None and ac["desired"] != ac["actual"]:
+    ac["supported"] = self.arm_supported
+    if self.arm_supported and ac["desired"] is not None and ac["desired"] != ac["actual"]:
       arm_key = (ac["desired"], ac["updated_wall_s"])
       if self.arm_latched is not None and self.arm_latched[0] == arm_key:
         gate = self.arm_latched[1]
@@ -525,19 +528,25 @@ class MonitorDaemon:
           gate = pc.set_arm_policy(c._t, ac["desired"])
         except protocol.ProtocolError:
           self._record_error()
-          gate = None
-        self.log(f"monitor: arm_while_ap_active {ac['desired']}: gate {gate}")
-        if gate == 0:
-          try:
-            st = protocol.describe_status(c.get_status())
-          except protocol.ProtocolError:
-            self._record_error()
-          refresh(st)
-        elif gate in (2, 3):  # permanent for this request: no retry loop
-          self.arm_latched = (arm_key, gate)
-      ac["last_gate"] = gate
-      ac["last_gate_name"] = protocol.GATE_NAMES.get(gate) if gate is not None else None
-      ac["pending"] = ac["desired"] != ac["actual"]
+          gate = -1
+        if gate is None:
+          self.arm_supported = False
+          ac["supported"] = False
+          self.log("monitor: arm_while_ap_active (0xA7) unsupported by firmware; disabling toggle")
+        else:
+          self.log(f"monitor: arm_while_ap_active {ac['desired']}: gate {gate if gate >= 0 else None}")
+          if gate == 0:
+            try:
+              st = protocol.describe_status(c.get_status())
+            except protocol.ProtocolError:
+              self._record_error()
+            refresh(st)
+          elif gate in (2, 3):  # permanent for this request: no retry loop
+            self.arm_latched = (arm_key, gate)
+      if self.arm_supported:
+        ac["last_gate"] = gate if gate is not None and gate >= 0 else None
+        ac["last_gate_name"] = protocol.GATE_NAMES.get(ac["last_gate"]) if ac["last_gate"] is not None else None
+        ac["pending"] = ac["desired"] != ac["actual"]
 
     with self.live.lock:
       self.live.coop_control = cc

@@ -257,7 +257,9 @@ def arm_view(live):
   if live.get("stale") or not live.get("connected") or st is None or "flags" not in st:
     return {"label": "ARM --", "kind": "unknown", "desired": desired, "actual": None}
   actual = bool(int(st.get("flags") or 0) & (1 << 10))  # STATUS_FLAG ARM_WHILE_AP
-  if str(info.get("fw_version") or "").startswith("fsd-hybrid-m2a") or ac.get("last_gate") == 2:
+  if ac.get("supported") is False:
+    label, kind = "FW OLD", "locked"  # Older firmware (< M3.2.8): 0xA7 unsupported
+  elif str(info.get("fw_version") or "").startswith("fsd-hybrid-m2a") or ac.get("last_gate") == 2:
     label, kind = "M2A LOCK", "locked"  # M2a image: 0xA7 refuses enabling (DISABLED_IN_ROUTE1)
   elif ac.get("last_gate") == 3:
     label, kind = "CFG ERROR", "locked"
@@ -893,9 +895,9 @@ $("coop").onclick=async()=>{if(!COOP||S.mode!=="live")return;const want=!(COOP.d
 let ARM=null;
 function armBtn(L){ARM=(L&&L.arm_view)||null;const b=$("armPolicy"),v=ARM||{label:"ARM --",kind:"unknown"};
  b.textContent="Arm: "+v.label;b.className=v.kind;b.disabled=v.kind==="locked"||v.kind==="unknown";
- b.title=v.kind==="pending"?"Syncing with Panda":v.kind==="locked"?v.label:"Relay arming: wait for OEM idle, or arm directly while AP/FSD is active (test)"}
+ b.title=v.kind==="pending"?"Syncing with Panda":v.kind==="locked"?v.label:"Relay arming: wait for OEM idle, or arm directly while AP/FSD is active (test; saved in arm_policy.json until turned off)"}
 $("armPolicy").onclick=async()=>{if(!ARM||S.mode!=="live")return;const want=!(ARM.desired??ARM.actual);
- if(!confirm(want?"TEST: arm the relay directly while Autopilot/FSD is active?":"Wait for OEM idle before arming?"))return;
+ if(!confirm(want?"TEST: arm the relay directly while Autopilot/FSD is active?\nSaved in arm_policy.json and re-applied across reconnects/drives until turned off.":"Wait for OEM idle before arming?"))return;
  try{const r=await fetch("/api/arm-policy",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({enabled:want})});
   if(!r.ok)throw new Error((await r.json()).error||r.status);$("armPolicy").textContent="Arm: syncing"}catch(e){alert("Arm policy change failed: "+e.message)}};
 function showStale(L){driverDisplay(L&&L.driver_view);coopBtn(null);armBtn(null);nagBtns(L);lastLiveOkMs=0;S.liveT=[];S.liveS=[];S.tc=S.sc=null;S.prevSt=S.barPrev=null;document.body.classList.add("stale");

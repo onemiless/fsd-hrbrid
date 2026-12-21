@@ -449,6 +449,27 @@ static void test_single_bad_frame_at_tick_rejects_sample_only(void) {
     ASSERT_EQ(ctx.fault_mask, FSD_FAULT_NONE);
     ASSERT_TRUE(ctx.last_epas_rx_valid);
 
+    /* Four consecutive bad frames followed by clean advancing frames must NOT fault (no double-charge) */
+    for (int i = 0; i < 4; i++) {
+      sim.now_us += 10000U;
+      bad = bad_0x370(&sim, corrupt != 0);
+      (void)fsd_hybrid_process_rx_and_fwd(&ctx, &bad);
+      ASSERT_EQ(ctx.state, HYBRID_STATE_PASSTHROUGH);
+      ASSERT_EQ(ctx.fault_mask, FSD_FAULT_NONE);
+    }
+    ASSERT_EQ(ctx.safety.slots[FSD_RX_SLOT_EPAS_STATUS].wrong_counters, 4U);
+    /* Next valid frame with advancing counter resyncs without tripping wrong_counters == 5 */
+    sim.now_us += 10000U;
+    FsdCanPacket ok_resync = make_0x370(0.0f, 0.0f, 0U, FSD_EAC_AVAILABLE, 0U, false, true,
+                                        sim.cnt_370++ & 0x0FU, sim.now_us);
+    ASSERT_EQ(fsd_hybrid_process_rx_and_fwd(&ctx, &ok_resync), FSD_BUS_AP_PARTY);
+    ASSERT_EQ(ctx.state, HYBRID_STATE_PASSTHROUGH);
+    ASSERT_EQ(ctx.fault_mask, FSD_FAULT_NONE);
+    ASSERT_EQ(ctx.safety.slots[FSD_RX_SLOT_EPAS_STATUS].wrong_counters, (corrupt != 0) ? 4U : 3U);
+    idle_ticks(&ctx, &sim, 10);
+    ASSERT_EQ(ctx.state, HYBRID_STATE_PASSTHROUGH);
+    ASSERT_EQ(ctx.safety.slots[FSD_RX_SLOT_EPAS_STATUS].wrong_counters, 0U);
+
     /* Five consecutive bad frames are a hard RX_INVALID fault (not a timeout) */
     for (int i = 0; i < 5; i++) {
       sim.now_us += 10000U;
@@ -648,10 +669,91 @@ static void test_fatal_faults_never_auto_recover_while_driving(void) {
   }
 }
 
+/* Transient EPAS/AP fault followed by healthy frames within 100 ms must reset both recovery and arming windows */
+static void test_transient_vehicle_fault_between_ticks_resets_windows(void) {
+  const FsdHybridConfig cfg = fsd_config_default_m3();
+  FsdHybridContext ctx;
+  TestBusSim sim = {0};
+  fsd_hybrid_init(&ctx, &cfg);
+  sim_arm_to_passthrough_at_speed(&ctx, &sim, 20.0f);
+
+  /* Enter FAULT_BYPASS via EPAS fault, then advance 2 s into cooldown */
+  faulting_cycle(&ctx, &sim, INJ_EPAS_FAULT);
+  ASSERT_EQ(ctx.state, HYBRID_STATE_FAULT_BYPASS);
+  idle_ticks(&ctx, &sim, 20);
+  ASSERT_TRUE(ctx.healthy_window_active);
+
+  /* Inject 1 EPAS fault frame followed immediately by 4 healthy cycles (< 100 ms) before tick */
+  faulting_cycle(&ctx, &sim, INJ_EPAS_FAULT);
+  for (int i = 0; i < 4; i++) {
+    idle_cycle(&ctx, &sim);
+  }
+  ASSERT_EQ(ctx.last_epas.eac_status, FSD_EAC_AVAILABLE); /* healthy frame already overwrote last_epas */
+  fsd_hybrid_tick_10hz(&ctx, sim.now_us, true, 13800U);
+  ASSERT_EQ(ctx.state, HYBRID_STATE_FAULT_BYPASS);
+  ASSERT_TRUE(!ctx.healthy_window_active); /* latched vehicle_fault_seen caught it */
+
+  /* Recover to ARMING_WAIT, advance 400 ms (just short of 500 ms arming), then inject transient EPAS fault */
+  idle_ticks(&ctx, &sim, 31);
+  ASSERT_EQ(ctx.state, HYBRID_STATE_ARMING_WAIT);
+  idle_ticks(&ctx, &sim, 4);
+  ASSERT_EQ(ctx.state, HYBRID_STATE_ARMING_WAIT);
+  ASSERT_TRUE(ctx.healthy_window_active);
+  faulting_cycle(&ctx, &sim, INJ_EPAS_FAULT);
+  for (int i = 0; i < 4; i++) {
+    idle_cycle(&ctx, &sim);
+  }
+  fsd_hybrid_tick_10hz(&ctx, sim.now_us, true, 13800U);
+  ASSERT_EQ(ctx.state, HYBRID_STATE_ARMING_WAIT);
+  ASSERT_TRUE(!ctx.healthy_window_active); /* must NOT engage relay after transient vehicle fault */
+}
+
+/* Persistent TX-only FWD_TX_FAILURE retries at most FSD_FAULT_MAX_AUTO_RECOVERIES times, then latches until key-off */
+static void test_persistent_tx_failure_auto_recovery_bounded(void) {
+  const FsdHybridConfig cfg = fsd_config_default_m3();
+  FsdHybridContext ctx;
+  TestBusSim sim = {0};
+  fsd_hybrid_init(&ctx, &cfg);
+  sim_arm_to_passthrough_at_speed(&ctx, &sim, 20.0f);
+
+  /* Repeated immediate TX failures: auto-recovers 3 times */
+  for (uint8_t retry = 1U; retry <= FSD_FAULT_MAX_AUTO_RECOVERIES; retry++) {
+    fsd_hybrid_enter_fault(&ctx, FSD_FAULT_FWD_TX_FAILURE);
+    expect_auto_recovery(&ctx, &sim);
+    ASSERT_EQ(ctx.auto_recovery_cnt, retry);
+  }
+  /* 4th failure exceeds cap: stays latched in FAULT_BYPASS despite 10 s of healthy RX */
+  fsd_hybrid_enter_fault(&ctx, FSD_FAULT_FWD_TX_FAILURE);
+  for (int t = 0; t < 100; t++) {
+    idle_ticks(&ctx, &sim, 1);
+    ASSERT_EQ(ctx.state, HYBRID_STATE_FAULT_BYPASS);
+    ASSERT_EQ(ctx.fault_mask, FSD_FAULT_FWD_TX_FAILURE);
+    ASSERT_TRUE(!fsd_hybrid_want_relay_intercept(&ctx));
+  }
+  /* Validated ignition-off clears fault and resets retry budget */
+  sim_feed_0x221(&ctx, &sim, 0U);
+  sim_feed_0x221(&ctx, &sim, 0U);
+  fsd_hybrid_tick_10hz(&ctx, sim.now_us, true, 13800U);
+  ASSERT_EQ(ctx.state, HYBRID_STATE_BOOT_BYPASS);
+  ASSERT_EQ(ctx.fault_mask, FSD_FAULT_NONE);
+  ASSERT_EQ(ctx.auto_recovery_cnt, 0U);
+
+  /* Fault-free intercept for >= 30 s also resets auto_recovery_cnt */
+  sim_arm_to_passthrough_at_speed(&ctx, &sim, 20.0f);
+  fsd_hybrid_enter_fault(&ctx, FSD_FAULT_FWD_TX_FAILURE);
+  expect_auto_recovery(&ctx, &sim);
+  ASSERT_EQ(ctx.auto_recovery_cnt, 1U);
+  idle_ticks(&ctx, &sim, 305); /* 30.5 s of fault-free intercept */
+  ASSERT_EQ(ctx.state, HYBRID_STATE_PASSTHROUGH);
+  ASSERT_EQ(ctx.auto_recovery_cnt, 0U);
+}
+
 int main(void) {
   test_single_bad_frame_at_tick_rejects_sample_only();
   test_recoverable_faults_auto_recover_while_driving();
   test_recovery_cooldown_restarts_on_glitch();
+  test_transient_vehicle_fault_between_ticks_resets_windows();
+  test_persistent_tx_failure_auto_recovery_bounded();
   test_fatal_faults_never_auto_recover_while_driving();
   test_can_timeout_drops_to_physical_bypass();
   test_speed_mismatch_triggers_fault_bypass();

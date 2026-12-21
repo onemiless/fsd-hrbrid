@@ -283,7 +283,7 @@ static inline void sim_feed_0x221(FsdHybridContext *ctx, TestBusSim *sim, uint8_
 }
 
 static inline void sim_arm_to_passthrough_at_speed(FsdHybridContext *ctx, TestBusSim *sim, float v_mps) {
-  for (int i = 0; i < 40; i++) {
+  for (int i = 0; i < 46; i++) {
     sim_feed_healthy_cycle(ctx, sim, v_mps, 0.0f, 0.0f, 0U, FSD_EAC_AVAILABLE,
                            FSD_AP_AVAILABLE, 1U, 0U, 0U, FSD_GEAR_D, 1U, 0.0f, 0U, true, NULL, NULL);
     if ((i % 5) == 0) {
@@ -294,6 +294,8 @@ static inline void sim_arm_to_passthrough_at_speed(FsdHybridContext *ctx, TestBu
   ASSERT_EQ(ctx->state, HYBRID_STATE_PASSTHROUGH);
   ASSERT_EQ(ctx->steer_proto, sim->suppress_3bit_marker ? FSD_STEER_PROTO_UNKNOWN : FSD_STEER_PROTO_THREE_BIT);
   ASSERT_TRUE(fsd_hybrid_want_relay_intercept(ctx));
+  ASSERT_TRUE(ctx->intercept_settled);
+  ASSERT_TRUE(ctx->last_tx_angle_valid);
 }
 
 static inline void sim_ramp_speed(FsdHybridContext *ctx, TestBusSim *sim, float v_from, float v_to) {
