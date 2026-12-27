@@ -7,7 +7,7 @@ typedef struct {
   uint32_t since_us;
   uint8_t target;
   uint16_t observed_half;
-  int8_t pending;  /* Signed change in km/h awaiting DI feedback. */
+  uint8_t pending;  /* Increase in km/h awaiting DI feedback. */
   bool blocked;
 } FsdSpeedWheel;
 
@@ -89,20 +89,19 @@ static inline bool fsd_speed_wheel(FsdSpeedWheel *w, const FsdHybridContext *ctx
     return false;
   }
   const int delta = (int)target_kph * 2 - (int)speed;
-  if ((elapsed < 500000U) || ((delta > -2) && (delta < 2))) {
+  if ((elapsed < 500000U) || (delta < 2)) {
     return false;
   }
   // DI uses half-km/h units. Use a single scroll for the final <5 km/h.
-  const bool tilt = (delta >= 10) || (delta <= -10);
-  w->pending = (int8_t)((delta > 0 ? 1 : -1) * (tilt ? 5 : 1));
+  const bool tilt = delta >= 10;
+  w->pending = tilt ? 5U : 1U;
   w->since_us = now;
   *out = w->idle;
   out->ts_us = now;
   if (tilt) {
-    // Right switch: OFF=01 -> ON=10 on the right (+5) or left (-5) tilt.
-    out->data[1] = delta > 0 ? 0x59U : 0x56U;
+    out->data[1] = 0x59U;
   } else {
-    out->data[3] = (uint8_t)w->pending & 0x3FU;
+    out->data[3] = 1U;
   }
   return true;
 }

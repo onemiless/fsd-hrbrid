@@ -180,8 +180,8 @@ inhibits new events without waiting in the control request handler.
   configured limits match. Both limits and offsets use 5 km/h increments, offsets
   range from -30 to +30 and targets from 5 to 145. Only an active metric cruise
   session with fresh ACTIVE_FSD (state 6) in passthrough may issue one 0x3C2 switch event from a fresh idle template.
-  From m3.3.4 a gap of at least 5 km/h requests a right-switch tilt (+5 or -5).
-  Smaller gaps use a single 1 km/h scroll. Each event requires matching signed
+  On forpanda, a deficit of at least 5 km/h requests a right-switch tilt (+5).
+  A deficit of 1 to <5 km/h requests a +1 scroll. Never request a decrease. Each event requires matching signed
   feedback within 1.2 s and at least 500 ms between requests. The tilt mapping
   is inferred from recorded button activity and requires physical bench validation.
   Only the two observed idle layouts (29 55 00 00 00 00 00 80/40) qualify.

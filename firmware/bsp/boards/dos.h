@@ -1,65 +1,13 @@
 #pragma once
 
-#include "board_declarations.h"
+#include "f4_can.h"
 
 // /////////////////////// //
 // Dos (STM32F4) + Harness //
 // /////////////////////// //
 
-static void dos_enable_can_transceiver(uint8_t transceiver, bool enabled) {
-  switch (transceiver){
-    case 1U:
-      set_gpio_output(GPIOC, 1, !enabled);
-      break;
-    case 2U:
-      set_gpio_output(GPIOC, 13, !enabled);
-      break;
-    case 3U:
-      set_gpio_output(GPIOA, 0, !enabled);
-      break;
-    case 4U:
-      set_gpio_output(GPIOB, 10, !enabled);
-      break;
-    default:
-      print("Invalid CAN transceiver ("); puth(transceiver); print("): enabling failed\n");
-      break;
-  }
-}
-
 static void dos_set_bootkick(BootState state) {
   set_gpio_output(GPIOC, 4, state != BOOT_BOOTKICK);
-}
-
-static void dos_set_can_mode(uint8_t mode) {
-  dos_enable_can_transceiver(2U, false);
-  dos_enable_can_transceiver(4U, false);
-  switch (mode) {
-    case CAN_MODE_NORMAL:
-    case CAN_MODE_OBD_CAN2:
-      if ((bool)(mode == CAN_MODE_NORMAL) != (bool)(harness.status == HARNESS_STATUS_FLIPPED)) {
-        // B12,B13: disable OBD mode
-        set_gpio_mode(GPIOB, 12, MODE_INPUT);
-        set_gpio_mode(GPIOB, 13, MODE_INPUT);
-
-        // B5,B6: normal CAN2 mode
-        set_gpio_alternate(GPIOB, 5, GPIO_AF9_CAN2);
-        set_gpio_alternate(GPIOB, 6, GPIO_AF9_CAN2);
-        dos_enable_can_transceiver(2U, true);
-      } else {
-        // B5,B6: disable normal CAN2 mode
-        set_gpio_mode(GPIOB, 5, MODE_INPUT);
-        set_gpio_mode(GPIOB, 6, MODE_INPUT);
-
-        // B12,B13: OBD mode
-        set_gpio_alternate(GPIOB, 12, GPIO_AF9_CAN2);
-        set_gpio_alternate(GPIOB, 13, GPIO_AF9_CAN2);
-        dos_enable_can_transceiver(4U, true);
-      }
-      break;
-    default:
-      print("Tried to set unsupported CAN mode: "); puth(mode); print("\n");
-      break;
-  }
 }
 
 static void dos_set_ir_power(uint8_t percentage){
@@ -109,30 +57,17 @@ static void dos_init(void) {
   clock_source_init(false);
 }
 
-static harness_configuration dos_harness_config = {
-  .GPIO_SBU1 = GPIOC,
-  .GPIO_SBU2 = GPIOC,
-  .GPIO_relay_SBU1 = GPIOC,
-  .GPIO_relay_SBU2 = GPIOC,
-  .pin_SBU1 = 0,
-  .pin_SBU2 = 3,
-  .pin_relay_SBU1 = 10,
-  .pin_relay_SBU2 = 11,
-  .adc_signal_SBU1 = ADC_CHANNEL_DEFAULT(ADC1, 10),
-  .adc_signal_SBU2 = ADC_CHANNEL_DEFAULT(ADC1, 13),
-};
-
 board board_dos = {
-  .harness_config = &dos_harness_config,
+  .harness_config = &f4_harness_config,
   .has_spi = false,
   .has_fan = true,
   .avdd_mV = 3300U,
   .fan_enable_cooldown_time = 3U,
   .init = dos_init,
-  .enable_can_transceiver = dos_enable_can_transceiver,
+  .enable_can_transceiver = f4_enable_can_transceiver,
   .led_GPIO = {GPIOC, GPIOC, GPIOC},
   .led_pin = {9, 7, 6},
-  .set_can_mode = dos_set_can_mode,
+  .set_can_mode = f4_set_can_mode,
   .read_voltage_mV = dos_read_voltage_mV,
   .read_current_mA = unused_read_current,
   .set_fan_enabled = dos_set_fan_enabled,

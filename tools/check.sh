@@ -18,6 +18,7 @@ TESTS=(
   test_bxcan
   test_ambient
   test_speed_wheel
+  test_black_panda
   test_relay_hal
 )
 
@@ -65,7 +66,7 @@ if command -v arm-none-eabi-gcc >/dev/null 2>&1; then
   if grep -qi "warning" "${fw_log}"; then
     echo "firmware build emitted warnings"; exit 1
   fi
-  for fw in fsd_hybrid_dos_f4 fsd_hybrid_tres_h7; do
+  for fw in fsd_hybrid_black_f4 fsd_hybrid_dos_f4 fsd_hybrid_tres_h7; do
     test -s "${ROOT}/firmware/build/${fw}.elf"
     test -s "${ROOT}/firmware/build/${fw}.bin"
     test -s "${ROOT}/firmware/build/${fw}.bin.signed"

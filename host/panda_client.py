@@ -34,7 +34,8 @@ SPI_NACK = 0x5A
 SPI_ENDPOINT_INFO = 0xF0
 SPI_RESP_OVERHEAD = 11  # status u8, id u32, len u16, crc32 u32
 SPI_CAN_READ_MAX_LEN = 1024
-SUPPORTED_HW = (6, 9)   # 6 = Dos (C3, USB), 9 = Tres (C3X, SPI or USB)
+C3_HW = (6, 9)   # Dos and Tres
+USB_HW = (3, *C3_HW)   # Black Panda also supports USB
 TRES_HW = 9
 
 
@@ -219,8 +220,8 @@ class LibUsbTransport(UsbInterface):
     self.timeout_ms = timeout_ms
     try:
       hw = self.control_in(0xC1, 0, 0, 1)
-      if len(hw) != 1 or hw[0] not in SUPPORTED_HW:
-        raise TransportError(f"USB device {self.location} reports hw_type {hw.hex()}, not a Dos/Tres Panda")
+      if len(hw) != 1 or hw[0] not in USB_HW:
+        raise TransportError(f"USB device {self.location} reports hw_type {hw.hex()}, not a Black/Dos/Tres Panda")
       self.hw_type = hw[0]
     except BaseException:
       self.close()
@@ -377,8 +378,8 @@ class SpiTransport:
 class MockPanda:
   """In-memory Panda (app firmware + bootstub softloader) shared across MockTransport connections."""
 
-  SECTORS = {6: 12, 9: 8}  # sectors the bootstub's flash_erase_sector accepts (F4 / H7)
-  APP_BASE = {6: 0x08004000, 9: 0x08020000}
+  SECTORS = {3: 12, 6: 12, 9: 8}  # sectors the bootstub's flash_erase_sector accepts (F4 / H7)
+  APP_BASE = {3: 0x08004000, 6: 0x08004000, 9: 0x08020000}
 
   def __init__(self, hw_type=6, version=b"fsd-hybrid-m2a", stock=False, uid=None):
     self.hw_type = hw_type
@@ -623,7 +624,7 @@ def open_transport(kind="auto", pids=(APP_PID, BOOTSTUB_PID), uid=None):
   if kind == "auto":
     try:
       return LibUsbTransport(pids=pids, uid=uid)
-    except NoPanda as usb_err:  # busy / ambiguous / non-Dos-Tres USB device: raised, never SPI
+    except NoPanda as usb_err:  # busy / ambiguous / unsupported USB device: raised, never SPI
       try:
         return _open_spi(pids, uid, (TRES_HW,))
       except NoPanda as spi_err:
@@ -631,7 +632,7 @@ def open_transport(kind="auto", pids=(APP_PID, BOOTSTUB_PID), uid=None):
   if kind == "usb":
     return LibUsbTransport(pids=pids, uid=uid)
   if kind == "spi":
-    return _open_spi(pids, uid, SUPPORTED_HW)
+    return _open_spi(pids, uid, C3_HW)
   raise ValueError(f"unknown transport {kind!r}")
 
 

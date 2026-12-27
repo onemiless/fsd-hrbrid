@@ -1,4 +1,4 @@
-# fsd-hybrid M3 hybrid bare-metal firmware: Comma 3 (Dos, STM32F413) + Comma 3X (Tres, STM32H725)
+# fsd-hybrid M3 hybrid bare-metal firmware: Black Panda / Comma 3 (Dos, STM32F413) + Comma 3X (Tres, STM32H725)
 PREFIX  ?= arm-none-eabi-
 CC      := $(PREFIX)gcc
 OBJCOPY := $(PREFIX)objcopy
@@ -33,6 +33,7 @@ TRES_FLAGS := -mcpu=cortex-m7 -mfpu=fpv5-d16 -mfloat-abi=hard -DSTM32H7 -DSTM32H
               -Ibsp/stm32h7/inc -Tbsp/stm32h7/stm32h7x5_flash.ld \
               -Wl,--section-start,.isr_vector=0x08020000
 
+BLACK_ELF := $(BUILD)/fsd_hybrid_black_f4.elf
 DOS_ELF  := $(BUILD)/fsd_hybrid_dos_f4.elf
 TRES_ELF := $(BUILD)/fsd_hybrid_tres_h7.elf
 
@@ -51,8 +52,11 @@ _STAMPS := $(shell mkdir -p $(BUILD); \
   fi)
 endif
 
-.PHONY: all clean
-all: $(DOS_ELF:.elf=.bin) $(TRES_ELF:.elf=.bin) $(DOS_ELF:.elf=.bin.signed) $(TRES_ELF:.elf=.bin.signed)
+.PHONY: all black clean
+all: black $(DOS_ELF:.elf=.bin) $(TRES_ELF:.elf=.bin) $(DOS_ELF:.elf=.bin.signed) $(TRES_ELF:.elf=.bin.signed)
+
+black: $(BLACK_ELF:.elf=.bin) $(BLACK_ELF:.elf=.bin.signed)
+	python3 tools/verify_signed.py --pubkey $(CERT).pub --base 0x08004000 --raw $< $(BLACK_ELF:.elf=.bin.signed)
 
 $(CONFIG_STAMP):
 	@mkdir -p $(BUILD)
@@ -69,6 +73,9 @@ define link_and_check
 	@undef="$$($(NM) -u $(1))"; if [ -n "$$undef" ]; then echo "undefined symbols in $(1):"; echo "$$undef"; exit 1; fi
 	@if $(NM) $(1) | grep -q '__atomic_'; then echo "external __atomic_* call in $(1)"; exit 1; fi
 endef
+
+$(BLACK_ELF): $(DEPS) $(CONFIG_STAMP) bsp/stm32f4/startup_stm32f413xx.s bsp/stm32f4/stm32f4_flash.ld
+	$(call link_and_check,$@,$(DOS_FLAGS) -DFSD_BLACK_PANDA=1,bsp/stm32f4/startup_stm32f413xx.s)
 
 $(DOS_ELF): $(DEPS) $(CONFIG_STAMP) bsp/stm32f4/startup_stm32f413xx.s bsp/stm32f4/stm32f4_flash.ld
 	$(call link_and_check,$@,$(DOS_FLAGS),bsp/stm32f4/startup_stm32f413xx.s)

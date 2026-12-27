@@ -1,5 +1,7 @@
 # fsd-hrbrid
 
+**forpanda · Black Panda (0x03)** — [固件下载](dist/fsd_hybrid_black_f4.bin.signed) · [触摸开关、构建与台架刷写](docs/black-panda.md)。下方为原 C3 项目说明。
+
 **Standalone Panda (STM32) Tesla FSD Human-in-the-Loop Hybrid Control + Isolated C3 Snapdragon 845 Monitor & Video Recorder.**
 
 Completely independent of `openpilot` / `sunnypilot`.

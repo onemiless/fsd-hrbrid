@@ -196,7 +196,7 @@ GUARD_NAMES = {
   21: "FWD_TX_FAILED", 22: "FWD_TX_ABORTED"}
 STEER_PROTO_NAMES = {0: "UNKNOWN", 1: "LEGACY_2BIT", 2: "FSD14_2BIT", 3: "THREE_BIT"}
 STEER_CTRL_NAMES = {0: "NONE", 1: "ANGLE_CONTROL", 2: "LANE_KEEP_ASSIST", 3: "EMERGENCY_LANE_KEEP", 4: "FSD"}
-HW_TYPE_NAMES = {6: "DOS", 9: "TRES"}
+HW_TYPE_NAMES = {3: "BLACK", 6: "DOS", 9: "TRES"}
 HARNESS_NAMES = {0: "NC", 1: "NORMAL", 2: "FLIPPED"}
 FAULT_BIT_NAMES = {0: "RX_INVALID", 1: "RX_TIMEOUT", 2: "SPEED_MISMATCH", 3: "OEM_AP_FAULT", 4: "EPAS_FAULT",
                    5: "LIMITER_VIOLATION", 6: "RELAY_MALFUNCTION", 7: "INVALID_CONFIG", 8: "FWD_TX_FAILURE"}
@@ -222,7 +222,7 @@ ENUMS = {
 
 
 def fw_supports_assist(fw_version, minimum=(3, 0)):
-  version = re.fullmatch(r"fsd-hybrid-m3\.([0-9]+)\.([0-9]+)(?:[-+].+)?", fw_version)
+  version = re.fullmatch(r"fsd-hybrid-(?:black-)?m3\.([0-9]+)\.([0-9]+)(?:[-+].+)?", fw_version)
   return bool(version and (int(version[1]), int(version[2])) >= minimum)
 
 

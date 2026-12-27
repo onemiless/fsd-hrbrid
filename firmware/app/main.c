@@ -337,8 +337,11 @@ int main(void) {
 
   print("\n\n\n************************ FSD-HYBRID M2a ************************\n");
 
-  // Dos (Comma 3) and Tres (Comma 3X) only
+#ifdef FSD_BLACK_PANDA
+  assert_fatal(hw_type == HW_TYPE_BLACK, "Expected Black Panda");
+#else
   assert_fatal((hw_type == HW_TYPE_DOS) || (hw_type == HW_TYPE_TRES), "Unsupported board type");
+#endif
 
   print("Config:\n");
   print("  Board type: 0x"); puth(hw_type); print("\n");

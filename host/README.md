@@ -130,7 +130,9 @@ Panda is USB-only. With more than one Panda attached the flasher refuses to gues
 
 The flasher checks the signed image offline (length, multiple of 4, `VERS` ≥ 2, `Reset_Handler`
 inside the app, RSA-1024/SHA-1 against `--pub`, default `firmware/tools/certs/debug.pub`). It refuses
-an image built for the other board (Dos base `0x08004000` = hw_type 6, Tres `0x08020000` = hw_type 9).
+an image built for another board. [Black Panda](../docs/black-panda.md) (USB, hw_type 3) and Dos
+(hw_type 6) share base `0x08004000`. The signed Black image contains the `fsd-hybrid-black-` version
+prefix. Tres (hw_type 9) uses base `0x08020000`.
 It only erases sectors 1..6 (never the bootstub sector 0 or provisioning), checks every 12-byte
 flasher reply and that the unlock moved `prog_ptr` to the app base. Erase gets a 5 s timeout, unlock
 and each write 2 s. Flash only on the bench or while parked. In M3.2.7, `0xD1` and `0xD8` reject

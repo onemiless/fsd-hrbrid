@@ -574,6 +574,8 @@ class MonitorDaemon:
       desired = common.read_assist(self.data_dir)
       try:
         actual = pc.read_assist(c._t, self.lighting_supported)
+        if self.live.info["hw_type"] == 3 and not (self.data_dir / common.ASSIST_FILE).exists():
+          desired = actual
         target = desired if self.lighting_supported else dict(desired, **common.LIGHT_DEFAULTS)
         if st["harness_status"] and not (st["flags"] & FLAG_MAINT_UNLOCKED):
           # A pending edit must not block an independent request to turn a feature off.

@@ -50,6 +50,16 @@ class TestAssistSync(unittest.TestCase):
     self.d.step()
     return self.d.live.snapshot()["assist"]
 
+  def test_black_keeps_local_switches_until_configured(self):
+    self.p = AssistPanda(b"fsd-hybrid-black-m3.4.0")
+    self.p.hw_type = 3
+    self.p.saved = bytes([3] + [0] * 29)
+    self.d.connect()
+    self.assertTrue(self.step()["actual"]["auto_speed"])
+    self.assertEqual(self.p.calls, [(0xA9, 1, 0)])
+    common.write_assist(self.root, self.desired)
+    self.assertEqual(self.step()["actual"], self.desired)
+
   def test_settings(self):
     off = dict(**common.LIGHT_DEFAULTS, ambient=False, auto_speed=False, offsets={})
     self.assertEqual(common.read_assist(self.root), off)

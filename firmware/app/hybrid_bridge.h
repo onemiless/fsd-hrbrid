@@ -49,7 +49,15 @@
 #error "FSD_DEFAULT_COOP_ENABLED requires FSD_ALLOW_M3_COOP=1 and FSD_PASSIVE_LISTEN_ONLY=0"
 #endif
 
+#ifdef FSD_BLACK_PANDA
 #if FSD_PASSIVE_LISTEN_ONLY
+#define FSD_FW_VERSION_STR "fsd-hybrid-black-listen"
+#elif FSD_ALLOW_M3_COOP
+#define FSD_FW_VERSION_STR "fsd-hybrid-black-m3.4.0"
+#else
+#define FSD_FW_VERSION_STR "fsd-hybrid-black-m2a"
+#endif
+#elif FSD_PASSIVE_LISTEN_ONLY
 #define FSD_FW_VERSION_STR "fsd-hybrid-m2a-listen"
 #elif FSD_ALLOW_M3_COOP
 #define FSD_FW_VERSION_STR "fsd-hybrid-m3.3.4"
@@ -60,6 +68,7 @@
 #define FSD_FW_STATUS_VERSION 1U
 #define FSD_FW_CTRL_MAX_RESP 64U    /* Panda EP0 USBPACKET_MAX_SIZE */
 #define FSD_FW_BUS_CNT 3U
+#define FSD_FW_HW_TYPE_BLACK 3U
 #define FSD_FW_HW_TYPE_DOS 6U
 #define FSD_FW_HW_TYPE_TRES 9U
 #define FSD_FW_HARNESS_NC 0U        /* HARNESS_STATUS_NC */
@@ -228,6 +237,10 @@ typedef struct {
   uint32_t vehicle_seen_us;
   uint8_t vehicle_pending_ticks;
   uint8_t assist_flags;
+#ifdef FSD_BLACK_PANDA
+  uint8_t touch_peak;
+  uint32_t touch_us;
+#endif
   int8_t offsets[29]; /* limit = (index + 1) * 5, INT8_MAX means unconfigured */
   int8_t staged_offsets[FSD_FW_TRANSPORT_CNT][29];
   bool staging[FSD_FW_TRANSPORT_CNT];
@@ -254,7 +267,16 @@ static inline void fsd_fw_init(FsdFw *fw, const FsdFwHal *hal, uint8_t hw_type) 
   fw->hal = *hal;
   fw->hw_type = hw_type;
   fw->allow_m3_coop = (FSD_ALLOW_M3_COOP != 0);
-  const FsdHybridConfig cfg = (FSD_DEFAULT_COOP_ENABLED != 0) ? fsd_config_default_m3() : fsd_config_default_passthrough();
+  FsdHybridConfig cfg = (FSD_DEFAULT_COOP_ENABLED != 0) ? fsd_config_default_m3() : fsd_config_default_passthrough();
+#if defined(FSD_BLACK_PANDA) && FSD_DEFAULT_COOP_ENABLED
+  fw->assist_flags = 3U;
+  memset(fw->offsets, 0, sizeof(fw->offsets));
+  cfg.nag_mode = FSD_NAG_MODE_SL;
+  for (unsigned i = 0U; i < FSD_OVERRIDE_CAP_POINTS; ++i) {
+    cfg.override_cap_deg[i] *= 1.1f;
+  }
+  fsd_config_seal(&cfg);
+#endif
   fsd_hybrid_init(&fw->ctx, &cfg);
   fw->cfg_stage = fw->ctx.cfg;
 }
@@ -380,6 +402,47 @@ static inline void fsd_fw_recheck_maintenance(FsdFw *fw, uint32_t now_us) {
   }
 }
 
+#ifdef FSD_BLACK_PANDA
+static inline void fsd_fw_touch(FsdFw *fw, uint8_t points, uint32_t now_us) {
+  // UI_status2 is nominally 2 Hz. Discard a gesture interrupted by missing samples.
+  if (fsd_elapsed_us(now_us, fw->touch_us) > 1200000U) {
+    fw->touch_peak = 0U;
+  }
+  fw->touch_us = now_us;
+  if (points != 0U) {
+    if (points > fw->touch_peak) { fw->touch_peak = points; }
+    return;
+  }
+
+  const uint8_t peak = fw->touch_peak;
+  fw->touch_peak = 0U;
+  uint8_t flags = fw->assist_flags;
+  const FsdHybridConfig *cfg = &fw->ctx.cfg;
+  if (peak == 3U) {
+    fsd_hybrid_set_runtime_modes(&fw->ctx, !cfg->enabled, -1, now_us);
+  } else if (peak == 4U) {
+    flags ^= 2U;
+  } else if (peak == 5U) {
+    const bool on = !cfg->enabled && !flags && (cfg->nag_mode == FSD_NAG_MODE_OFF);
+    fsd_hybrid_set_runtime_modes(&fw->ctx, on, on ? FSD_NAG_MODE_SL : FSD_NAG_MODE_OFF, now_us);
+    flags = on ? 3U : 0U;
+  } else {
+    return;
+  }
+  if (peak != 4U) { fw->cfg_stage = *cfg; }
+  if (flags != fw->assist_flags) {
+    if (fw->vehicle_active && !fw->hal.cancel_vehicle()) { fw->vehicle_failed = true; }
+    if (!(flags & 1U)) { fw->ambient = (FsdAmbient){0}; }
+    if (!(flags & 2U)) {
+      fw->wheel.target = 0U;
+      fw->wheel.idle.len = 0U;
+      if (fw->wheel.pending) { fw->wheel.blocked = true; }
+    }
+    fw->assist_flags = flags;
+  }
+}
+#endif
+
 /*
  * CAN RX ISR hook (Modify-on-Forward). Classic data frames run through the core FSM; CAN-FD
  * and remote (RTR) frames are never interpreted and route untouched 0 <-> 2 while the relay
@@ -433,6 +496,11 @@ static inline void fsd_fw_on_can_rx(FsdFw *fw, const CANPacket_t *rx, uint32_t n
         fw->can_ready && fw->harness_status != FSD_FW_HARNESS_NC) {
       fw->vehicle_seen = true;
       fw->vehicle_seen_us = now_us;
+#ifdef FSD_BLACK_PANDA
+      if (fw->allow_m3_coop && !FSD_PASSIVE_LISTEN_ONLY && (pkt.addr == 0x3DFU) && (len == 8U)) {
+        fsd_fw_touch(fw, pkt.data[3], now_us);
+      }
+#endif
     }
     if (fw->vehicle_active && !fw->vehicle_failed && fw->relay_settled && fw->ctx.intercept_settled && fw->ctx.ignition_drive &&
         (bus == FSD_BUS_VEHICLE) && !pkt.extended && !rx->returned && !rx->rejected) {
@@ -527,6 +595,9 @@ static inline void fsd_fw_tick_10hz(FsdFw *fw, uint32_t now_us, uint8_t harness_
     fw->vehicle_seen = false;
   }
   const bool want = !FSD_PASSIVE_LISTEN_ONLY && fsd_hybrid_want_relay_intercept(&fw->ctx);
+#ifdef FSD_BLACK_PANDA
+  if (!fw->vehicle_seen) { fw->touch_peak = 0U; }
+#endif
   if (!fw->vehicle_seen && fw->vehicle_active) {
     fw->wheel.idle.len = 0U;
     fw->wheel.target = 0U;

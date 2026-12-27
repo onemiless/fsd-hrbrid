@@ -379,7 +379,7 @@ class TestAutoDiscovery(unittest.TestCase):
 # ------------------------------------------------------------------ 4. flasher
 
 
-def sign_image(base, body_len=3000, version=2, seed=1):
+def sign_image(base, body_len=3000, version=2, seed=1, marker=b""):
   sign = _load(ROOT / "firmware" / "tools" / "sign.py", "fsd_sign")
   pem = (ROOT / "firmware" / "tools" / "certs" / "debug").read_bytes()
   der, _ = sign.read_der(base64.b64decode(b"".join(pem.splitlines()[1:-1])))
@@ -390,7 +390,7 @@ def sign_image(base, body_len=3000, version=2, seed=1):
   n, d = vals[1], vals[3]
   rnd = random.Random(seed)
   raw = struct.pack("<II", 0x20010000, base + 0x101) + bytes(rnd.getrandbits(8) for _ in range(body_len))
-  dat = raw + b"VERS" + struct.pack("<I", version)
+  dat = raw + marker + b"VERS" + struct.pack("<I", version)
   x = struct.pack("<I", len(dat)) + dat[4:]
   em = b"\x00\x01" + b"\xff" * 0x69 + b"\x00" + hashlib.sha1(dat[4:]).digest()
   return x + pow(int.from_bytes(em, "big"), d, n).to_bytes(128, "big")
@@ -403,6 +403,7 @@ def opener(*pandas):
 class TestFlash(unittest.TestCase):
   @classmethod
   def setUpClass(cls):
+    cls.black = sign_image(0x08004000, marker=b"fsd-hybrid-black-m3.4.0\0")
     cls.dos = sign_image(0x08004000)
     cls.tres = sign_image(0x08020000, seed=2)
 
@@ -412,6 +413,7 @@ class TestFlash(unittest.TestCase):
     return rc, logs
 
   def test_validate(self):
+    self.assertEqual(fp.validate_image(self.black, fp.DEFAULT_PUB), 3)
     self.assertEqual(fp.validate_image(self.dos, fp.DEFAULT_PUB), 6)
     self.assertEqual(fp.validate_image(self.tres, fp.DEFAULT_PUB), 9)
     for bad in (self.dos[:-1], self.dos[:200] + bytes([self.dos[200] ^ 1]) + self.dos[201:], b"\0" * 100):
@@ -422,7 +424,7 @@ class TestFlash(unittest.TestCase):
 
   def test_built_firmware_images(self):
     found = 0
-    for name, hw in (("fsd_hybrid_dos_f4", 6), ("fsd_hybrid_tres_h7", 9)):
+    for name, hw in (("fsd_hybrid_black_f4", 3), ("fsd_hybrid_dos_f4", 6), ("fsd_hybrid_tres_h7", 9)):
       p = ROOT / "firmware" / "build" / f"{name}.bin.signed"
       if p.exists():
         self.assertEqual(fp.validate_image(p.read_bytes(), fp.DEFAULT_PUB), hw)
@@ -439,7 +441,7 @@ class TestFlash(unittest.TestCase):
     self.assertEqual(p.requests, [])
 
   def test_refuses_board_mismatch(self):
-    for img, hw in ((self.dos, 9), (self.tres, 6)):
+    for img, hw in ((self.black, 6), (self.dos, 3), (self.dos, 9), (self.tres, 6)):
       p = pc.MockPanda(hw)
       with self.assertRaisesRegex(fp.FlashError, "refusing"):
         self.run_flash(img, p)
@@ -456,8 +458,8 @@ class TestFlash(unittest.TestCase):
     with self.assertRaises(fp.FlashError):
       fp.last_sector_for(6 * 128 * 1024, h7)
 
-  def test_full_flash_dos_and_tres(self):
-    for img, hw in ((self.dos, 6), (self.tres, 9)):
+  def test_full_flash_all_boards(self):
+    for img, hw in ((self.black, 3), (self.dos, 6), (self.tres, 9)):
       p = pc.MockPanda(hw, version=b"old")
       rc, logs = self.run_flash(img, p)
       self.assertEqual(rc, 0)

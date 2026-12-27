@@ -1,4 +1,4 @@
-"""Flash a bootstub-signed fsd-hybrid image into a C3 Dos (hw_type 6) or C3X Tres (hw_type 9) Panda
+"""Flash a bootstub-signed fsd-hybrid image into a Black (3), C3 Dos (6) or C3X Tres (9) Panda
 through the stock Comma bootstub softloader (flasher.h). Python 3 stdlib only.
 
   python3 -m host.flash_panda firmware/build/fsd_hybrid_dos_f4.bin.signed [--transport usb|spi]
@@ -7,7 +7,7 @@ through the stock Comma bootstub softloader (flasher.h). Python 3 stdlib only.
 
 Order (nothing touches flash before every check has passed):
   1. validate the .bin.signed offline (exact bootstub.c rules + RSA-1024/SHA-1 signature);
-  2. read hw_type (0xC1) and refuse an image whose app base does not belong to that board;
+  2. read hw_type (0xC1) and refuse an image for another board;
   3. app firmware (0xDDCC): 0xD1 param1=1. fsd-hybrid answers with a 1-byte gate (non-zero =
      refused). Stock firmware reboots immediately. Optional C3 Dos GPIO recovery uses ROM DFU instead.
   4. reconnect only to the same Panda (PID 0xDDEE, same MCU UID, same hw_type); refuse to start when
@@ -36,8 +36,10 @@ DEFAULT_PUB = ROOT / "firmware" / "tools" / "certs" / "debug.pub"
 FLASHER_MAGIC = b"\xde\xad\xd0\x0d"
 CHUNK = 512
 K = 1024
+F4_SECTORS = [16 * K] * 4 + [64 * K] + [128 * K] * 2
 BOARDS = {
-  6: {"name": "Dos (STM32F413)", "base": 0x08004000, "sectors": [16 * K] * 4 + [64 * K] + [128 * K] * 2},
+  3: {"name": "Black (STM32F413)", "base": 0x08004000, "sectors": F4_SECTORS},
+  6: {"name": "Dos (STM32F413)", "base": 0x08004000, "sectors": F4_SECTORS},
   9: {"name": "Tres (STM32H725)", "base": 0x08020000, "sectors": [128 * K] * 7},
 }
 
@@ -64,6 +66,9 @@ def validate_image(img, pub_path):
   errors = vs.check(img, e, n, BOARDS[hw]["base"])
   if errors:
     raise FlashError("image rejected: " + "; ".join(errors))
+  # Black and Dos share an app base. Only the signed body identifies Black.
+  if (hw == 6) and b"fsd-hybrid-black-" in img[4:-vs.RSANUMBYTES - 8]:
+    return 3
   return hw
 
 

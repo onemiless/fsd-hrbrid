@@ -740,7 +740,12 @@ static inline FsdGuardReason fsd_hybrid_decide_0x488(FsdHybridContext *ctx, FsdC
     return async_exit;
   }
 
-  const bool above_deadzone = fabsf(ctx->last_epas.torque_nm) > ctx->cfg.deadzone_nm;
+  float threshold = ctx->cfg.deadzone_nm;
+#ifdef FSD_BLACK_PANDA
+  // Hysteresis on release only. Keep the entry threshold and hard override unchanged.
+  if (ctx->state == HYBRID_STATE_COOP_ACTIVE) { threshold -= 0.1f; }
+#endif
+  const bool above_deadzone = fabsf(ctx->last_epas.torque_nm) > threshold;
   /* Clear forced-return latch only after driver releases inside deadzone */
   if (!above_deadzone) {
     ctx->force_return_latch = false;
