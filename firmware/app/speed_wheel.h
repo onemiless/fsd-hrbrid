@@ -89,19 +89,14 @@ static inline bool fsd_speed_wheel(FsdSpeedWheel *w, const FsdHybridContext *ctx
     return false;
   }
   const int delta = (int)target_kph * 2 - (int)speed;
-  if ((elapsed < 500000U) || (delta < 2)) {
+  // Keep checking feedback on every frame, but send only just after native mux-1 idle.
+  if ((elapsed < 500000U) || (delta < 2) || (fsd_elapsed_us(now, w->idle.ts_us) > 20000U)) {
     return false;
   }
-  // DI uses half-km/h units. Use a single scroll for the final <5 km/h.
-  const bool tilt = delta >= 10;
-  w->pending = tilt ? 5U : 1U;
+  w->pending = delta >= 10 ? 5U : 1U;
   w->since_us = now;
   *out = w->idle;
   out->ts_us = now;
-  if (tilt) {
-    out->data[1] = 0x59U;
-  } else {
-    out->data[3] = 1U;
-  }
+  out->data[3] = w->pending;
   return true;
 }

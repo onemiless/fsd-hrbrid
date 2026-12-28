@@ -20,6 +20,20 @@ int main(void) {
     ctx.safety.slots[i].seen = true;
     ctx.safety.slots[i].valid_samples = ctx.safety.slots[i].min_samples;
   }
+  for (unsigned i = 0; i < FSD_RX_SLOT_COUNT; ++i) {
+    FsdRxSlot *slot = &ctx.safety.slots[i];
+    slot->last_ts_us = 0U - slot->coop_fresh_us;
+    ASSERT_TRUE(fsd_safety_coop_fresh(&ctx.safety, 0U));
+    slot->last_ts_us--;
+    ASSERT_TRUE(!fsd_safety_coop_fresh(&ctx.safety, 0U));
+    slot->last_ts_us = 0U;
+    slot->seen = false;
+    ASSERT_TRUE(!fsd_safety_coop_fresh(&ctx.safety, 0U));
+    slot->seen = true;
+  }
+  ctx.safety.speed_mismatch = true;
+  ASSERT_TRUE(!fsd_safety_coop_fresh(&ctx.safety, 0U));
+  ctx.safety.speed_mismatch = false;
   ctx.state = HYBRID_STATE_PASSTHROUGH;
   ctx.harness_ready = ctx.ignition_drive = ctx.intercept_settled = ctx.gear_fresh = true;
   ctx.last_di_sys.gear = FSD_GEAR_D;
@@ -32,14 +46,15 @@ int main(void) {
   FsdSpeedWheel w = {0};
   ASSERT_TRUE(!sample(&w, other, 0, 35));
   ASSERT_TRUE(!sample(&w, idle, 100, 35));
+  ASSERT_TRUE(!sample(&w, idle, 480100, 35));
   ASSERT_TRUE(!sample(&w, other, 500099, 35));
   ASSERT_TRUE(sample(&w, other, 500100, 35));
   ASSERT_EQ(out.addr, 0x3C2U);
   ASSERT_EQ(out.bus, 1U);
-  ASSERT_EQ(out.data[1], 0x59U);
-  out.data[1] = idle.data[1];
+  ASSERT_EQ(out.data[3], 5U);
+  out.data[3] = idle.data[3];
   ASSERT_EQ(memcmp(idle.data, out.data, 8), 0);
-  ASSERT_TRUE(!sample(&w, other, 1000100, 35));
+  ASSERT_TRUE(!sample(&w, idle, 1000100, 35));
   ctx.last_di_state.digital_speed_half = 70;
   ASSERT_TRUE(!sample(&w, idle, 1000200, 35));
   ASSERT_TRUE(!w.blocked && !w.pending);
@@ -56,10 +71,13 @@ int main(void) {
   ASSERT_TRUE(!w.blocked);
   ctx.last_di_state.cruise_state = 2;
   ASSERT_TRUE(!sample(&w, idle, 5200000, 25));
-  ASSERT_TRUE(!sample(&w, other, 5700000, 25));
+  ASSERT_TRUE(!sample(&w, idle, 5700000, 25));
   ASSERT_TRUE(!w.blocked && !w.pending);
   ASSERT_TRUE(!sample(&w, idle, 5800000, 40));
-  ASSERT_TRUE(sample(&w, other, 6300000, 40));
+  ASSERT_TRUE(!sample(&w, idle, 6279999, 40));
+  ASSERT_TRUE(!sample(&w, other, 6300000, 40));
+  ASSERT_TRUE(!w.pending && !w.blocked);
+  ASSERT_TRUE(sample(&w, idle, 6300100, 40));
   ctx.last_di_state.digital_speed_half = 64;
   ASSERT_TRUE(!sample(&w, idle, 6900000, 40));
   ASSERT_TRUE(w.blocked);
@@ -95,8 +113,8 @@ int main(void) {
   for (unsigned i = 1; i <= 6; ++i) {
     ASSERT_TRUE(sample(&w, idle, i * 500000U, 80));
     const int amount = (i <= 2U) ? 5 : 1;
-    ASSERT_EQ(out.data[1], amount == 5 ? 0x59U : 0x55U);
-    ASSERT_EQ(out.data[3], amount == 5 ? 0U : 1U);
+    ASSERT_EQ(out.data[1], 0x55U);
+    ASSERT_EQ(out.data[3], amount);
     current += amount;
     ctx.last_di_state.digital_speed_half = (uint16_t)(current * 2);
   }
@@ -119,7 +137,7 @@ int main(void) {
       case 8: ctx.safety.slots[FSD_RX_SLOT_DI_STATE].checksum_ok = false; break;
       case 9: ctx.last_das_status.fused_speed_limit_kph = 0; break;
     }
-    ASSERT_TRUE(!sample(&w, other, 500000, 35));
+    ASSERT_TRUE(!sample(&w, idle, 500000, 35));
   }
   for (unsigned ap = 0; ap < 16; ++ap) {
     if (ap == FSD_AP_ACTIVE_FSD) { continue; }
@@ -127,10 +145,10 @@ int main(void) {
     w = (FsdSpeedWheel){0};
     ASSERT_TRUE(!sample(&w, idle, 0, 35));
     ctx.last_das_status.autopilot_state = (uint8_t)ap;
-    ASSERT_TRUE(!sample(&w, other, 500000, 35));
+    ASSERT_TRUE(!sample(&w, idle, 500000, 35));
     ctx.last_das_status.autopilot_state = FSD_AP_ACTIVE_FSD;
     ASSERT_TRUE(!sample(&w, idle, 510000, 35));
-    ASSERT_TRUE(sample(&w, other, 1010000, 35));
+    ASSERT_TRUE(sample(&w, idle, 1010000, 35));
   }
 
   // Recorded FSD session: 40 + 20 is already set. Do not undo a 60 -> 55 change.
@@ -139,7 +157,7 @@ int main(void) {
   ctx.last_di_state.digital_speed_half = 120;
   w = (FsdSpeedWheel){0};
   ASSERT_TRUE(!sample(&w, idle, 0, 60));
-  ASSERT_TRUE(!sample(&w, other, 500000, 60));
+  ASSERT_TRUE(!sample(&w, idle, 500000, 60));
   ctx.last_di_state.digital_speed_half = 110;
   ASSERT_TRUE(!sample(&w, idle, 600000, 60));
   ASSERT_TRUE(w.blocked);

@@ -180,10 +180,10 @@ inhibits new events without waiting in the control request handler.
   configured limits match. Both limits and offsets use 5 km/h increments, offsets
   range from -30 to +30 and targets from 5 to 145. Only an active metric cruise
   session with fresh ACTIVE_FSD (state 6) in passthrough may issue one 0x3C2 switch event from a fresh idle template.
-  On forpanda, a deficit of at least 5 km/h requests a right-switch tilt (+5).
-  A deficit of 1 to <5 km/h requests a +1 scroll. Never request a decrease. Each event requires matching signed
-  feedback within 1.2 s and at least 500 ms between requests. The tilt mapping
-  is inferred from recorded button activity and requires physical bench validation.
+  Send within 20 ms of a native mux-1 idle frame. Set the right scroll count
+  (byte 3, bits 0–5) to +5 for a deficit of at least 5 km/h or +1 for 1 to <5 km/h.
+  Leave the tilt switches unchanged. Never request a decrease. Each event requires
+  matching feedback within 1.2 s and at least 500 ms between requests.
   Only the two observed idle layouts (29 55 00 00 00 00 00 80/40) qualify.
   A right wheel tilt, press or scroll pauses control until cruise exits.
   The 0x286 cruise setting must acknowledge a step before the next one. Manual

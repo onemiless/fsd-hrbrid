@@ -53,7 +53,7 @@
 #if FSD_PASSIVE_LISTEN_ONLY
 #define FSD_FW_VERSION_STR "fsd-hybrid-black-listen"
 #elif FSD_ALLOW_M3_COOP
-#define FSD_FW_VERSION_STR "fsd-hybrid-black-m3.4.3"
+#define FSD_FW_VERSION_STR "fsd-hybrid-black-m3.4.4"
 #else
 #define FSD_FW_VERSION_STR "fsd-hybrid-black-m2a"
 #endif
@@ -470,15 +470,15 @@ static inline void fsd_fw_on_can_rx(FsdFw *fw, const CANPacket_t *rx, uint32_t n
   const bool rtr = (rx->meta & CAN_META_RTR) != 0U;
   fw->rx_rtr_cnt += rtr ? 1U : 0U;
 
-  CANPacket_t tx = *rx;
+  CANPacket_t tx;
   bool modified = false;
+  const bool classic_data = (rx->fd == 0U) && !rtr;
   int dest = FSD_BUS_DROP;
   bool is_x488 = false;
-  FsdCanPacket x488_pkt = {0};
+  FsdCanPacket pkt = {0};
   int32_t x488_orig_01deg = 0;
 
-  if ((rx->fd == 0U) && !rtr) {
-    FsdCanPacket pkt = {0};
+  if (classic_data) {
     pkt.addr = (uint16_t)(rx->addr & 0xFFFFU); /* core ignores extended frames */
     pkt.bus = bus;
     pkt.len = len;
@@ -498,33 +498,29 @@ static inline void fsd_fw_on_can_rx(FsdFw *fw, const CANPacket_t *rx, uint32_t n
     }
 
     dest = fsd_hybrid_process_rx_and_fwd(&fw->ctx, &pkt);
-    if ((bus == FSD_BUS_VEHICLE) && !pkt.extended && !rx->returned && !rx->rejected &&
-        fw->can_ready && fw->harness_status != FSD_FW_HARNESS_NC) {
-      fw->vehicle_seen = true;
-      fw->vehicle_seen_us = now_us;
+    if ((bus == FSD_BUS_VEHICLE) && !pkt.extended && !rx->returned && !rx->rejected) {
+      if (fw->can_ready && fw->harness_status != FSD_FW_HARNESS_NC) {
+        fw->vehicle_seen = true;
+        fw->vehicle_seen_us = now_us;
 #ifdef FSD_BLACK_PANDA
-      if (fw->allow_m3_coop && !FSD_PASSIVE_LISTEN_ONLY && (pkt.addr == 0x3DFU) && (len == 8U)) {
-        fsd_fw_touch(fw, pkt.data[3], now_us);
-      }
+        if (fw->allow_m3_coop && !FSD_PASSIVE_LISTEN_ONLY && (pkt.addr == 0x3DFU) && (len == 8U)) {
+          fsd_fw_touch(fw, pkt.data[3], now_us);
+        }
 #endif
+      }
+      if (fw->vehicle_active && !fw->vehicle_failed && fw->relay_settled && fw->ctx.intercept_settled && fw->ctx.ignition_drive) {
+        if (fw->assist_flags & 1U) {
+          fsd_ambient_rx(&fw->ambient, &pkt);
+        }
+        FsdCanPacket wheel;
+        if ((fw->assist_flags & 2U) && (len == 8U) &&
+            fsd_speed_wheel(&fw->wheel, &fw->ctx, &pkt, fsd_fw_speed_target(fw), &wheel)) {
+          fsd_fw_vehicle_tx(fw, &wheel);
+        }
+      }
     }
-    if (fw->vehicle_active && !fw->vehicle_failed && fw->relay_settled && fw->ctx.intercept_settled && fw->ctx.ignition_drive &&
-        (bus == FSD_BUS_VEHICLE) && !pkt.extended && !rx->returned && !rx->rejected) {
-      if (fw->assist_flags & 1U) {
-        fsd_ambient_rx(&fw->ambient, &pkt);
-      }
-      FsdCanPacket wheel;
-      if ((fw->assist_flags & 2U) && fsd_speed_wheel(&fw->wheel, &fw->ctx, &pkt, fsd_fw_speed_target(fw), &wheel)) {
-        fsd_fw_vehicle_tx(fw, &wheel);
-      }
-    }
-    memcpy(tx.data, pkt.data, len);
-    modified = memcmp(tx.data, rx->data, len) != 0;
-    if (is_x488) {
-      x488_pkt = pkt;
-      if (fw->ctx.state == HYBRID_STATE_COOP_ACTIVE) {
-        fsd_fw_recheck_maintenance(fw, now_us);
-      }
+    if (is_x488 && (fw->ctx.state == HYBRID_STATE_COOP_ACTIVE)) {
+      fsd_fw_recheck_maintenance(fw, now_us);
     }
   } else if (fsd_hybrid_want_relay_intercept(&fw->ctx)) {
     dest = (bus == FSD_BUS_PARTY)    ? (int)FSD_BUS_AP_PARTY
@@ -538,6 +534,11 @@ static inline void fsd_fw_on_can_rx(FsdFw *fw, const CANPacket_t *rx, uint32_t n
   fsd_fw_release_relay_if_unwanted(fw);
 
   if ((dest >= 0) && fw->relay_engaged) {
+    tx = *rx;
+    modified = classic_data && (memcmp(pkt.data, rx->data, len) != 0);
+    if (modified) {
+      memcpy(tx.data, pkt.data, len);
+    }
     tx.bus = (unsigned int)dest;
     tx.returned = 0U;
     tx.rejected = 0U;
@@ -550,7 +551,7 @@ static inline void fsd_fw_on_can_rx(FsdFw *fw, const CANPacket_t *rx, uint32_t n
       }
       if (is_x488 && ((uint8_t)dest == FSD_BUS_PARTY)) {
         fw->x488_tx_inflight_cnt++;
-        fw->x488_last_queued = x488_pkt;
+        fw->x488_last_queued = pkt;
         fw->x488_last_orig_01deg = x488_orig_01deg;
         fw->x488_last_ctrl_type = fw->ctx.last_steer_ctrl.logical_ctrl_type;
       }
@@ -559,7 +560,7 @@ static inline void fsd_fw_on_can_rx(FsdFw *fw, const CANPacket_t *rx, uint32_t n
       fsd_fw_forward_failed(fw);
       if (is_x488) {
         /* Emit explicit drop record so offline logs never mistake the pre-enqueue event for delivery */
-        fsd_hybrid_emit_steer_event(&fw->ctx, &x488_pkt, x488_orig_01deg, FSD_BUS_DROP, false,
+        fsd_hybrid_emit_steer_event(&fw->ctx, &pkt, x488_orig_01deg, FSD_BUS_DROP, false,
                                     fw->ctx.last_steer_ctrl.logical_ctrl_type, FSD_GUARD_FWD_TX_FAILED);
       }
       dest = FSD_BUS_DROP;
@@ -571,10 +572,9 @@ static inline void fsd_fw_on_can_rx(FsdFw *fw, const CANPacket_t *rx, uint32_t n
   fsd_fw_mirror(fw, rx);
   /* Queued-for-TX mirror for modified frames (hardware wire completion tracked in can_tx_done_cnt) */
   if ((dest >= 0) && modified) {
-    CANPacket_t receipt = tx;
-    receipt.returned = 1U;
-    can_wire_set_checksum(&receipt);
-    fsd_fw_mirror(fw, &receipt);
+    tx.returned = 1U;
+    can_wire_set_checksum(&tx);
+    fsd_fw_mirror(fw, &tx);
   }
 }
 

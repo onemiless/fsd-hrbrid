@@ -1462,8 +1462,8 @@ static void test_vehicle_assist(void) {
   ASSERT_EQ(fsd_fw_speed_target(&fw), 35U);
   ASSERT_EQ(hw.last_tx_bus, 1U);
   ASSERT_EQ(hw.last_tx.addr, 0x3C2U);
-  ASSERT_EQ(hw.last_tx.data[1], 0x59U);
-  ASSERT_EQ(hw.last_tx.data[3], 0U);
+  ASSERT_EQ(hw.last_tx.data[1], 0x55U);
+  ASSERT_EQ(hw.last_tx.data[3], 5U);
   ASSERT_TRUE(can_wire_check_checksum(&hw.last_tx));
   ctrl(&fw, 0xAAU, 0U, 0U, resp, sim.now_us);
   ctrl(&fw, 0xABU, 3U, 0U, resp, sim.now_us);

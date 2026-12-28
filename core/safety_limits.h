@@ -293,11 +293,12 @@ static inline bool fsd_safety_all_healthy(const FsdSafetyMonitor *mon) {
 
 /* Every critical slot valid AND received within its tight per-message coop deadline */
 static inline bool fsd_safety_coop_fresh(const FsdSafetyMonitor *mon, uint32_t now_us) {
-  if (!fsd_safety_all_healthy(mon)) {
+  if (mon->speed_mismatch) {
     return false;
   }
   for (uint8_t i = 0U; i < FSD_RX_SLOT_COUNT; i++) {
-    if (fsd_elapsed_us(now_us, mon->slots[i].last_ts_us) > mon->slots[i].coop_fresh_us) {
+    const FsdRxSlot *slot = &mon->slots[i];
+    if (!fsd_safety_slot_valid(slot) || (fsd_elapsed_us(now_us, slot->last_ts_us) > slot->coop_fresh_us)) {
       return false;
     }
   }
