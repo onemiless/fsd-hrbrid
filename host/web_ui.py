@@ -466,7 +466,7 @@ class Handler(BaseHTTPRequestHandler):
   def do_POST(self):
     try:
       path = urlsplit(self.path).path
-      if path not in ("/api/coop", "/api/driver-view", "/api/nag", "/api/arm-policy", "/api/assist"):
+      if path not in ("/api/coop", "/api/driver-view", "/api/nag", "/api/arm-policy", "/api/assist", "/api/reset-settings"):
         return self._err(404, "not found")
       # application/json forces a CORS preflight, so a foreign web page cannot flip the mode
       if self.headers.get("Content-Type", "").split(";")[0].strip().lower() != "application/json":
@@ -481,6 +481,16 @@ class Handler(BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(n))
       except ValueError:
         return self._err(400, "invalid JSON")
+      if path == "/api/reset-settings":
+        live = self.dash.live()
+        token = live.get("assist", {}).get("reset_token")
+        if not live["connected"] or not token or body != {"reset_token": token}:
+          return self._err(409, "请重新连接并确认当前 Panda")
+        st = live["status"]
+        if not st or st["state"] != 0 or st["relay_driven"] or st["flags"] & 4:
+          return self._err(409, "请停车并进入旁路后再恢复设置")
+        common.atomic_write_json(self.dash.data_dir / common.RESET_SETTINGS_FILE, token)
+        return self._json({"queued": True})
       if path == "/api/assist":
         try:
           common.write_assist(self.dash.data_dir, body)
@@ -732,6 +742,8 @@ body.stale #charts,body.stale aside>.card:not(#assist){opacity:.4;filter:graysca
 <output id="assistState">等待读取</output>
 <output id="savedRules"></output>
 <button type="button" id="assistReload">重新读取</button> <span id="changeHint"></span>
+<button type="button" id="resetSettings" hidden>恢复出厂设置</button>
+<output id="resetResult"></output>
 <form id="assistForm"><fieldset id="assistFields" disabled>
 <label><input type="checkbox" id="ambient">氛围灯盲区提醒 · Blind Spot</label>
 <div class="lights">
@@ -987,14 +999,27 @@ function assistStatus(live){
   const a=live?.assist, actual=a?.actual, state=$("assistState");
   $("assistFields").disabled=$("assistSave").disabled=!baseline||assistSaving;
   $("assistReload").disabled=assistSaving;
+  $("resetSettings").hidden=!a?.reset_token;
+  const bypass=live?.status?.state===0&&!live.status.relay_driven&&!(live.status.flags&4);
+  $("resetSettings").disabled=assistSaving||!!resetPending||!bypass;
+  $("resetSettings").title=bypass?"":"停车并进入旁路后可恢复设置";
+  if(resetPending&&resetPending!==a?.reset_token){
+    $("resetResult").textContent=a?.reset_gate===0?"已恢复默认设置":a?.reset_gate?"恢复请求被拒绝，请确认停车状态":"连接已变更，请检查回读";
+    resetPending=null;
+  }
   $("lightState").textContent=!a?.lighting_supported?"亮度与颜色可预设，需 Panda 3.3.1 或更新版本同步":
     actual?"Panda 回读 · 白天 "+actual.day_pct+"% / 夜间 "+actual.night_pct+"% / "+actual.color:"等待灯光参数回读";
   state.classList.toggle("synced",!!a?.supported&&!!actual&&!a.pending);
-  if(!live) state.textContent="Panda 离线 · 可预设，连接后等待同步";
+  if(!live) state.textContent="Panda 离线 · 支持断电保存的 Black Panda 重连时以设备配置为准";
   else if(!a?.supported) state.textContent="当前固件不支持";
   else if(!actual) state.textContent="等待 Panda 回读";
   else state.textContent=(a.pending?"待同步":"已同步")+" · Panda 盲区灯"+(actual.ambient?"开":"关")+
     " / 自动调速"+(actual.auto_speed?"开":"关")+" / "+Object.keys(actual.offsets).length+" 条规则";
+  if(a?.flash_state!=null){
+    const waiting=a.pending||live.coop_control?.pending||live.nag_control?.pending||assistSaving;
+    if(a.flash_state||!waiting)state.textContent+=" · "+["设备当前设置已持久化","等待停车并进入旁路后写入 Flash","Flash 写入失败，断电可能丢失修改"][a.flash_state];
+    if(a.flash_state)state.classList.remove("synced");
+  }
   if(actual && (actual.ambient || actual.auto_speed)){
     const flags=live.status?.flags||0;
     const reason=(flags&4096)?"CAN 1 异常":!(flags&2048)?"等待 CAN 1 与继电器就绪":(flags&8192)?"调速暂停":"";
@@ -1031,7 +1056,7 @@ $("assistAdd").onclick=()=>{
 };
 function savedSettings(conf){
   const rules=Object.entries(conf.offsets).map(([l,d])=>l+(d<0?"":"+")+d+" → "+(+l+d));
-  $("savedRules").textContent="已保存 "+rules.length+" 条规则"+(rules.length?" · "+rules.join("， "):"");
+  $("savedRules").textContent="主机记录 "+rules.length+" 条规则"+(rules.length?" · "+rules.join("， "):"");
   if(assistSaving||JSON.stringify(conf)===baseline)return;
   if(dirty){
     $("changeHint").textContent="设备配置已更新，保留了未保存修改";
@@ -1055,6 +1080,19 @@ async function reloadAssist(force){
   }catch(e){$("assistMsg").textContent="读取失败 "+e.message}
 }
 $("assistReload").onclick=()=>reloadAssist(true);
+let resetPending=null;
+$("resetSettings").onclick=async()=>{
+  const token=assistLive?.assist?.reset_token;
+  if(!token||!confirm("恢复当前 Panda 的混控、提醒模式、速度编排和氛围灯出厂设置？未保存的修改将丢失。"))return;
+  $("resetSettings").disabled=true;
+  try{
+    const res=await fetch("/api/reset-settings",{method:"POST",headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({reset_token:token})});
+    if(!res.ok)throw new Error((await res.json()).error);
+    dirty=false;baseline=null;resetPending=token;
+    $("resetResult").textContent="等待 Panda 确认";
+  }catch(e){$("resetResult").textContent=e.message}
+};
 $("assist").ontoggle=()=>{if($("assist").open)reloadAssist(false)};
 $("assistForm").onsubmit=async e=>{
   e.preventDefault();
@@ -1077,7 +1115,8 @@ $("assistForm").onsubmit=async e=>{
     const res=await fetch("/api/assist",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(config)});
     if(!res.ok)throw new Error((await res.json()).error);
     dirty=false;assistSaving=false;baseline=null;savedSettings(config);
-    msg.textContent=assistLive?.assist?.supported?"设置已保存，生效情况请看 Panda 回读":"预设已保存，等待支持此功能的 Panda 同步";
+    if(assistLive?.assist?.reset_token)assistLive={...assistLive,assist:{...assistLive.assist,pending:true}};
+    msg.textContent=assistLive?.assist?.supported?"已提交，请检查 Panda 回读和写入状态":"已记录主机预设";
   }catch(e){msg.textContent="保存失败 "+e.message}
   finally{assistSaving=false;assistStatus(assistLive)}
 };

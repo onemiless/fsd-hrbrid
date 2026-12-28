@@ -761,6 +761,15 @@ class PandaMonitorClient:
   def get_status(self):
     return protocol.FW_STATUS.unpack(self._exact(0xA2, 64))
 
+  def settings_status(self):
+    state = self._exact(0xAC, 1)[0]
+    if state not in (0, 1, 2):
+      raise ProtocolError(f"invalid settings status {state}")
+    return state
+
+  def reset_settings(self):
+    return _gate(self._ctl(0xAD, 0x5253, 0, 1))
+
   def pop_telemetry(self):
     """Pop one FsdTelemetryV1 (two-chunk 0xA0), or None when the ring is empty."""
     a = self._ctl(0xA0, 0, 0, 64)

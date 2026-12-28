@@ -13,7 +13,7 @@ Order (nothing touches flash before every check has passed):
   4. reconnect only to the same Panda (PID 0xDDEE, same MCU UID, same hw_type); refuse to start when
      several Pandas are attached and no --uid picks one;
   5. bootstub: echo 0xB0, unlock 0xB1 (prog_ptr must be the app base), erase sectors 1..last_sector
-     (never sector 0, the bootstub, and never sector >= 7, provisioning), write over EP2 in 512 B
+     (never sector 0, Black settings sectors 5/6, or provisioning sectors >= 7), write over EP2 in 512 B
      chunks, check prog_ptr, reset 0xD8;
   6. wait for the same Panda's app, check the 0xD6 version prefix and a CRC-valid 0xA2 FsdFwStatusV1.
 """
@@ -38,7 +38,7 @@ CHUNK = 512
 K = 1024
 F4_SECTORS = [16 * K] * 4 + [64 * K] + [128 * K] * 2
 BOARDS = {
-  3: {"name": "Black (STM32F413)", "base": 0x08004000, "sectors": F4_SECTORS},
+  3: {"name": "Black (STM32F413)", "base": 0x08004000, "sectors": F4_SECTORS[:5]},
   6: {"name": "Dos (STM32F413)", "base": 0x08004000, "sectors": F4_SECTORS},
   9: {"name": "Tres (STM32H725)", "base": 0x08020000, "sectors": [128 * K] * 7},
 }
@@ -75,9 +75,8 @@ def validate_image(img, pub_path):
 def last_sector_for(size, sectors):
   """Panda's rule: the first sector whose cumulative app size (from sector 1) exceeds the image."""
   last = next((i + 1 for i, v in enumerate(accumulate(sectors[1:])) if v > size), -1)
-  if not 1 <= last < 7:
-    raise FlashError(f"image of {size} B needs last_sector {last}: must be 1..6 "
-                     "(sector 0 = bootstub, sector >= 7 = provisioning)")
+  if not 1 <= last < len(sectors):
+    raise FlashError(f"image of {size} B exceeds application sectors 1..{len(sectors) - 1}")
   return last
 
 
@@ -86,14 +85,15 @@ ERASE_TIMEOUT_MS = 5000   # F413 128 KiB sector erase is up to ~2 s; H7 128 KiB 
 WRITE_TIMEOUT_MS = 2000
 
 
-def wait_for(open_fn, timeout_s, what):
+def wait_for(open_fn, timeout_s, what, *, pinned=False):
   deadline = time.monotonic() + timeout_s
   while True:
     try:
       return open_fn()
-    except pc.AmbiguousPanda:
-      raise
-    except pc.TransportError:
+    except pc.TransportError as e:
+      # USB reset may briefly show two instances of one UID. Never select either.
+      if isinstance(e, pc.AmbiguousPanda) and not pinned:
+        raise
       if time.monotonic() > deadline:
         raise FlashError(f"timed out waiting for {what}") from None
       time.sleep(0.25)
@@ -181,6 +181,31 @@ def _is_flasher_reply(r):
   return len(r) == 12 and r[4:8] == FLASHER_MAGIC
 
 
+class LegacyBlackBootstub(pc.LibUsbTransport):
+  """Legacy BBAA:DDEE exposes board type in bcdDevice instead of request C1."""
+
+  def __init__(self, uid):
+    pc.UsbInterface.__init__(self, 0xBBAA, (pc.BOOTSTUB_PID,), uid)
+    self.timeout_ms = 500
+    try:
+      desc = ctypes.create_string_buffer(pc.USB_DEVICE_DESC.size)
+      if self.lib.libusb_get_device_descriptor(self.lib.libusb_get_device(self.h), desc) != 0:
+        raise pc.TransportError("cannot read legacy bootstub descriptor")
+      if pc.USB_DEVICE_DESC.unpack(desc.raw)[7:10] != (0xBBAA, pc.BOOTSTUB_PID, 0x0300):
+        raise FlashError("unexpected USB descriptor for legacy Black bootstub")
+      _bootstub_cmd(self, 0xC1, ok_values=(0,))
+      self.hw_type = 3
+    except BaseException:
+      self.close()
+      raise
+
+
+def _read_hw(t):
+  if isinstance(t, LegacyBlackBootstub):
+    return bytes([t.hw_type])
+  return t.control_in(0xC1, 0, 0, 1)
+
+
 def read_uid(t):
   """The Panda's 12-byte MCU UID: the transport's (USB iSerialNumber / SPI info) cross-checked with
   0xC3. A bootstub without 0xC3 answers with a generic flasher reply, which is ignored."""
@@ -204,7 +229,7 @@ def open_pinned(open_fn, pid, uid, hw):
     got = read_uid(t)
     if got != uid:
       raise FlashError(f"reconnected to UID {got.hex()}, expected {uid.hex()}: refusing")
-    h = t.control_in(0xC1, 0, 0, 1)
+    h = _read_hw(t)
     if h != bytes([hw]):
       raise FlashError(f"reconnected Panda reports hw_type {h.hex()}, expected {hw}: refusing")
   except BaseException:
@@ -229,7 +254,7 @@ def flash(img, open_fn, pub_path=DEFAULT_PUB, dry_run=False, skip_enter=False, l
   pids = (pc.BOOTSTUB_PID,) if skip_enter else (pc.APP_PID, pc.BOOTSTUB_PID)
   t = open_fn(pids, uid)
   try:
-    hw = t.control_in(0xC1, 0, 0, 1)
+    hw = _read_hw(t)
     if len(hw) != 1 or hw[0] not in BOARDS:
       raise FlashError(f"unexpected hw_type reply {hw.hex()}")
     if hw[0] != img_hw:
@@ -266,8 +291,8 @@ def flash(img, open_fn, pub_path=DEFAULT_PUB, dry_run=False, skip_enter=False, l
         t = None
       log("waiting for the bootstub softloader (0xDDEE) of the same Panda")
       t = wait_for(lambda: open_pinned(open_fn, pc.BOOTSTUB_PID, target_uid, img_hw), wait_s,
-                   f"Panda {target_uid.hex()} to re-enumerate as the bootstub (3801:ddee)")
-    elif t.control_in(0xC1, 0, 0, 1) != bytes([img_hw]):
+                   f"Panda {target_uid.hex()} to re-enumerate as the bootstub", pinned=True)
+    elif _read_hw(t) != bytes([img_hw]):
       raise FlashError("bootstub hw_type differs from the image: refusing")
 
     _bootstub_cmd(t, 0xB0)
@@ -294,7 +319,7 @@ def flash(img, open_fn, pub_path=DEFAULT_PUB, dry_run=False, skip_enter=False, l
     t = None
 
     log("waiting for the app (0xDDCC) of the same Panda")
-    t = wait_for(lambda: open_pinned(open_fn, pc.APP_PID, target_uid, img_hw), wait_s, "the flashed app")
+    t = wait_for(lambda: open_pinned(open_fn, pc.APP_PID, target_uid, img_hw), wait_s, "the flashed app", pinned=True)
     client = pc.PandaMonitorClient(t)
     version = client.get_version()
     if not version.startswith(expect_version):
@@ -322,9 +347,18 @@ def main(argv=None):
                   "required when more than one Panda is attached")
   ap.add_argument("--expect-version", default="fsd-hybrid-", help="required 0xD6 version prefix after flashing")
   args = ap.parse_args(argv)
+
+  def open_link(pids, uid):
+    try:
+      return pc.open_transport(args.transport, pids, uid)
+    except pc.NoPanda:
+      if args.transport != "usb" or not args.uid or pids != (pc.BOOTSTUB_PID,):
+        raise
+      return LegacyBlackBootstub(uid)
+
   try:
     img = Path(args.image).read_bytes()
-    return flash(img, lambda pids, uid: pc.open_transport(args.transport, pids, uid), args.pub,
+    return flash(img, open_link, args.pub,
                  dry_run=args.dry_run, skip_enter=args.skip_bootstub_enter, uid=args.uid,
                  expect_version=args.expect_version, gpio_bootstub=args.gpio_bootstub)
   except (FlashError, protocol.ProtocolError, OSError) as e:  # TransportError is an OSError

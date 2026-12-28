@@ -49,11 +49,16 @@
 #error "FSD_DEFAULT_COOP_ENABLED requires FSD_ALLOW_M3_COOP=1 and FSD_PASSIVE_LISTEN_ONLY=0"
 #endif
 
+#if defined(FSD_BLACK_PANDA) && FSD_DEFAULT_COOP_ENABLED
+#define FSD_BLACK_SETTINGS 1
+#include "firmware/app/settings_store.h"
+#endif
+
 #ifdef FSD_BLACK_PANDA
 #if FSD_PASSIVE_LISTEN_ONLY
 #define FSD_FW_VERSION_STR "fsd-hybrid-black-listen"
 #elif FSD_ALLOW_M3_COOP
-#define FSD_FW_VERSION_STR "fsd-hybrid-black-m3.4.5"
+#define FSD_FW_VERSION_STR "fsd-hybrid-black-m3.4.8"
 #else
 #define FSD_FW_VERSION_STR "fsd-hybrid-black-m2a"
 #endif
@@ -238,6 +243,10 @@ typedef struct {
   uint8_t vehicle_pending_ticks;
   uint8_t assist_flags;
 #ifdef FSD_BLACK_PANDA
+#ifdef FSD_BLACK_SETTINGS
+  FsdSettingsStore *store;
+  bool settings_error;
+#endif
   uint8_t touch_peak;
   uint32_t touch_us;
 #endif
@@ -258,7 +267,23 @@ static inline void fsd_fw_put_u32(uint8_t *dst, uint32_t v) {
   dst[3] = (uint8_t)(v >> 24U);
 }
 
-/* Boot pass-through (cfg.enabled = 0) unless FSD_DEFAULT_COOP_ENABLED; config changes are RAM-only */
+#ifdef FSD_BLACK_SETTINGS
+static inline void fsd_black_defaults(FsdFw *fw, FsdHybridConfig *cfg) {
+  cfg->enabled = 1U;
+  cfg->nag_mode = FSD_NAG_MODE_SL;
+  fw->assist_flags = 3U;
+  fw->lamp_style = (FsdLampStyle){40U, 10U, {255U, 0U, 0U}};
+  memset(fw->offsets, 0, sizeof(fw->offsets));
+  fw->offsets[30 / 5 - 1] = 20;
+  fw->offsets[40 / 5 - 1] = 20;
+  fw->offsets[50 / 5 - 1] = 20;
+  fw->offsets[60 / 5 - 1] = 20;
+  fw->offsets[70 / 5 - 1] = 15;
+  fw->offsets[90 / 5 - 1] = 10;
+}
+
+#include "firmware/app/black_settings.h"
+#endif
 FSD_FW_STATIC_ASSERT(sizeof(FsdLampStyle) == 5U, lamp_wire_size);
 static inline void fsd_fw_init(FsdFw *fw, const FsdFwHal *hal, uint8_t hw_type) {
   memset(fw, 0, sizeof(*fw));
@@ -269,17 +294,7 @@ static inline void fsd_fw_init(FsdFw *fw, const FsdFwHal *hal, uint8_t hw_type) 
   fw->allow_m3_coop = (FSD_ALLOW_M3_COOP != 0);
   FsdHybridConfig cfg = (FSD_DEFAULT_COOP_ENABLED != 0) ? fsd_config_default_m3() : fsd_config_default_passthrough();
 #if defined(FSD_BLACK_PANDA) && FSD_DEFAULT_COOP_ENABLED
-  fw->assist_flags = 3U;
-  fw->lamp_style.day_pct = 40U;
-  fw->lamp_style.night_pct = 10U;
-  memset(fw->offsets, 0, sizeof(fw->offsets));
-  fw->offsets[30 / 5 - 1] = 20;
-  fw->offsets[40 / 5 - 1] = 20;
-  fw->offsets[50 / 5 - 1] = 20;
-  fw->offsets[60 / 5 - 1] = 20;
-  fw->offsets[70 / 5 - 1] = 15;
-  fw->offsets[90 / 5 - 1] = 10;
-  cfg.nag_mode = FSD_NAG_MODE_SL;
+  fsd_black_defaults(fw, &cfg);
   for (unsigned i = 0U; i < FSD_OVERRIDE_CAP_POINTS; ++i) {
     cfg.override_cap_deg[i] *= 1.1f;
   }
@@ -841,6 +856,26 @@ static inline uint32_t fsd_fw_on_host_control(FsdFw *fw, uint8_t transport, uint
       }
       break;
 
+#ifdef FSD_BLACK_SETTINGS
+    case 0xACU:
+      resp[0] = fsd_black_settings_status(fw);
+      n = 1U;
+      break;
+    case 0xADU:
+      if (param1 != 0x5253U || param2 != 0U) {
+        n = fsd_fw_gate_reply(FSD_HOST_ERR_UNKNOWN_CMD, resp);
+      } else if (!fsd_black_can_save(fw, now_us)) {
+        n = fsd_fw_gate_reply(FSD_HOST_ERR_LOCKED_DRIVING, resp);
+      } else {
+        fsd_black_defaults(fw, &ctx->cfg);
+        fsd_tesla_nag_reset(&ctx->nag);
+        fsd_config_seal(&ctx->cfg);
+        fw->cfg_stage = ctx->cfg;
+        memset(fw->staging, 0, sizeof(fw->staging));
+        n = fsd_fw_gate_reply(FSD_HOST_OK, resp);
+      }
+      break;
+#endif
     case FSD_REQ_ASSIST_READ:
       resp[0] = fw->assist_flags;
       memcpy(resp + 1, fw->offsets, sizeof(fw->offsets));

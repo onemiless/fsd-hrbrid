@@ -19,6 +19,7 @@ TESTS=(
   test_ambient
   test_speed_wheel
   test_black_panda
+  test_settings_store
   test_relay_hal
 )
 
@@ -83,7 +84,7 @@ else
 fi
 
 echo "==> [7/7] M2b host tools (stdlib-only monitor, web UI, video recorder, flasher) + deploy scripts"
-(cd "${ROOT}" && python3 -m unittest tests/test_host_tools.py tests/test_assist_sync.py tests/test_web_assist.py tests/test_screen_assist.py -v)
+(cd "${ROOT}" && python3 -m unittest tests/test_host_tools.py tests/test_black_flash.py tests/test_assist_sync.py tests/test_web_assist.py tests/test_screen_assist.py -v)
 for sh in "${ROOT}"/host/scripts/*.sh; do bash -n "${sh}"; done
 
 echo "==> All checks passed."

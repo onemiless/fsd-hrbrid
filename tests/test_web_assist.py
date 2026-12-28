@@ -46,6 +46,16 @@ class TestWebAssist(unittest.TestCase):
           common.write_assist(td, modified)
           self.assertEqual(request(path="live")["assist_saved"], modified)
           self.assertEqual(request(), modified)
+          live["assist"]["reset_token"] = "connection-token"
+          live["status"].update(state=0, relay_driven=0)
+          for token, flags in (("stale", 0), ("connection-token", 4)):
+            live["status"]["flags"] = flags
+            with self.assertRaises(urllib.error.HTTPError) as error:
+              request({"reset_token": token}, "reset-settings")
+            self.assertEqual(error.exception.code, 409)
+            error.exception.close()
+          live["status"]["flags"] = 0
+          self.assertTrue(request({"reset_token": "connection-token"}, "reset-settings")["queued"])
         finally:
           server.shutdown()
           worker.join()

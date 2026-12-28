@@ -20,6 +20,7 @@ import csv
 import json
 import math
 import os
+import secrets
 import signal
 import struct
 import sys
@@ -298,6 +299,9 @@ class MonitorDaemon:
     self.assist_supported = protocol.fw_supports_assist(info["fw_version"])
     self.lighting_supported = protocol.fw_supports_assist(info["fw_version"], minimum=(3, 1))
     self.assist_refused = None
+    persistent = info["hw_type"] == 3 and protocol.fw_supports_assist(info["fw_version"], minimum=(4, 8))
+    self.reset_token = secrets.token_hex(16) if persistent else None
+    self.reset_gate = None
     self.arm_supported = protocol.fw_supports_arm_policy(info["fw_version"])
     self.arm_clear_pending = not self.arm_supported
     self.log(f"monitor: connected {info} session={self.live.session}")
@@ -463,6 +467,14 @@ class MonitorDaemon:
   def _sync_config(self, c, st):
     """Sync mode changes in one 0xA6 request and refresh status on success.
     Gate 2/3 latches per request key until a new request or reconnect."""
+    adopt = self.reset_token and self.live.assist["actual"] is None
+    if self.reset_token and common.read_json(self.data_dir / common.RESET_SETTINGS_FILE) == self.reset_token:
+      # One request per token, never replayed on reconnect or with another Panda.
+      self.reset_token = secrets.token_hex(16)
+      self.reset_gate = c.reset_settings()
+      if self.reset_gate == 0:
+        st = protocol.describe_status(c.get_status())
+        adopt = True
     cc = coop_idle(common.read_coop_control(self.data_dir))
     nc = nag_idle(common.read_nag_control(self.data_dir))
     ac = arm_idle(common.read_arm_policy(self.data_dir))
@@ -473,6 +485,15 @@ class MonitorDaemon:
       ac["actual"] = bool(status["flags"] & FLAG_ARM_WHILE_AP)
       cc["maint_unlocked"] = nc["maint_unlocked"] = bool(status["flags"] & FLAG_MAINT_UNLOCKED)
     refresh(st)
+
+    # A Black Panda owns its persisted settings. Only a subsequent host edit is a command.
+    if self.reset_token:
+      if (adopt or cc["actual"] != self.live.coop_control["actual"]) and cc["desired"] != cc["actual"]:
+        rec = common.write_coop_control(self.data_dir, cc["actual"], "panda")
+        cc.update(desired=cc["actual"], source="panda", updated_wall_s=rec["updated_wall_s"])
+      if (adopt or nc["actual"] != self.live.nag_control["actual"]) and nc["desired"] != nc["actual"]:
+        rec = common.write_nag_control(self.data_dir, nc["actual"], "panda")
+        nc.update(desired=nc["actual"], source="panda", updated_wall_s=rec["updated_wall_s"])
 
     coop_change = cc["desired"] is not None and cc["desired"] != cc["actual"]
     nag_change = nc["desired"] is not None and nc["desired"] != nc["actual"]
@@ -574,7 +595,13 @@ class MonitorDaemon:
       desired = common.read_assist(self.data_dir)
       try:
         actual = pc.read_assist(c._t, self.lighting_supported)
-        if self.live.info["hw_type"] == 3 and not (self.data_dir / common.ASSIST_FILE).exists():
+        if self.reset_token:
+          previous = self.live.assist["actual"]
+          # Touch toggles win without discarding pending parked-only table/colour edits.
+          merged = actual if adopt else dict(desired, **{k: v for k, v in actual.items() if v != previous[k]})
+          if merged != desired or not (self.data_dir / common.ASSIST_FILE).exists():
+            desired = common.write_assist(self.data_dir, merged)
+        elif self.live.info["hw_type"] == 3 and not (self.data_dir / common.ASSIST_FILE).exists():
           desired = actual
         target = desired if self.lighting_supported else dict(desired, **common.LIGHT_DEFAULTS)
         if st["harness_status"] and not (st["flags"] & FLAG_MAINT_UNLOCKED):
@@ -597,8 +624,11 @@ class MonitorDaemon:
         actual = None
         self._record_error()
 
+    persistence = {}
+    if self.reset_token and self.assist_supported:
+      persistence = {"flash_state": c.settings_status(), "reset_token": self.reset_token, "reset_gate": self.reset_gate}
     with self.live.lock:
-      self.live.assist = {"actual": actual, "supported": self.assist_supported,
+      self.live.assist = {"actual": actual, "supported": self.assist_supported, **persistence,
                           "lighting_supported": self.assist_supported and self.lighting_supported,
                           "pending": self.assist_supported and actual != desired}
       self.live.coop_control = cc

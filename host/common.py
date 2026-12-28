@@ -19,6 +19,7 @@ COOP_CONTROL_FILE = "coop_control.json"  # user's desired coop mode; monitor_dae
 NAG_CONTROL_FILE = "nag_control.json"    # user's desired nag mode; monitor_daemon applies it while parked
 ARM_POLICY_FILE = "arm_policy.json"      # test option: arm the relay while OEM AP/FSD is active (0xA7)
 ASSIST_FILE = "assist.json"
+RESET_SETTINGS_FILE = "panda_reset.json"
 NAG_MODES = ("off", "kill", "sl")
 QUIET_S = 120.0  # a directory with a file written in the last QUIET_S seconds is still in use
 SESSION_RE = re.compile(r"^\d{8}_\d{6}(?:_\d+)?$")

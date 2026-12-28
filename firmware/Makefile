@@ -56,6 +56,7 @@ endif
 all: black $(DOS_ELF:.elf=.bin) $(TRES_ELF:.elf=.bin) $(DOS_ELF:.elf=.bin.signed) $(TRES_ELF:.elf=.bin.signed)
 
 black: $(BLACK_ELF:.elf=.bin) $(BLACK_ELF:.elf=.bin.signed)
+	@test "$$(wc -c < $(BLACK_ELF:.elf=.bin.signed))" -lt 114688 || { echo "Black image would erase settings sector 5"; exit 1; }
 	python3 tools/verify_signed.py --pubkey $(CERT).pub --base 0x08004000 --raw $< $(BLACK_ELF:.elf=.bin.signed)
 
 $(CONFIG_STAMP):

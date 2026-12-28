@@ -216,7 +216,7 @@ POST `{"mode":"off"|"kill"|"sl"}` to `/api/nag` (same JSON content-type guard as
 
 `monitor_daemon` sends changed COOP and nag selections together at the next status poll
 using `0xA6` (M3.2.7+), and syncs the optional direct relay arming test toggle (`arm_policy.json`,
-`POST /api/arm-policy`) using `0xA7` (M3.2.8+). On the Panda MCU these runtime selections live in
+`POST /api/arm-policy`) using `0xA7` (M3.2.8+). Black M3.4.8+ stores COOP, nag and assist settings on the device and updates the host on connection and touch changes. Wait for Flash confirmation in the driving settings panel before disconnecting power. The direct arming test flag remains volatile on the device. On older models these runtime selections live in
 RAM (reset restores build defaults), while `monitor_daemon` persists the user's selections in
 `coop_control.json`, `nag_control.json`, and `arm_policy.json` and re-applies them across
 reconnects and drives until turned off. Older firmware without `0xA7` replies with 0 bytes;

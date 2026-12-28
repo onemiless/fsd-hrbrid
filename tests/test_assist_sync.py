@@ -13,6 +13,13 @@ class AssistPanda(pc.MockPanda):
     self.calls = []
 
   def control(self, t, req, value, index):
+    if req == 0xAC:
+      return b"\x01"
+    if req == 0xAD:
+      self.calls.append((req, value, index))
+      self.saved = bytes([3] + [0] * 29)
+      self.status["flags"] = 0x208
+      return b"\x00"
     if req not in (0xA9, 0xAA, 0xAB):
       return super().control(t, req, value, index)
     self.calls.append((req, value, index))
@@ -59,6 +66,33 @@ class TestAssistSync(unittest.TestCase):
     self.assertEqual(self.p.calls, [(0xA9, 1, 0)])
     common.write_assist(self.root, self.desired)
     self.assertEqual(self.step()["actual"], self.desired)
+
+  def test_black_persistent_touch_and_reset(self):
+    self.p = AssistPanda(b"fsd-hybrid-black-m3.4.8")
+    self.p.hw_type = 3
+    self.p.saved = bytes([3] + [0] * 29)
+    self.p.status["flags"] = 0x208
+    common.write_coop_control(self.root, False, "web_ui")
+    common.write_nag_control(self.root, "off", "web_ui")
+    common.write_assist(self.root, dict(self.desired, auto_speed=False))
+    self.d.connect()
+    state = self.step()
+    self.assertEqual(state["flash_state"], 1)
+    self.assertEqual(self.p.status["flags"], 0x208)
+    self.assertEqual(common.read_assist(self.root), state["actual"])
+    self.p.status["flags"] = 0
+    self.p.saved = bytes(30)
+    self.step()
+    self.assertEqual(common.read_nag_control(self.root)["desired_nag"], "off")
+    self.assertFalse(common.read_coop_control(self.root)["desired_coop"])
+    self.assertFalse(common.read_assist(self.root)["auto_speed"])
+    self.assertEqual(self.p.calls, [(0xA9, 1, 0)] * 2)
+    common.write_assist(self.root, self.desired)
+    self.assertEqual(self.step()["actual"], self.desired)
+    common.atomic_write_json(self.d.data_dir / common.RESET_SETTINGS_FILE, state["reset_token"])
+    self.assertEqual(self.step()["reset_gate"], 0)
+    self.assertEqual(self.step()["actual"], state["actual"])
+    self.assertEqual(self.p.calls.count((0xAD, 0x5253, 0)), 1)
 
   def test_settings(self):
     off = dict(**common.LIGHT_DEFAULTS, ambient=False, auto_speed=False, offsets={})

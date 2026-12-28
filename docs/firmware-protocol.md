@@ -19,7 +19,7 @@ final XOR `0xFFFFFFFF`) over all bytes that come before the `crc32` field.
 - Reset and DFU return `1` during `COOP_ACTIVE` or `COOP_RETURNING`. They are available
   in `BOOT_BYPASS` without CAN evidence, `ARMING_WAIT`, `PASSTHROUGH` and `FAULT_BYPASS`.
   Acceptance does not establish that the vehicle is stationary.
-- Runtime selections (`0xA6`, `0xA7`) are available in every state. All config changes live in RAM.
+- Runtime selections (`0xA6`, `0xA7`) are available in every state. Black M3.4.8+ also persists the user settings described below.
   Reset restores build defaults. M3 may boot with coop enabled via `FSD_DEFAULT_COOP_ENABLED`.
 - **M2a pass-through lock:** M2a images are built with `FSD_ALLOW_M3_COOP=0` (the
   `firmware/Makefile` default). `0xA5` then rejects any staged config with `enabled != 0`
@@ -171,7 +171,7 @@ inhibits new events without waiting in the control request handler.
 
 * Ambient uses a fresh 7-byte 0x679 template and fresh 0x39B blind-spot status.
   Left/right/both, at most 10 Hz for 15 s. Default RGB is #FF0000, day/night
-  brightness defaults to 100/30 percent. From 3.3.1, `0xA9(1,0)` returns the original
+  brightness defaults to 100/30 percent (40/10 on standalone Black M3). From 3.3.1, `0xA9(1,0)` returns the original
   30 bytes followed by day, night, R, G and B (one byte each). Stage these fields
   with `0xAA(0x100..0x104, value)` inside the same transaction as the offset table.
   Brightness must be 0..100 in steps of 5. Color channels are 0..255. Omitted
@@ -179,16 +179,22 @@ inhibits new events without waiting in the control request handler.
 * Speed uses the **vehicle fused limit**, not a separate map feed. Only explicitly
   configured limits match. Both limits and offsets use 5 km/h increments, offsets
   range from -30 to +30 and targets from 5 to 145. Only an active metric cruise
-  session with fresh ACTIVE_FSD (state 6) in passthrough may issue one 0x3C2 switch event from a fresh idle template.
+  session with fresh ACTIVE_FSD (state 6) in passthrough, cooperative steering or return may issue one 0x3C2 switch event from a fresh idle template.
   Send within 20 ms of a native mux-1 idle frame. Set the right scroll count
   (byte 3, bits 0–5) to +5 for a deficit of at least 5 km/h or +1 for 1 to <5 km/h.
-  Leave the tilt switches unchanged. Never request a decrease. Each event requires
-  matching feedback within 1.2 s and at least 500 ms between requests.
+  Leave the tilt switches unchanged. Never request a decrease.
+  Space requests at least 500 ms apart. Recompute the gap from the latest valid
+  0x286 setting. If unchanged, require a new sample timestamped at least 1.2 s
+  after transmission before another request. Timeout alone never authorizes a send.
   Only the two observed idle layouts (29 55 00 00 00 00 00 80/40) qualify.
   A right wheel tilt, press or scroll pauses control until cruise exits.
-  The 0x286 cruise setting must acknowledge a step before the next one. Manual
-  changes and missing or unexpected feedback pause adjustment until cruise exits.
   This feature never rewrites longitudinal control frame 0x2B9.
+
+### Black M3.4.8 standalone settings
+
+USB request `0xAC(0,0)` returns a byte. 0 means committed, 1 means waiting to save and 2 means a storage error. `0xAD(0x5253,0)` restores user defaults and returns a gate result. Check 0xAC after a successful change. Writes require initialized CAN, boot bypass, released relay, no drive ignition and either no harness, maintenance unlock or confirmed fresh ignition-off. Changes during driving take effect in RAM until these conditions hold.
+
+FSD1 stores enabled, nag mode, assist flags, 29 offsets and five lamp bytes in that order. The latest committed CRC-valid copy wins. Touch and host edits share the save path. Black signed images must be smaller than 114688 bytes so normal upgrades never erase sectors 5 or 6.
 
 ### Runtime selections (M3 `fsd-hybrid-m3.3.4`)
 
@@ -197,7 +203,7 @@ inhibits new events without waiting in the control request handler.
 healthy window even while OEM TACC/AP/FSD is active, to test whether direct engagement drops
 FSD. Forwarding remains unmodified through the 100 ms post-split settle window and until a
 fresh post-settle `0x488` TX reference is observed. It never drops a relay that is already armed;
-it only changes the next arming. On the MCU `0xA6`/`0xA7` are RAM-only (reset restores defaults);
+it only changes the next arming. On the MCU `0xA7` is RAM-only. Black M3.4.8+ retains `0xA6` across resets. On other boards
 the host `monitor_daemon` persists user toggles in `coop_control.json`, `nag_control.json`, and
 `arm_policy.json` and re-applies them across reconnects/drives until turned off. Older firmware
 without `0xA7` returns 0 bytes; `monitor_daemon` locks the toggle per connection (`FW OLD`).

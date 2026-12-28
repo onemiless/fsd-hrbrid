@@ -33,6 +33,9 @@ static void fsd_bsp_vehicle_error(void);
 
 #include "firmware/app/hw_iwdg.h"
 #include "firmware/app/hybrid_bridge.h"
+#ifdef FSD_BLACK_SETTINGS
+#include "firmware/app/black_flash.h"
+#endif
 
 // ***************************** state *****************************
 
@@ -297,6 +300,10 @@ static void tick_handler(void) {
     fsd_fw_tick_10hz(&g_fw, microsecond_timer_get(), harness.status, stable && g_can_ready, harness_check_ignition(),
                      (uint16_t)MIN(voltage_mV, 0xFFFFU));
 
+#ifdef FSD_BLACK_SETTINGS
+    fsd_black_save(&g_fw, microsecond_timer_get());
+#endif
+
     // decimated to 1 Hz
     if (loop_counter == 0U) {
       led_set(LED_GREEN, g_fw.relay_engaged);
@@ -363,6 +370,10 @@ int main(void) {
                  _Generic(&g_can_reinit_pending, volatile bool *: 1, default: 0),
                  "CAN startup state must be visible to the tick ISR");
   fsd_fw_init(&g_fw, &fw_hal, hw_type);
+#ifdef FSD_BLACK_SETTINGS
+  // Compaction can exceed the IWDG period. Only run it here, before CAN and the watchdog.
+  fsd_black_restore(&g_fw, &black_store);
+#endif
 
   // Bus 0 / 2 transceivers always on; bus 1 transceiver follows set_can_mode()
   current_board->enable_can_transceiver(1U, true);

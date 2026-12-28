@@ -20,7 +20,7 @@ static inline bool fsd_speed_wheel(FsdSpeedWheel *w, const FsdHybridContext *ctx
   const uint32_t now = rx->ts_us;
   const FsdDiStateMsg *di = &ctx->last_di_state;
   const FsdRxSlot *slot = &ctx->safety.slots[FSD_RX_SLOT_DI_STATE];
-  /* Only a confirmed exit from cruise releases a driver override or lost feedback lock. */
+  /* Only a confirmed exit from cruise releases a driver override lock. */
   if ((di->cruise_state == 1U) && fsd_safety_slot_valid(slot) &&
       (fsd_elapsed_us(now, slot->last_ts_us) <= slot->coop_fresh_us)) {
     *w = (FsdSpeedWheel){0};
@@ -48,25 +48,9 @@ static inline bool fsd_speed_wheel(FsdSpeedWheel *w, const FsdHybridContext *ctx
 
   const uint16_t speed = di->digital_speed_half;
   const uint32_t elapsed = fsd_elapsed_us(now, w->since_us);
-  if (w->pending != 0) {
-    if (elapsed >= 1200000U) {
-      w->blocked = true;
-    } else if (speed != w->observed_half && fsd_safety_slot_valid(slot) &&
-               (fsd_elapsed_us(now, slot->last_ts_us) < elapsed)) {
-      /* An unexpected change may be a driver override. Never fight it. */
-      if ((int)speed - (int)w->observed_half != 2 * w->pending) {
-        w->blocked = true;
-      }
-      w->pending = 0;
-      w->observed_half = speed;
-    }
-  } else if (w->observed_half && (speed != w->observed_half) && fsd_safety_slot_valid(slot)) {
-    w->blocked = true;
-  }
-
   const uint8_t ap = ctx->last_das_status.autopilot_state;
   if (w->blocked || !w->idle.len || (target_kph < 5U) || (target_kph > 145U) ||
-      (ctx->state != HYBRID_STATE_PASSTHROUGH) || ctx->fault_mask || !ctx->harness_ready ||
+      !fsd_hybrid_want_relay_intercept(ctx) || ctx->fault_mask || !ctx->harness_ready ||
       !ctx->ignition_drive || !ctx->intercept_settled || fsd_hybrid_stock_parking(ctx) ||
       (ap != FSD_AP_ACTIVE_FSD) || ctx->aeb_active ||
       ctx->last_das_ctrl.aeb_event || !ctx->last_das_status.fused_speed_limit_kph ||
@@ -80,11 +64,15 @@ static inline bool fsd_speed_wheel(FsdSpeedWheel *w, const FsdHybridContext *ctx
     return false;
   }
   if (w->pending) {
-    return false;
+    // Require a new DI sample after TX. An unchanged setting needs a sample at or after timeout.
+    const uint32_t age = fsd_elapsed_us(now, slot->last_ts_us);
+    if (age >= elapsed || (speed == w->observed_half && elapsed - age < 1200000U)) {
+      return false;
+    }
+    w->pending = 0U;
   }
   if (target_kph != w->target) {
     w->target = target_kph;
-    w->observed_half = speed;
     w->since_us = now;
     return false;
   }
@@ -93,6 +81,7 @@ static inline bool fsd_speed_wheel(FsdSpeedWheel *w, const FsdHybridContext *ctx
   if ((elapsed < 500000U) || (delta < 2) || (fsd_elapsed_us(now, w->idle.ts_us) > 20000U)) {
     return false;
   }
+  w->observed_half = speed;
   w->pending = delta >= 10 ? 5U : 1U;
   w->since_us = now;
   *out = w->idle;
