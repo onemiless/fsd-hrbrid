@@ -27,6 +27,8 @@ int main(void) {
   ASSERT_EQ(fw.ctx.cfg.enabled, 1);
   ASSERT_EQ(fw.ctx.cfg.nag_mode, FSD_NAG_MODE_SL);
   ASSERT_EQ(fw.assist_flags, 3);
+  ASSERT_EQ(fw.lamp_style.day_pct, 40U);
+  ASSERT_EQ(fw.lamp_style.night_pct, 10U);
   const uint8_t profile[][2] = {{30, 50}, {40, 60}, {50, 70}, {60, 80}, {70, 85}, {80, 80}, {90, 100}};
   for (unsigned i = 0; i < sizeof(profile) / sizeof(profile[0]); ++i) {
     fw.ctx.last_das_status.fused_speed_limit_kph = profile[i][0];
@@ -108,5 +110,7 @@ int main(void) {
   rx.data[3] = 0U;
   fsd_fw_on_can_rx(&fw, &rx, sim.now_us += 2000000U);
   ASSERT_EQ(fw.assist_flags, 3);
+  ASSERT_EQ(fw.lamp_style.day_pct, 40U);
+  ASSERT_EQ(fw.lamp_style.night_pct, 10U);
   puts("test_black_panda: OK");
 }

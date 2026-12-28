@@ -3,7 +3,7 @@
 
 int main(void) {
   FsdAmbient a = {0};
-  FsdLampStyle style = {100U, 30U, {255U, 0U, 0U}};
+  FsdLampStyle style = {40U, 10U, {255U, 0U, 0U}};
   FsdHybridContext ctx;
   FsdHybridConfig cfg = fsd_config_default_passthrough();
   fsd_hybrid_init(&ctx, &cfg);
@@ -18,7 +18,7 @@ int main(void) {
   lamp.len = 7U;
   fsd_ambient_rx(&a, &lamp);
   ASSERT_TRUE(fsd_ambient_tick(&a, &style, &ctx, start, &out));
-  const uint8_t left[] = {3U, 255U, 0U, 0U, 158U, 0xAEU, 0xFEU};
+  const uint8_t left[] = {3U, 255U, 0U, 0U, 138U, 0xAEU, 0xFEU};
   ASSERT_EQ(out.addr, 0x679U);
   ASSERT_EQ(out.len, 7U);
   ASSERT_EQ(out.bus, 1U);
@@ -32,7 +32,7 @@ int main(void) {
   fsd_ambient_rx(&a, &display);
   ctx.last_das_status.blindspot_right = 2U;
   ASSERT_TRUE(fsd_ambient_tick(&a, &style, &ctx, start + 100000U, &out));
-  ASSERT_EQ(out.data[4], 228U);
+  ASSERT_EQ(out.data[4], 168U);
   ASSERT_EQ(out.data[5], 0xFEU);
   ASSERT_EQ(out.data[6], 255U);
   ctx.last_das_status.blindspot_left = 3U;

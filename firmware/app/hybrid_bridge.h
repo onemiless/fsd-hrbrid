@@ -53,7 +53,7 @@
 #if FSD_PASSIVE_LISTEN_ONLY
 #define FSD_FW_VERSION_STR "fsd-hybrid-black-listen"
 #elif FSD_ALLOW_M3_COOP
-#define FSD_FW_VERSION_STR "fsd-hybrid-black-m3.4.4"
+#define FSD_FW_VERSION_STR "fsd-hybrid-black-m3.4.5"
 #else
 #define FSD_FW_VERSION_STR "fsd-hybrid-black-m2a"
 #endif
@@ -270,6 +270,8 @@ static inline void fsd_fw_init(FsdFw *fw, const FsdFwHal *hal, uint8_t hw_type) 
   FsdHybridConfig cfg = (FSD_DEFAULT_COOP_ENABLED != 0) ? fsd_config_default_m3() : fsd_config_default_passthrough();
 #if defined(FSD_BLACK_PANDA) && FSD_DEFAULT_COOP_ENABLED
   fw->assist_flags = 3U;
+  fw->lamp_style.day_pct = 40U;
+  fw->lamp_style.night_pct = 10U;
   memset(fw->offsets, 0, sizeof(fw->offsets));
   fw->offsets[30 / 5 - 1] = 20;
   fw->offsets[40 / 5 - 1] = 20;
