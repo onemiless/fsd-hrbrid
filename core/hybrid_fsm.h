@@ -761,6 +761,10 @@ static inline FsdGuardReason fsd_hybrid_decide_0x488(FsdHybridContext *ctx, FsdC
     (fabsf(sc->angle_deg + ctx->coop.angle_override_deg) >= (FSD_HIGH_G_WITHDRAW_OUT_FRAC * max_angle_deg));
 
   const bool expired = fsd_elapsed_us(pkt->ts_us, ctx->coop.intervention_start_us) >= ctx->cfg.max_intervention_ms * 1000U;
+#ifdef FSD_BLACK_PANDA
+  const float prev_oem = (ctx->state == HYBRID_STATE_PASSTHROUGH) ? ctx->last_out_angle_deg
+                                                                  : ctx->coop.fsd_angle_last_deg;
+#endif
   FsdGuardReason reason = FSD_GUARD_NONE;
   if (ctx->state == HYBRID_STATE_PASSTHROUGH) {
     if (!above_deadzone) {
@@ -809,16 +813,33 @@ static inline FsdGuardReason fsd_hybrid_decide_0x488(FsdHybridContext *ctx, FsdC
     return FSD_GUARD_NO_TX_REF;
   }
 
-  const bool returning_only = (ctx->state == HYBRID_STATE_COOP_RETURNING);
-  const float out_deg = fsd_coop_step(&ctx->coop, &ctx->cfg, sc->angle_deg, ctx->last_epas.torque_nm,
-                                      ctx->last_di_speed.speed_mps, v_min, returning_only);
-
-  /* Final integer limiter on what EPAS will receive, relative to the last transmitted frame */
   const uint32_t dt_us = fsd_elapsed_us(pkt->ts_us, ctx->last_tx_ts_us);
   int32_t lim_angle_01deg = 0;
   int32_t lim_delta_01deg = 0;
-  if (!isfinite(out_deg) || (fabsf(out_deg) > 1000.0f) ||
-      !fsd_iso_bounds_01deg(v_min, dt_us, &lim_angle_01deg, &lim_delta_01deg)) {
+  if (!fsd_iso_bounds_01deg(v_min, dt_us, &lim_angle_01deg, &lim_delta_01deg)) {
+    fsd_hybrid_enter_fault(ctx, FSD_FAULT_LIMITER_VIOLATION);
+    return FSD_GUARD_LIMITER_FAULT;
+  }
+  const bool returning_only = (ctx->state == HYBRID_STATE_COOP_RETURNING);
+  bool center = returning_only;
+#ifdef FSD_BLACK_PANDA
+  // On a tightening curve only the unused part of each rate-limited step can close
+  // an opposing offset. Start centering before that budget runs out, without latching.
+  // A single CAN step can alternate between 0 and two counts for a steady turn.
+  const float step = sc->angle_deg - prev_oem;
+  const float turn = 0.5f * (step + ctx->coop.prev_turn_deg);
+  ctx->coop.prev_turn_deg = step;
+  if ((turn * sc->angle_deg > 0.0f) && (turn * ctx->last_epas.torque_nm < 0.0f)) {
+    const float remaining = FSD_HIGH_G_WITHDRAW_OEM_FRAC * max_angle_deg - fabsf(sc->angle_deg);
+    const float spare = 0.1f * (float)(lim_delta_01deg - 1) - fabsf(turn);
+    const float cap = fsd_coop_override_cap_deg(&ctx->cfg, ctx->last_di_speed.speed_mps);
+    center |= remaining * spare <= cap * fabsf(turn);
+  }
+#endif
+  const float out_deg = fsd_coop_step(&ctx->coop, &ctx->cfg, sc->angle_deg, ctx->last_epas.torque_nm,
+                                      ctx->last_di_speed.speed_mps, v_min, center);
+  /* Final integer limiter on what EPAS will receive, relative to the last transmitted frame */
+  if (!isfinite(out_deg) || (fabsf(out_deg) > 1000.0f)) {
     fsd_hybrid_enter_fault(ctx, FSD_FAULT_LIMITER_VIOLATION);
     return FSD_GUARD_LIMITER_FAULT;
   }
@@ -842,7 +863,11 @@ static inline FsdGuardReason fsd_hybrid_decide_0x488(FsdHybridContext *ctx, FsdC
 
   const int32_t orig_01deg = fsd_steering_phys_01deg(pkt);
   if (returning_only && (ctx->coop.angle_override_deg == 0.0f) &&
+#ifdef FSD_BLACK_PANDA
+      (out_01deg == orig_01deg) &&
+#else
       (fsd_clampi(out_01deg - orig_01deg, -1, 1) == (out_01deg - orig_01deg)) &&
+#endif
       fsd_iso_verify_angle_01deg(orig_01deg, last_tx, dt_us, v_min)) {
     /* Return complete: OEM frame itself satisfies exact ISO bounds, leave unmodified */
     ctx->state = HYBRID_STATE_PASSTHROUGH;

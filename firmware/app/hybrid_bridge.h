@@ -53,7 +53,7 @@
 #if FSD_PASSIVE_LISTEN_ONLY
 #define FSD_FW_VERSION_STR "fsd-hybrid-black-listen"
 #elif FSD_ALLOW_M3_COOP
-#define FSD_FW_VERSION_STR "fsd-hybrid-black-m3.4.0"
+#define FSD_FW_VERSION_STR "fsd-hybrid-black-m3.4.3"
 #else
 #define FSD_FW_VERSION_STR "fsd-hybrid-black-m2a"
 #endif
@@ -271,6 +271,12 @@ static inline void fsd_fw_init(FsdFw *fw, const FsdFwHal *hal, uint8_t hw_type) 
 #if defined(FSD_BLACK_PANDA) && FSD_DEFAULT_COOP_ENABLED
   fw->assist_flags = 3U;
   memset(fw->offsets, 0, sizeof(fw->offsets));
+  fw->offsets[30 / 5 - 1] = 20;
+  fw->offsets[40 / 5 - 1] = 20;
+  fw->offsets[50 / 5 - 1] = 20;
+  fw->offsets[60 / 5 - 1] = 20;
+  fw->offsets[70 / 5 - 1] = 15;
+  fw->offsets[90 / 5 - 1] = 10;
   cfg.nag_mode = FSD_NAG_MODE_SL;
   for (unsigned i = 0U; i < FSD_OVERRIDE_CAP_POINTS; ++i) {
     cfg.override_cap_deg[i] *= 1.1f;
