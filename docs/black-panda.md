@@ -43,7 +43,7 @@ Black M3.4.8 首次启动默认开启混控、速度编排、盲区氛围灯和 
 
 ## 构建与校验
 
-分支附带[已签名应用](../dist/fsd_hybrid_black_f4.bin.signed)，SHA-256 为 `eb7c353443b961a8ef75e0cb3e476c1719533a8aec0c2f5bac9d7ad284da3882`。使用预编译文件时跳过构建，刷写命令中的 `firmware/build/` 改为 `dist/`。
+分支附带[已签名应用](../dist/fsd_hybrid_black_f4.bin.signed)，SHA-256 为 `24ec7d41b9707100992bf550bf9f42c439ff48ae864151872c4867e45d31aea3`。使用预编译文件时跳过构建，刷写命令中的 `firmware/build/` 改为 `dist/`。
 
 
 在仓库根目录执行。需要 GNU Make、Arm GNU Toolchain（含 newlib）、Python 3 和 `sha256sum`。
