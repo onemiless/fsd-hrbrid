@@ -103,7 +103,7 @@ typedef struct {
   bool aeb_active;
   bool force_return_latch;
   bool disengage_reentry_latch; /* Brake / hard driver override: no re-entry until released */
-  FsdGuardReason pending_exit_guard; /* Guard reason from async RX exit before next 0x488 */
+  FsdGuardReason pending_exit_guard; /* Async RX exit or ongoing Black Panda guard return */
   bool last_0x488_modified;
   float last_out_angle_deg;
 
@@ -410,6 +410,16 @@ static inline void fsd_hybrid_exit_coop(FsdHybridContext *ctx, float fsd_angle_d
   fsd_coop_reset(&ctx->coop, fsd_angle_deg);
 }
 
+static inline void fsd_hybrid_note_async_exit(FsdHybridContext *ctx, FsdGuardReason reason) {
+  ctx->pending_exit_guard = reason;
+#ifdef FSD_BLACK_PANDA
+  ctx->force_return_latch = true;
+  ctx->state = HYBRID_STATE_COOP_RETURNING;
+#else
+  fsd_hybrid_exit_coop(ctx, ctx->last_epas.sas_deg);
+#endif
+}
+
 static inline bool fsd_hybrid_disengage_torque(const FsdHybridConfig *cfg, float torque_nm) {
 #ifdef FSD_BLACK_PANDA
   return fabsf(torque_nm) > cfg->disengage_torque_nm;
@@ -588,8 +598,7 @@ static inline void fsd_hybrid_on_rx(FsdHybridContext *ctx, const FsdCanPacket *p
         if (hard_override) {
           ctx->disengage_reentry_latch = true;
           if ((ctx->state == HYBRID_STATE_COOP_ACTIVE) || (ctx->state == HYBRID_STATE_COOP_RETURNING)) {
-            ctx->pending_exit_guard = FSD_GUARD_DRIVER_OVERRIDE;
-            fsd_hybrid_exit_coop(ctx, ctx->last_epas.sas_deg);
+            fsd_hybrid_note_async_exit(ctx, FSD_GUARD_DRIVER_OVERRIDE);
           }
         }
       }
@@ -637,8 +646,7 @@ static inline void fsd_hybrid_on_rx(FsdHybridContext *ctx, const FsdCanPacket *p
         ctx->disengage_reentry_latch = true;
       }
       if (brk.brake_pressed && ((ctx->state == HYBRID_STATE_COOP_ACTIVE) || (ctx->state == HYBRID_STATE_COOP_RETURNING))) {
-        ctx->pending_exit_guard = FSD_GUARD_BRAKE;
-        fsd_hybrid_exit_coop(ctx, ctx->last_epas.sas_deg);
+        fsd_hybrid_note_async_exit(ctx, FSD_GUARD_BRAKE);
       }
     } else if (fsd_hybrid_want_relay_intercept(ctx) &&
                (ctx->safety.slots[FSD_RX_SLOT_ESP_STATUS].wrong_counters >= FSD_MAX_WRONG_COUNTERS)) {
@@ -676,8 +684,7 @@ static inline void fsd_hybrid_on_rx(FsdHybridContext *ctx, const FsdCanPacket *p
       ctx->autopark_active = fsd_is_autopark_acc_state(dc.acc_state);
       if ((ctx->aeb_active || ctx->autopark_active) &&
           ((ctx->state == HYBRID_STATE_COOP_ACTIVE) || (ctx->state == HYBRID_STATE_COOP_RETURNING))) {
-        ctx->pending_exit_guard = ctx->aeb_active ? FSD_GUARD_AEB : FSD_GUARD_AUTOPARK;
-        fsd_hybrid_exit_coop(ctx, ctx->last_epas.sas_deg);
+        fsd_hybrid_note_async_exit(ctx, ctx->aeb_active ? FSD_GUARD_AEB : FSD_GUARD_AUTOPARK);
       }
     } else if (fsd_hybrid_want_relay_intercept(ctx) &&
                (ctx->safety.slots[FSD_RX_SLOT_DAS_CONTROL].wrong_counters >= FSD_MAX_WRONG_COUNTERS)) {
@@ -717,6 +724,66 @@ static inline void fsd_hybrid_on_rx(FsdHybridContext *ctx, const FsdCanPacket *p
   }
 }
 
+static inline int32_t fsd_hybrid_clamp_tx_angle_01deg(int32_t desired, int32_t last_tx,
+                                                      int32_t max_angle, int32_t max_delta) {
+  const int32_t rate_limited = fsd_clampi(desired, last_tx - max_delta, last_tx + max_delta);
+  return fsd_clampi(rate_limited, -max_angle, max_angle);
+}
+
+#ifdef FSD_BLACK_PANDA
+static inline FsdGuardReason fsd_black_handoff_0x488(FsdHybridContext *ctx, FsdCanPacket *pkt,
+                                                      const FsdSteeringControlMsg *sc, FsdGuardReason reason) {
+  const FsdEpasStatusMsg *ep = &ctx->last_epas;
+  const bool epas_active = (ep->eac_status == FSD_EAC_ACTIVE) || (ep->eac_status == FSD_EAC_LKA);
+  if ((ctx->state == HYBRID_STATE_PASSTHROUGH) || (sc->logical_ctrl_type == FSD_STEER_CTRL_NONE) ||
+      !epas_active || ep->steering_fault || !ctx->last_tx_angle_valid ||
+      (reason == FSD_GUARD_PROTO_UNKNOWN) || (reason == FSD_GUARD_AUTOPARK) || (reason == FSD_GUARD_SUMMON) ||
+      (reason == FSD_GUARD_AP_INACTIVE) || (reason == FSD_GUARD_EPAS_INACTIVE) || (reason == FSD_GUARD_HIGH_G)) {
+    fsd_hybrid_exit_coop(ctx, sc->angle_deg);
+    return reason;
+  }
+
+  ctx->state = HYBRID_STATE_COOP_RETURNING;
+  ctx->force_return_latch = true;
+  if ((reason == FSD_GUARD_BRAKE) || (reason == FSD_GUARD_DRIVER_OVERRIDE) || (reason == FSD_GUARD_RX_STALE)) {
+    ctx->disengage_reentry_latch = true;
+  }
+
+  const uint32_t dt_us = fsd_elapsed_us(pkt->ts_us, ctx->last_tx_ts_us);
+  int32_t lim_angle_01deg = 0;
+  int32_t lim_delta_01deg = 0;
+  if (!fsd_black_epas_bounds_01deg(dt_us, &lim_angle_01deg, &lim_delta_01deg)) {
+    fsd_hybrid_enter_fault(ctx, FSD_FAULT_LIMITER_VIOLATION);
+    return FSD_GUARD_LIMITER_FAULT;
+  }
+  const int32_t orig_01deg = fsd_steering_phys_01deg(pkt);
+  const int32_t last_tx = ctx->last_tx_angle_01deg;
+  const int32_t out_01deg = fsd_hybrid_clamp_tx_angle_01deg(orig_01deg, last_tx,
+                                                           lim_angle_01deg - 1, lim_delta_01deg - 1);
+  if (!fsd_black_epas_verify_angle_01deg(out_01deg, last_tx, dt_us)) {
+    fsd_hybrid_enter_fault(ctx, FSD_FAULT_LIMITER_VIOLATION);
+    return FSD_GUARD_LIMITER_FAULT;
+  }
+  /* Exact equality means the OEM frame itself passed verification. */
+  if (out_01deg == orig_01deg) {
+    fsd_hybrid_exit_coop(ctx, sc->angle_deg);
+    return reason;
+  }
+  if (!fsd_encode_steering_01deg_inplace(pkt, out_01deg)) {
+    fsd_hybrid_enter_fault(ctx, FSD_FAULT_LIMITER_VIOLATION);
+    return FSD_GUARD_LIMITER_FAULT;
+  }
+  ctx->coop.out_angle_last_deg = 0.1f * (float)out_01deg;
+  ctx->coop.fsd_angle_last_deg = sc->angle_deg;
+  ctx->coop.angle_override_deg = 0.1f * (float)(out_01deg - orig_01deg);
+  ctx->coop.limit_flags = 4U;
+  ctx->last_0x488_modified = true;
+  /* A transient guard still requires a complete handoff. */
+  ctx->pending_exit_guard = reason;
+  return reason;
+}
+#endif
+
 /*
  * Cooperative decision for one valid-length Bus 2 0x488 frame while the relay intercepts.
  * May modify pkt in place. Returns the guard reason; FSD_GUARD_LIMITER_FAULT means drop.
@@ -740,6 +807,11 @@ static inline FsdGuardReason fsd_hybrid_decide_0x488(FsdHybridContext *ctx, FsdC
   ctx->pending_exit_guard = FSD_GUARD_NONE;
 
   const FsdGuardReason guard = fsd_hybrid_guard_check(ctx, sc, pkt->ts_us);
+#ifdef FSD_BLACK_PANDA
+  if ((guard != FSD_GUARD_NONE) || (async_exit != FSD_GUARD_NONE)) {
+    return fsd_black_handoff_0x488(ctx, pkt, sc, (guard != FSD_GUARD_NONE) ? guard : async_exit);
+  }
+#else
   if (guard != FSD_GUARD_NONE) {
     if ((guard == FSD_GUARD_RX_STALE) &&
         ((ctx->state == HYBRID_STATE_COOP_ACTIVE) || (ctx->state == HYBRID_STATE_COOP_RETURNING))) {
@@ -753,6 +825,7 @@ static inline FsdGuardReason fsd_hybrid_decide_0x488(FsdHybridContext *ctx, FsdC
     fsd_hybrid_exit_coop(ctx, sc->angle_deg);
     return async_exit;
   }
+#endif
 
   float threshold = ctx->cfg.deadzone_nm;
 #ifdef FSD_BLACK_PANDA
@@ -851,9 +924,8 @@ static inline FsdGuardReason fsd_hybrid_decide_0x488(FsdHybridContext *ctx, FsdC
     return FSD_GUARD_LIMITER_FAULT;
   }
   const int32_t last_tx = ctx->last_tx_angle_01deg;
-  int32_t out_01deg = fsd_deg_to_01deg(out_deg);
-  out_01deg = fsd_clampi(out_01deg, last_tx - (lim_delta_01deg - 1), last_tx + (lim_delta_01deg - 1));
-  out_01deg = fsd_clampi(out_01deg, -(lim_angle_01deg - 1), lim_angle_01deg - 1);
+  const int32_t out_01deg = fsd_hybrid_clamp_tx_angle_01deg(fsd_deg_to_01deg(out_deg), last_tx,
+                                                           lim_angle_01deg - 1, lim_delta_01deg - 1);
 
   if (out_01deg != fsd_deg_to_01deg(out_deg)) {
     ctx->coop.limit_flags |= 4U;
@@ -1077,8 +1149,8 @@ static inline void fsd_hybrid_tick_10hz(FsdHybridContext *ctx, uint32_t now_us,
         ctx->intercept_settled = true;
       }
       /*
-       * A single bad checksum/QF frame only rejects that sample (coop falls back to unmodified
-       * passthrough via RX_STALE); only timeouts, speed mismatch or sustained errors fault.
+       * A single bad checksum/QF frame only rejects that sample and exits coop via RX_STALE.
+       * Timeouts, speed mismatch or sustained errors fault.
        */
       if (!rx_fresh_ok) {
         fsd_hybrid_enter_fault(ctx, FSD_FAULT_RX_TIMEOUT);

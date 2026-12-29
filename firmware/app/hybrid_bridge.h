@@ -294,8 +294,11 @@ static inline void fsd_fw_init(FsdFw *fw, const FsdFwHal *hal, uint8_t hw_type) 
   fw->hw_type = hw_type;
   fw->allow_m3_coop = (FSD_ALLOW_M3_COOP != 0);
   FsdHybridConfig cfg = (FSD_DEFAULT_COOP_ENABLED != 0) ? fsd_config_default_m3() : fsd_config_default_passthrough();
-#if defined(FSD_BLACK_PANDA) && FSD_DEFAULT_COOP_ENABLED
+#ifdef FSD_BLACK_PANDA
+  cfg.disengage_torque_nm = 5.0f;
+#if FSD_DEFAULT_COOP_ENABLED
   fsd_black_defaults(fw, &cfg);
+#endif
   fsd_config_seal(&cfg);
 #endif
   fsd_hybrid_init(&fw->ctx, &cfg);

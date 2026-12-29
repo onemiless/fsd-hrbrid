@@ -120,8 +120,8 @@ static inline float fsd_coop_step(FsdCoopState *st, const FsdHybridConfig *cfg,
   // In the release hysteresis band, center the offset without cycling the FSM.
   returning_only = driver_dz == 0.0f;
 #endif
-  const float neutral_torque = (fabsf(v_ego_mps) <= FSD_COOP_STANDSTILL_VEGO_MPS)
-                                 ? 0.0f : (st->angle_override_deg / torque_to_angle);
+  const bool standstill = fabsf(v_ego_mps) <= FSD_COOP_STANDSTILL_VEGO_MPS;
+  const float neutral_torque = standstill ? 0.0f : (st->angle_override_deg / torque_to_angle);
   const float override_torque = driver_dz - neutral_torque;
   const float err = driver_dz * torque_to_angle - st->angle_override_deg;
   const float away_step = fabsf(override_torque) * fminf(cfg->slew_gain_away_deg_s_nm, max_gain) * FSD_STEER_DT_S;
@@ -145,7 +145,11 @@ static inline float fsd_coop_step(FsdCoopState *st, const FsdHybridConfig *cfg,
   }
   if (returning_only) {
     /* Planner compensation may accelerate a return, never cross zero or stall it. */
-    const float step = fmaxf(fabsf(slew_step), cfg->min_return_rate_deg_s * FSD_STEER_DT_S);
+    float min_return_rate = cfg->min_return_rate_deg_s;
+#ifdef FSD_BLACK_PANDA
+    if (standstill) { min_return_rate = 30.0f; }
+#endif
+    const float step = fmaxf(fabsf(slew_step), min_return_rate * FSD_STEER_DT_S);
     slew_step = fsd_clampf(err, -step, step);
   }
 
