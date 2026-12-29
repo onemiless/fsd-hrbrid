@@ -779,6 +779,9 @@ static inline FsdGuardReason fsd_hybrid_decide_0x488(FsdHybridContext *ctx, FsdC
     }
     ctx->state = HYBRID_STATE_COOP_ACTIVE;
     fsd_coop_reset_with_tx_ref(&ctx->coop, sc->angle_deg, 0.1f * (float)ctx->last_tx_angle_01deg);
+#ifdef FSD_BLACK_PANDA
+    ctx->coop.fsd_angle_last_deg = prev_oem;
+#endif
     ctx->coop.intervention_active = true;
     ctx->coop.intervention_start_us = pkt->ts_us;
   } else if (ctx->state == HYBRID_STATE_COOP_ACTIVE) {

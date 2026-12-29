@@ -36,6 +36,13 @@ int main(void) {
   }
   ASSERT_NEAR(fw.ctx.cfg.override_cap_deg[1], 13.2f, 0.001f);
   for (int sign = -1; sign <= 1; sign += 2) {
+    for (int direction = -1; direction <= 1; direction += 2) {
+      FsdHybridContext entry = fw.ctx;
+      TestBusSim sim_entry = {0};
+      sim_arm_to_passthrough_at_speed(&entry, &sim_entry, 5.0f);
+      const int out = steer(&entry, &sim_entry, 5.0f, sign * 1.5f, sign * direction * 1.0f);
+      ASSERT_EQ(sign * out, direction > 0 ? 25 : 20);
+    }
     FsdHybridContext ctx = fw.ctx;
     TestBusSim drive = {0};
     sim_arm_to_passthrough_at_speed(&ctx, &drive, 5.0f);

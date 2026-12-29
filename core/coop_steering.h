@@ -114,7 +114,7 @@ static inline float fsd_coop_step(FsdCoopState *st, const FsdHybridConfig *cfg,
     fsd_coop_reset(st, fsd_angle_deg);
   }
 
-  float fsd_step = fsd_angle_deg - st->fsd_angle_last_deg;
+  const float fsd_step = fsd_angle_deg - st->fsd_angle_last_deg;
   st->fsd_angle_last_deg = fsd_angle_deg;
 
   const float torque_range = cfg->coop_max_torque_nm - cfg->deadzone_nm;
@@ -125,9 +125,6 @@ static inline float fsd_coop_step(FsdCoopState *st, const FsdHybridConfig *cfg,
 #ifdef FSD_BLACK_PANDA
   // In the release hysteresis band, center the offset without cycling the FSM.
   returning_only = driver_dz == 0.0f;
-  if (driver_dz * fsd_step < 0.0f) {
-    fsd_step = 0.0f;  // Do not amplify driver input to oppose an OEM turn.
-  }
 #endif
   const float neutral_torque = (fabsf(v_ego_mps) <= FSD_COOP_STANDSTILL_VEGO_MPS)
                                  ? 0.0f : (st->angle_override_deg / torque_to_angle);
@@ -138,8 +135,20 @@ static inline float fsd_coop_step(FsdCoopState *st, const FsdHybridConfig *cfg,
   const float down_lim = (st->angle_override_deg > 0.0f) ? center_step : away_step;
   const float up_lim = (st->angle_override_deg < 0.0f) ? center_step : away_step;
   float slew_step = fsd_clampf(err, -down_lim, up_lim);
-  slew_step = fsd_coop_adjust_slew_for_fsd(slew_step, fsd_step, override_torque,
-                                          st->angle_override_deg, torque_range);
+#ifdef FSD_BLACK_PANDA
+  if (!returning_only) {
+    const float direction = slew_step * fsd_step;
+    if (direction > 0.0f) {
+      slew_step -= fsd_clampf(fsd_step, -fabsf(slew_step), fabsf(slew_step));
+    } else if (direction < 0.0f) {
+      slew_step -= (fabsf(override_torque) / torque_range) * fsd_step;
+    }
+  } else
+#endif
+  {
+    slew_step = fsd_coop_adjust_slew_for_fsd(slew_step, fsd_step, override_torque,
+                                            st->angle_override_deg, torque_range);
+  }
   if (returning_only) {
     /* Planner compensation may accelerate a return, never cross zero or stall it. */
     float step = fmaxf(fabsf(slew_step), cfg->min_return_rate_deg_s * FSD_STEER_DT_S);
