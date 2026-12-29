@@ -13,9 +13,6 @@
 
 typedef struct {
   float fsd_angle_last_deg;
-#ifdef FSD_BLACK_PANDA
-  float prev_turn_deg;
-#endif
   float out_angle_last_deg;
   float angle_override_deg;
   uint8_t limit_flags;
@@ -26,9 +23,6 @@ typedef struct {
 
 static inline void fsd_coop_reset(FsdCoopState *st, float current_angle_deg) {
   st->fsd_angle_last_deg = current_angle_deg;
-#ifdef FSD_BLACK_PANDA
-  st->prev_turn_deg = 0.0f;
-#endif
   st->out_angle_last_deg = current_angle_deg;
   st->angle_override_deg = 0.0f;
   st->limit_flags = 0U;
@@ -151,33 +145,33 @@ static inline float fsd_coop_step(FsdCoopState *st, const FsdHybridConfig *cfg,
   }
   if (returning_only) {
     /* Planner compensation may accelerate a return, never cross zero or stall it. */
-    float step = fmaxf(fabsf(slew_step), cfg->min_return_rate_deg_s * FSD_STEER_DT_S);
-#ifdef FSD_BLACK_PANDA
-    // Low-speed model gain otherwise leaves a large offset for seconds after release.
-    step = fminf(1.0f, fmaxf(step, fabsf(err) * 0.2f));
-#endif
+    const float step = fmaxf(fabsf(slew_step), cfg->min_return_rate_deg_s * FSD_STEER_DT_S);
     slew_step = fsd_clampf(err, -step, step);
   }
 
   st->angle_override_deg += slew_step;
 
-  /* Enforce speed-dependent conservative override cap */
-  float cap_deg = fsd_coop_override_cap_deg(cfg, v_ego_mps);
 #ifdef FSD_BLACK_PANDA
-  // Only taper during the last 2 m/s before the unconditional standstill handoff.
-  cap_deg *= fsd_clampf((v_ego_mps - FSD_COOP_STANDSTILL_VEGO_MPS) /
-                        (2.0f - FSD_COOP_STANDSTILL_VEGO_MPS), 0.0f, 1.0f);
-#endif
+  st->limit_flags = 0U;
+#else
+  /* Enforce speed-dependent conservative override cap */
+  const float cap_deg = fsd_coop_override_cap_deg(cfg, v_ego_mps);
   st->limit_flags = fabsf(st->angle_override_deg) > cap_deg ? 1U : 0U;
   st->angle_override_deg = fsd_clampf(st->angle_override_deg, -cap_deg, cap_deg);
+#endif
 
   if (returning_only && (fabsf(st->angle_override_deg) <= cfg->return_snap_deg)) {
     st->angle_override_deg = 0.0f;
   }
 
-  /* Synthesize output and enforce ISO 11270 vehicle-model safety bounds */
+  /* Synthesize output and enforce the target's steering bounds. */
   const float raw_out = fsd_angle_deg + st->angle_override_deg;
+#ifdef FSD_BLACK_PANDA
+  (void)v_min_mps;
+  const float clamped_out = fsd_black_epas_clamp_angle_deg(raw_out, st->out_angle_last_deg);
+#else
   const float clamped_out = fsd_iso_clamp_angle_deg(raw_out, st->out_angle_last_deg, v_min_mps);
+#endif
 
   /* Anti-windup on saturation */
   const float sat_error = raw_out - clamped_out;

@@ -270,6 +270,7 @@ static inline void fsd_fw_put_u32(uint8_t *dst, uint32_t v) {
 #ifdef FSD_BLACK_SETTINGS
 static inline void fsd_black_defaults(FsdFw *fw, FsdHybridConfig *cfg) {
   cfg->enabled = 1U;
+  cfg->disengage_torque_nm = 5.0f;
   cfg->nag_mode = FSD_NAG_MODE_SL;
   fw->assist_flags = 3U;
   fw->lamp_style = (FsdLampStyle){40U, 10U, {255U, 0U, 0U}};
@@ -295,9 +296,6 @@ static inline void fsd_fw_init(FsdFw *fw, const FsdFwHal *hal, uint8_t hw_type) 
   FsdHybridConfig cfg = (FSD_DEFAULT_COOP_ENABLED != 0) ? fsd_config_default_m3() : fsd_config_default_passthrough();
 #if defined(FSD_BLACK_PANDA) && FSD_DEFAULT_COOP_ENABLED
   fsd_black_defaults(fw, &cfg);
-  for (unsigned i = 0U; i < FSD_OVERRIDE_CAP_POINTS; ++i) {
-    cfg.override_cap_deg[i] *= 1.1f;
-  }
   fsd_config_seal(&cfg);
 #endif
   fsd_hybrid_init(&fw->ctx, &cfg);

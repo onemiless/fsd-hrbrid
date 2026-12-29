@@ -17,6 +17,9 @@
 #define FSD_STEER_DT_US            20000U
 #define FSD_MAX_STEER_ANGLE_DEG    360.0f
 #define FSD_MAX_ANGLE_RATE_DEG     5.0f   /* deg per 20 ms frame (EPAS limit) */
+#ifdef FSD_BLACK_PANDA
+#define FSD_BLACK_MAX_STEER_ANGLE_DEG 359.0f
+#endif
 #define FSD_SPEED_MISMATCH_MAX_MPS 2.0f
 #define FSD_MAX_WRONG_COUNTERS     5U
 #define FSD_SAMPLE_WINDOW_LEN      6U
@@ -392,3 +395,35 @@ static inline bool fsd_iso_verify_angle_01deg(int32_t out_01deg, int32_t last_tx
   const int32_t step = out_01deg - last_tx_01deg;
   return (step <= max_delta_01deg) && (step >= -max_delta_01deg);
 }
+
+#ifdef FSD_BLACK_PANDA
+static inline float fsd_black_epas_clamp_angle_deg(float desired_deg, float last_deg) {
+  if (!isfinite(desired_deg) || !isfinite(last_deg)) {
+    return isfinite(last_deg) ? last_deg : 0.0f;
+  }
+  const float angle_limited = fsd_clampf(desired_deg, -FSD_BLACK_MAX_STEER_ANGLE_DEG, FSD_BLACK_MAX_STEER_ANGLE_DEG);
+  return fsd_clampf(angle_limited, last_deg - FSD_MAX_ANGLE_RATE_DEG, last_deg + FSD_MAX_ANGLE_RATE_DEG);
+}
+
+/* Verification bounds include one CAN count of rounding tolerance. */
+static inline bool fsd_black_epas_bounds_01deg(uint32_t dt_us, int32_t *max_angle_01deg, int32_t *max_delta_01deg) {
+  if (dt_us == 0U) {
+    return false;
+  }
+  const float scale = (dt_us >= FSD_STEER_DT_US) ? 1.0f : ((float)dt_us / (float)FSD_STEER_DT_US);
+  *max_angle_01deg = (int32_t)(FSD_BLACK_MAX_STEER_ANGLE_DEG * 10.0f) + 1;
+  *max_delta_01deg = (int32_t)(FSD_MAX_ANGLE_RATE_DEG * 10.0f * scale) + 1;
+  return true;
+}
+
+static inline bool fsd_black_epas_verify_angle_01deg(int32_t out_01deg, int32_t last_tx_01deg, uint32_t dt_us) {
+  int32_t max_angle_01deg = 0;
+  int32_t max_delta_01deg = 0;
+  if (!fsd_black_epas_bounds_01deg(dt_us, &max_angle_01deg, &max_delta_01deg) ||
+      (out_01deg > max_angle_01deg) || (out_01deg < -max_angle_01deg)) {
+    return false;
+  }
+  const int64_t step = (int64_t)out_01deg - last_tx_01deg;
+  return (step <= max_delta_01deg) && (step >= -max_delta_01deg);
+}
+#endif
