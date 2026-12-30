@@ -11,9 +11,23 @@ typedef struct {
   bool blocked;
 } FsdSpeedWheel;
 
+// Bus 1 is independent of the Party relay. Only a healthy Black Panda may
+// operate it while the OEM system still owns the unsplit steering bus.
+static inline bool fsd_speed_standalone(const FsdHybridContext *ctx, uint32_t now) {
+#ifdef FSD_BLACK_PANDA
+  return ctx->state == HYBRID_STATE_ARMING_WAIT && ctx->healthy_window_active &&
+         !ctx->vehicle_fault_seen && !ctx->safety.continuity_broken && !ctx->fault_mask &&
+         fsd_elapsed_us(now, ctx->healthy_since_us) >= ctx->cfg.arming_healthy_ms * 1000U;
+#else
+  (void)ctx;
+  (void)now;
+  return false;
+#endif
+}
+
 /* Called only for received Vehicle frames, never for TX receipts. */
 static inline bool fsd_speed_wheel(FsdSpeedWheel *w, const FsdHybridContext *ctx,
-                                   const FsdCanPacket *rx, uint8_t target_kph, FsdCanPacket *out) {
+                                   const FsdCanPacket *rx, uint8_t target_kph, bool busy, FsdCanPacket *out) {
   if ((rx->bus != FSD_BUS_VEHICLE) || rx->extended || (rx->len != 8U)) {
     return false;
   }
@@ -50,8 +64,9 @@ static inline bool fsd_speed_wheel(FsdSpeedWheel *w, const FsdHybridContext *ctx
   const uint32_t elapsed = fsd_elapsed_us(now, w->since_us);
   const uint8_t ap = ctx->last_das_status.autopilot_state;
   if (w->blocked || !w->idle.len || (target_kph < 5U) || (target_kph > 145U) ||
-      !fsd_hybrid_want_relay_intercept(ctx) || ctx->fault_mask || !ctx->harness_ready ||
-      !ctx->ignition_drive || !ctx->intercept_settled || fsd_hybrid_stock_parking(ctx) ||
+      (!(fsd_hybrid_want_relay_intercept(ctx) && ctx->intercept_settled) && !fsd_speed_standalone(ctx, now)) ||
+      ctx->fault_mask || !ctx->harness_ready ||
+      !ctx->ignition_drive || fsd_hybrid_stock_parking(ctx) ||
       (ap != FSD_AP_ACTIVE_FSD) || ctx->aeb_active ||
       ctx->last_das_ctrl.aeb_event || !ctx->last_das_status.fused_speed_limit_kph ||
       !di->speed_units_kph || (di->cruise_state != 2U) || !speed || (speed > 300U) ||
@@ -78,7 +93,7 @@ static inline bool fsd_speed_wheel(FsdSpeedWheel *w, const FsdHybridContext *ctx
   }
   const int delta = (int)target_kph * 2 - (int)speed;
   // Keep checking feedback on every frame, but send only just after native mux-1 idle.
-  if ((elapsed < 500000U) || (delta < 2) || (fsd_elapsed_us(now, w->idle.ts_us) > 20000U)) {
+  if (busy || (elapsed < 500000U) || (delta < 2) || (fsd_elapsed_us(now, w->idle.ts_us) > 20000U)) {
     return false;
   }
   w->observed_half = speed;

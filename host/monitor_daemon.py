@@ -50,6 +50,7 @@ MAX_CAN_ADDRS = 256
 DRIVER_SOURCES = {(0, 0x370): "epas", (2, 0x39B): "das", (1, 0x3FD): "bus1_3fd"}
 FLAG_COOP_ENABLED = 1 << 3
 FLAG_MAINT_UNLOCKED = 1 << 4
+FLAG_ASSIST_SAVE_READY = 1 << 14
 FLAG_NAG_KILL = 1 << 8
 FLAG_NAG_SL = 1 << 9
 FLAG_ARM_WHILE_AP = 1 << 10
@@ -250,10 +251,11 @@ class LiveState:
 
 class MonitorDaemon:
   def __init__(self, data_dir, transport="auto", open_fn=None, min_free_mb=1024, alive_ping=False,
-               clock_fn=clock, log=print, uid=None):
+               clock_fn=clock, log=print, uid=None, settings_only=False):
     self.data_dir = Path(data_dir)
     self.data_dir.mkdir(parents=True, exist_ok=True)
     self.open_fn = open_fn or (lambda: pc.open_transport(transport, (pc.APP_PID,), uid))
+    self.settings_only = settings_only
     self.min_free_mb = min_free_mb
     self.alive_ping = alive_ping
     self.clock = clock_fn
@@ -275,14 +277,15 @@ class MonitorDaemon:
   def connect(self):
     self.client = pc.PandaMonitorClient(self.open_fn())
     c = self.client
-    c.reset_mirror()  # start the mirror stream on a record boundary
+    if not self.settings_only:
+      c.reset_mirror()  # start the mirror stream on a record boundary
     self.parser.reset()
     info = {"hw_type": c.get_hw_type(), "fw_version": c.get_version(), "uid": c.get_uid(),
             "transport": c.transport_kind}
     info["hw_name"] = protocol.HW_TYPE_NAMES.get(info["hw_type"], str(info["hw_type"]))
     now = self.clock()
     panda_ts = c.get_micros()
-    if self._quota_ok():
+    if not self.settings_only and self._quota_ok():
       try:
         self.session = SessionWriter(self.data_dir, dict(info, panda_ts_us=panda_ts), now)
       except OSError as e:
@@ -367,6 +370,12 @@ class MonitorDaemon:
     c, live = self.client, self.live
     now = self.clock()
     now_s = now[0] / 1e9
+
+    if self.settings_only:
+      st = self._sync_config(c, protocol.describe_status(c.get_status()))
+      with live.lock:
+        live.status = dict(st, mono_ns=now[0], wall_ns=now[1])
+      return
 
     # CAN mirror: drain until a short read (bounded per step)
     for _ in range(8):
@@ -604,7 +613,7 @@ class MonitorDaemon:
         elif self.live.info["hw_type"] == 3 and not (self.data_dir / common.ASSIST_FILE).exists():
           desired = actual
         target = desired if self.lighting_supported else dict(desired, **common.LIGHT_DEFAULTS)
-        if st["harness_status"] and not (st["flags"] & FLAG_MAINT_UNLOCKED):
+        if st["harness_status"] and not (st["flags"] & (FLAG_MAINT_UNLOCKED | FLAG_ASSIST_SAVE_READY)):
           # A pending edit must not block an independent request to turn a feature off.
           target = dict(actual, ambient=actual["ambient"] and desired["ambient"],
                         auto_speed=actual["auto_speed"] and desired["auto_speed"])
@@ -650,7 +659,7 @@ class MonitorDaemon:
           self.connect()
           backoff = 0.5
         self.step()
-        stop.wait(0.005)
+        stop.wait(STATUS_PERIOD_S if self.settings_only else 0.005)
       except (pc.TransportError, protocol.ProtocolError, OSError) as e:
         if self.client is not None:
           self.log(f"monitor: link lost: {e}")
@@ -670,6 +679,7 @@ def main(argv=None):
   ap.add_argument("--transport", choices=["auto", "usb", "spi"], default="auto")
   ap.add_argument("--host", default="127.0.0.1", help="web UI bind address (0.0.0.0 = every interface)")
   ap.add_argument("--port", type=int, default=8088)
+  ap.add_argument("--settings-only", action="store_true", help="poll settings without recording CAN sessions")
   ap.add_argument("--no-http", action="store_true", help="do not embed the web UI (run host.web_ui separately)")
   ap.add_argument("--min-free-mb", type=float, default=1024)
   ap.add_argument("--alive-ping", action="store_true", help="send 0xF3 at 1 Hz (C3 bootkick only)")
@@ -677,7 +687,7 @@ def main(argv=None):
   args = ap.parse_args(argv)
 
   daemon = MonitorDaemon(args.data_dir, args.transport, min_free_mb=args.min_free_mb, alive_ping=args.alive_ping,
-                         log=lambda m: print(m, flush=True), uid=args.uid)
+                         log=lambda m: print(m, flush=True), uid=args.uid, settings_only=args.settings_only)
   stop = threading.Event()
   for sig in (signal.SIGINT, signal.SIGTERM):
     signal.signal(sig, lambda *_: stop.set())

@@ -2,7 +2,7 @@
 #define FSD_BLACK_PANDA 1
 #define FSD_ALLOW_M3_COOP 1
 #define FSD_DEFAULT_COOP_ENABLED 1
-#include "firmware/app/hybrid_bridge.h"
+#include "firmware/app/black_sleep.h"
 
 static bool relay_open(void) { return false; }
 
@@ -117,6 +117,56 @@ int main(void) {
   ASSERT_EQ(resp[0], 0U);
   ASSERT_EQ(fw.assist_flags, 3U);
   ASSERT_EQ(fw.ctx.cfg.enabled, 1U);
+  fw.harness_status = 2U;
+  fw.ctx.lv_power_valid = fw.ctx.ignition_off_confirmed = true;
+  fw.ctx.lv_power_last_ts_us = 10000U;
+  for (unsigned pass = 0; pass < 4; ++pass) {
+    fw.relay_engaged = pass == 0;
+    fw.ctx.ignition_drive = pass == 1;
+    const uint32_t now = 10000U + (pass == 2 ? FSD_HOST_LV_FRESH_US + 1U : 0U);
+    ASSERT_EQ((fsd_fw_build_status(&fw, now).flags >> 14) & 1U, pass == 3);
+    fsd_fw_on_host_control(&fw, 0, 0xAA, 0, 0, resp, now);
+    fsd_fw_on_host_control(&fw, 0, 0xAA, 60, 15, resp, now);
+    fsd_fw_on_host_control(&fw, 0, 0xAB, 3, 0, resp, now);
+    ASSERT_EQ(resp[0], pass == 3 ? FSD_HOST_OK : FSD_HOST_ERR_LOCKED_DRIVING);
+  }
+  fsd_black_save(&fw, 10001U);
+  fsd_fw_init(&fw, &hal, FSD_FW_HW_TYPE_BLACK);
+  fsd_black_restore(&fw, &s);
+  ASSERT_EQ(fw.offsets[11], 15);
+  ASSERT_EQ(fw.offsets[10], INT8_MAX);
+  FsdBlackSleep sleep = {0};
+  fw.can_ready = true;
+  fw.harness_status = 2U;
+  for (unsigned i = 0; i < 1801U; ++i) {
+    ASSERT_TRUE(!fsd_black_sleep_tick(&sleep, &fw, false));
+  }
+  fw.ctx.lv_power_valid = fw.ctx.ignition_off_confirmed = true;
+  ASSERT_TRUE(!fsd_black_sleep_tick(&sleep, &fw, false));
+  fw.ctx.lv_power_valid = fw.ctx.ignition_off_confirmed = false;
+  for (unsigned i = 1; i <= 600U; ++i) {
+    ASSERT_EQ(fsd_black_sleep_tick(&sleep, &fw, false), i == 600U);
+  }
+  fw.assist_flags ^= 1U;
+  ASSERT_TRUE(!fsd_black_sleep_tick(&sleep, &fw, false));
+  fw.assist_flags ^= 1U;
+  ASSERT_TRUE(!fsd_black_sleep_tick(&sleep, &fw, true));
+  ASSERT_TRUE(!sleep.off);
+
+  fw.ctx.lv_power_valid = fw.ctx.ignition_off_confirmed = true;
+  fw.can_rx_cnt[2] = UINT32_MAX;
+  ASSERT_TRUE(!fsd_black_sleep_tick(&sleep, &fw, false));
+  for (unsigned sec = 0; sec < 182U; ++sec) {
+    fw.can_rx_cnt[0] += 2U;
+    fw.can_rx_cnt[1] += 1U;
+    fw.can_rx_cnt[2] += sec == 1U ? 2U : 1U;
+    for (unsigned tick = 1; tick <= 10U; ++tick) {
+      ASSERT_EQ(fsd_black_sleep_tick(&sleep, &fw, false), sec == 181U && tick == 10U);
+    }
+  }
+  fw.relay_engaged = true;
+  ASSERT_TRUE(!fsd_black_sleep_tick(&sleep, &fw, false));
+  ASSERT_TRUE(!sleep.off);
   puts("test_settings_store: OK");
   return 0;
 }

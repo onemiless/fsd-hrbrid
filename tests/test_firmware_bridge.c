@@ -16,6 +16,8 @@ typedef struct {
 
   uint32_t tx_cnt;
   bool tx_fail;
+  bool vehicle_tx_busy;
+  bool allow_vehicle_without_relay;
   uint32_t tx_pending;      /* frames queued / in TX mailboxes, not yet on the wire */
   uint32_t abort_calls;
   uint32_t aborted_frames;
@@ -55,8 +57,9 @@ static bool vehicle_fail;
 static bool m_cancel_vehicle(void) { return !vehicle_fail; }
 static bool vehicle_stuck;
 static bool m_vehicle_ready(void) { return !vehicle_stuck; }
+static bool m_vehicle_tx_busy(void) { return hw.vehicle_tx_busy; }
 static bool m_vehicle_bus(bool enabled) {
-  ASSERT_TRUE(enabled == hw.relay);
+  ASSERT_TRUE(enabled == hw.relay || hw.allow_vehicle_without_relay);
   return !vehicle_fail;
 }
 static bool m_can_tx(const CANPacket_t *pkt, uint8_t bus) {
@@ -117,6 +120,7 @@ static const FsdFwHal mock_hal = {
   .can_tx = m_can_tx,
   .vehicle_bus = m_vehicle_bus,
   .vehicle_ready = m_vehicle_ready,
+  .vehicle_tx_busy = m_vehicle_tx_busy,
   .cancel_vehicle = m_cancel_vehicle,
   .can_abort_tx = m_can_abort_tx,
   .can_mirror = m_can_mirror,
@@ -1240,6 +1244,9 @@ static void test_m3_default_boot_parked_toggle(void) {
   ASSERT_TRUE(fsd_config_validate(&fw.ctx.cfg));
   ASSERT_EQ(fw.ctx.fault_mask, FSD_FAULT_NONE);
   ASSERT_EQ(memcmp(&fw.cfg_stage, &fw.ctx.cfg, sizeof(fw.ctx.cfg)), 0);
+#ifdef FSD_BLACK_PANDA
+  ASSERT_EQ(strncmp(FSD_FW_VERSION_STR, "fsd-hybrid-black-", sizeof("fsd-hybrid-black-") - 1U), 0);
+#else
   if (FSD_PASSIVE_LISTEN_ONLY) {
     ASSERT_EQ(strcmp(FSD_FW_VERSION_STR, "fsd-hybrid-m2a-listen"), 0);
   } else if (FSD_ALLOW_M3_COOP) {
@@ -1247,6 +1254,7 @@ static void test_m3_default_boot_parked_toggle(void) {
   } else {
     ASSERT_EQ(strcmp(FSD_FW_VERSION_STR, "fsd-hybrid-m2a"), 0);
   }
+#endif
   if (!FSD_DEFAULT_COOP_ENABLED) { /* M2a build: emulate the M3 boot so the toggle path is still covered */
     const FsdHybridConfig m3 = fsd_config_default_m3();
     fsd_hybrid_init(&fw.ctx, &m3);
@@ -1383,6 +1391,15 @@ static void test_arm_policy_request(void) {
   ASSERT_EQ(fw.ctx.state, HYBRID_STATE_PASSTHROUGH);
 }
 
+static void fw_cruise_speed(FsdFw *fw, const TestBusSim *sim, uint8_t speed) {
+  // fw_cycle advances the DI counter even when SKIP_286 suppresses the frame.
+  FsdCanPacket di = make_0x286(2U, 0U, (sim->cnt_286 - 1U) & 15U, sim->now_us);
+  di.data[2] = speed;
+  di.data[3] = 1U;
+  di.data[0] = fsd_tesla_compute_checksum(&di);
+  fw_rx(fw, &di);
+}
+
 static void test_vehicle_assist(void) {
   FsdFw fw;
   TestBusSim sim = {0};
@@ -1441,23 +1458,27 @@ static void test_vehicle_assist(void) {
   ASSERT_EQ(memcmp(hw.last_tx.data + 1, style + 2, 3), 0);
   ASSERT_EQ(hw.last_tx.data[4] & 127U, 15U);
   ASSERT_TRUE(can_wire_check_checksum(&hw.last_tx));
+  ASSERT_EQ(fw.ctx.cfg.enabled, 0U);
+  ASSERT_EQ(fw.ctx.state, HYBRID_STATE_PASSTHROUGH);
   Cycle c = CYC_IDLE_DRIVE;
   c.skip = SKIP_286 | SKIP_39B;
   c.v = 10.0f;
   FsdCanPacket wheel = {.bus=1U, .addr=0x3C2U, .len=8U, .data={0x29U,0x55U,0,0,0,0,0,0x80U}};
-  for (int i = 0; i < 26; i++) {
+  for (int i = 0; i <= 26; i++) {
     (void)fw_cycle(&fw, &sim, &c);
-    // fw_cycle advances the DI counter even when SKIP_286 suppresses the frame.
-    FsdCanPacket di = make_0x286(2U, 0U, (sim.cnt_286 - 1U) & 15U, sim.now_us);
-    di.data[2] = 30U;
-    di.data[3] = 1U;
-    di.data[0] = fsd_tesla_compute_checksum(&di);
-    fw_rx(&fw, &di);
-    das = make_0x39b(FSD_AP_ACTIVE_FSD, 0U, 0U, 0U, 0U, 30U, sim.cnt_39b++ & 15U, sim.now_us);
+    fw_cruise_speed(&fw, &sim, 30U);
+    das = make_0x39b(FSD_AP_ACTIVE_FSD, 0U, 0U, 1U, 0U, 30U, sim.cnt_39b++ & 15U, sim.now_us);
     fw_rx(&fw, &das);
     wheel.ts_us = sim.now_us;
+    hw.vehicle_tx_busy = i == 25;
     fw_rx(&fw, &wheel);
-    if (i < 25) { ASSERT_TRUE(hw.last_tx.addr != 0x3C2U); }
+    if (i <= 25) { ASSERT_TRUE(hw.last_tx.addr != 0x3C2U); }
+    if (i == 25) {
+      ASSERT_TRUE(!fw.wheel.blocked && !fw.wheel.pending);
+      const uint32_t sent = hw.tx_cnt;
+      fw_tick(&fw, &sim);
+      ASSERT_EQ(hw.tx_cnt, sent);
+    }
   }
   ASSERT_EQ(fsd_fw_speed_target(&fw), 35U);
   ASSERT_EQ(hw.last_tx_bus, 1U);
@@ -1478,6 +1499,46 @@ static void test_vehicle_assist(void) {
   fsd_fw_drop_relay(&fw);
   ASSERT_TRUE(!fw.vehicle_active);
 }
+
+#ifdef FSD_BLACK_PANDA
+static void test_speed_without_relay(void) {
+  FsdFw fw;
+  TestBusSim sim = {0};
+  fw_reset(&fw, FSD_FW_HW_TYPE_BLACK);
+  hw.allow_vehicle_without_relay = true;
+  fw.allow_m3_coop = true;
+  fw.assist_flags = 2U;
+  fw.offsets[80 / 5 - 1] = 15;
+  const Cycle drive = {22.0f, 0.0f, 0.0f, 1U, FSD_EAC_ACTIVE, FSD_AP_ACTIVE_FSD, 2U, 4U,
+                       FSD_GEAR_D, 0.0f, FSD_STEER_CTRL_FSD, SKIP_286};
+  FsdCanPacket wheel = {.bus=1U, .addr=0x3C2U, .len=8U, .data={0x29U,0x55U,0,0,0,0,0,0x80U}};
+  for (int i = 0; i < 200; ++i) {
+    fw_cycle(&fw, &sim, &drive);
+    fw_cruise_speed(&fw, &sim, (uint8_t)(80U + 5U * hw.tx_cnt));
+    wheel.ts_us = sim.now_us;
+    fw_rx(&fw, &wheel);
+    if (i % 5 == 4) { fw_tick(&fw, &sim); }
+    ASSERT_TRUE(!hw.relay && !fw.ctx.cfg.enabled);
+    if (hw.tx_cnt) {
+      ASSERT_EQ(hw.last_tx_bus, FSD_BUS_VEHICLE);
+      ASSERT_EQ(hw.last_tx.addr, 0x3C2U);
+      ASSERT_EQ(hw.last_tx.data[3], 5U);
+    }
+    if (hw.tx_cnt == 2U && fw.assist_flags && !fw.wheel.pending) {
+      FsdCanPacket touch = {.bus=1U, .addr=0x3DFU, .len=8U, .ts_us=sim.now_us};
+      touch.data[3] = 4U;
+      fw_rx(&fw, &touch);
+      touch.data[3] = 0U;
+      fw_rx(&fw, &touch);
+      ASSERT_EQ(fw.assist_flags, 0U);
+      ASSERT_TRUE(i < 150);
+    }
+  }
+  ASSERT_EQ(fw.ctx.state, HYBRID_STATE_ARMING_WAIT);
+  ASSERT_EQ(fw.assist_flags, 0U);
+  ASSERT_EQ(hw.tx_cnt, 2U);
+}
+#endif
 
 static void test_late_assist_sync(void) {
   FsdFw fw;
@@ -1551,6 +1612,9 @@ static void test_vehicle_isolation(void) {
 }
 
 int main(void) {
+#ifdef FSD_BLACK_PANDA
+  test_speed_without_relay();
+#endif
   test_late_assist_sync();
   test_vehicle_isolation();
   test_vehicle_assist();

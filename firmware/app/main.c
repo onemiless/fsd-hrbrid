@@ -4,7 +4,7 @@
 // Execution model: main() explicitly sets every IRQ (CAN TX/RX/SCE, the 10 Hz TICK_TIMER, the
 // 1 Hz INTERRUPT_TIMER, USB OTG, SPI CS EXTI, fan tach) to the single priority FSD_IRQ_PRIORITY,
 // so no handler ever preempts another. All FsdFw state is touched only from those handlers and
-// needs no locks; the main loop only fades the red LED. Every handler is bounded (SPI: see
+// needs no locks; the main loop idles or fades the red LED. Every handler is bounded (SPI: see
 // spi.h budget; CAN re-init: one controller per tick, CAN_INIT_TIMEOUT_MS waits) so the tick
 // always kicks the ~500 ms IWDG in time.
 
@@ -35,6 +35,8 @@ static void fsd_bsp_vehicle_error(void);
 #include "firmware/app/hybrid_bridge.h"
 #ifdef FSD_BLACK_SETTINGS
 #include "firmware/app/black_flash.h"
+#include "firmware/app/black_sleep.h"
+#include "firmware/app/black_stop.h"
 #endif
 
 // ***************************** state *****************************
@@ -102,14 +104,6 @@ static bool hal_cancel_vehicle(void) {
 #include "firmware/app/vehicle_hal.h"
 
 static bool hal_can_tx(const CANPacket_t *pkt, uint8_t bus) {
-  // Auxiliary events must not sit behind another event in a software queue.
-  if (bus == FSD_BUS_VEHICLE) {
-#ifdef STM32F4
-    if ((CAN2->TSR & CAN_TSR_TME0) == 0U) { return false; }
-#else
-    if (FDCAN2->TXBRP != 0U) { return false; }
-#endif
-  }
   return can_send_internal(pkt, bus);
 }
 
@@ -182,6 +176,7 @@ static const FsdFwHal fw_hal = {
   .can_tx = hal_can_tx,
   .vehicle_bus = hal_vehicle_bus,
   .vehicle_ready = hal_vehicle_ready,
+  .vehicle_tx_busy = hal_vehicle_tx_busy,
   .cancel_vehicle = hal_cancel_vehicle,
   .can_abort_tx = hal_can_abort_tx,
   .can_mirror = hal_can_mirror,
@@ -297,11 +292,37 @@ static void tick_handler(void) {
     }
 
     const uint32_t voltage_mV = current_board->read_voltage_mV();
-    fsd_fw_tick_10hz(&g_fw, microsecond_timer_get(), harness.status, stable && g_can_ready, harness_check_ignition(),
+    const bool ignition = harness_check_ignition();
+    fsd_fw_tick_10hz(&g_fw, microsecond_timer_get(), harness.status, stable && g_can_ready, ignition,
                      (uint16_t)MIN(voltage_mV, 0xFFFFU));
 
 #ifdef FSD_BLACK_SETTINGS
     fsd_black_save(&g_fw, microsecond_timer_get());
+    static FsdBlackSleep sleep;
+    const bool buses_ok = vehicle_initialized && !can_health[0].bus_off && !can_health[1].bus_off && !can_health[2].bus_off;
+    if (!buses_ok) {
+      sleep = (FsdBlackSleep){0};
+    } else if (fsd_black_sleep_tick(&sleep, &g_fw, ignition) &&
+               (FLASH->OPTCR & BLACK_STOP_OPTIONS) == BLACK_STOP_OPTIONS &&
+               !((CAN1->RF0R | CAN2->RF0R | CAN3->RF0R) & CAN_RF0R_FMP0)) {
+      // A software-started IWDG can only be stopped by reset. Do not change option bytes.
+      RCC->CSR |= RCC_CSR_RMVF;
+      fault_cookie = BLACK_STOP_COOKIE;
+      NVIC_SystemReset();
+    }
+#endif
+
+#ifdef FSD_BLACK_PANDA
+    if (!black_leds_off) {
+      if (g_fw.uptime_s >= 10U) {
+        black_leds_off = true;
+        led_set(LED_RED, false);
+        led_set(LED_GREEN, false);
+        led_set(LED_BLUE, false);
+      } else {
+        led_set(LED_RED, g_fw.tick_div < FSD_FW_TICKS_PER_S / 2U);
+      }
+    }
 #endif
 
     // decimated to 1 Hz
@@ -336,6 +357,14 @@ int main(void) {
   clock_init();
   peripherals_init();
   detect_board_type();
+#ifdef FSD_BLACK_SETTINGS
+  const uint32_t reset = RCC->CSR;
+  const bool software_reset = (reset & RCC_CSR_SFTRSTF) &&
+      !(reset & (RCC_CSR_BORRSTF | RCC_CSR_PORRSTF | RCC_CSR_IWDGRSTF | RCC_CSR_WWDGRSTF));
+  const bool sleep_boot = software_reset && fault_cookie == BLACK_STOP_COOKIE;
+  black_leds_off = sleep_boot || (software_reset && fault_cookie == BLACK_WAKE_COOKIE);
+  fault_cookie = 0U;
+#endif
   led_init();
   // red+green leds enabled until succesful USB/SPI init, as a debug indicator
   led_set(LED_RED, true);
@@ -381,6 +410,9 @@ int main(void) {
   can_silent_mask = CAN_SILENT_ALL_MASK;
   prev_harness_status = harness.status;
   can_routing_init();
+#ifdef FSD_BLACK_SETTINGS
+  if (sleep_boot) { fsd_black_enter_stop(); }
+#endif
   g_can_ready = can_init_all();  // blocking is fine here: the IWDG is not running yet
   g_can_reinit_pending = !g_can_ready;
   if (!g_can_ready) { g_fw.can_init_diag |= 0x80U; }
@@ -417,6 +449,9 @@ int main(void) {
   print("**** INTERRUPTS ON ****\n");
   enable_interrupts();
 
+#ifdef FSD_BLACK_PANDA
+  while (true) { __WFI(); }
+#else
   // LED should keep on blinking all the time
   while (true) {
     // useful for debugging, fade breaks = panda is overloaded
@@ -435,5 +470,6 @@ int main(void) {
     }
   }
 
+#endif
   return 0;
 }

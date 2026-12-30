@@ -724,6 +724,24 @@ body.stale #charts,body.stale aside>.card:not(#assist){opacity:.4;filter:graysca
 #assist .swatch[aria-pressed=true]{outline:2px solid #a4ccff}
 #lightState,#savedRules{display:block;color:#bbb;margin:6px 0;overflow-wrap:anywhere}
 #changeHint{color:var(--warn)}
+body.settings{background:#10141b;--surface:#181e28;--line:#303a49;--muted:#a5b2c4;--good:#48d6aa}
+.settings :is(#charts,#hint,#mLive,#mReplay,#armPolicy,#driverView,#savedRules,aside>.card:not(#assist)){display:none}
+.settings header,.settings main,.settings #bar{max-width:940px;margin:auto;background:none;border:none}
+.settings header{padding-top:28px}.settings h1{font-size:22px;margin-right:auto}
+.settings main{display:block}.settings #bar{padding-block:0;color:var(--good)}
+.settings #assist{border-radius:16px;padding:20px;line-height:1.65}
+.settings #assist summary{font-size:17px}.settings fieldset{border:none;margin:0;padding:0;min-width:0}
+.settings button{border-radius:8px;background:#242e3e;border-color:#3a495e;padding:8px 12px}
+.settings button:hover:enabled{border-color:#a4ccff}.settings #assist input[type=number]{text-align:center;background:#10151e;border-color:#3a495e}
+.settings #assist label{font-size:15px}.settings #assist label:has(input[type=checkbox]){border-top:1px solid var(--line);padding-top:16px;margin-top:18px;font-weight:600}
+.settings #assist table{margin-top:14px;font-size:14px}.settings #assist td{border-color:var(--line)}
+.settings #assist td:nth-child(3){font-weight:600;color:#a4ccff;font-size:16px}
+.settings #assist tr:hover{background:#202a39}
+.settings #assist .actions{position:sticky;bottom:0;background:var(--surface);padding:14px 0;border-top:1px solid var(--line)}
+.settings #assistSave{padding-inline:24px;font-weight:600}
+.settings #assistMsg{position:sticky;bottom:62px;background:var(--surface);margin:0}
+.settings #assistState.synced{color:var(--good)}
+@media(max-width:540px){.settings #assist{padding:9px}.settings #assist input[type=number]{width:46px;padding:5px 0}.settings #assist td button{padding:3px 6px}}
 </style></head><body>
 <header><h1>fsd-hybrid monitor</h1>
 <button id="mLive" class="on">Live</button><button id="mReplay">Session replay</button>
@@ -755,10 +773,10 @@ body.stale #charts,body.stale aside>.card:not(#assist){opacity:.4;filter:graysca
 </div>
 <output id="lightState"></output>
 <label><input type="checkbox" id="autoSpeed">自动调速 · Auto Speed</label>
-<div class="muted">地图限速采用车端融合限速，仅支持 km/h。每次增减 5，目标 = 限速 + 偏移量。仅在 FSD 激活且巡航有效时按已配置的限速调速。开关可预存，开启和改表需停车后同步，关闭可立即同步。</div>
-<table><thead><tr><th>地图限速</th><th>偏移量</th><th>目标</th><th>操作</th></tr></thead><tbody id="assistRows"></tbody></table>
-<button type="button" id="assistAdd">＋ 添加限速</button>
-<button id="assistSave" disabled>保存设置</button>
+<div class="muted">按车辆融合限速设置偏移量，每档 5 km/h。目标 = 限速 + 偏移量。仅在 FSD 激活且巡航有效时向上调整。停车后同步，断电前请确认已持久化。</div>
+<table><thead><tr><th>限速</th><th>偏移量</th><th>目标</th><th>操作</th></tr></thead><tbody id="assistRows"></tbody></table>
+<div class="actions"><button type="button" id="assistAdd">＋ 添加限速</button>
+<button id="assistSave" disabled>保存设置</button></div>
 </fieldset><output id="assistMsg"></output>
 </form>
 </details>
@@ -771,6 +789,7 @@ body.stale #charts,body.stale aside>.card:not(#assist){opacity:.4;filter:graysca
 <script>
 "use strict";
 const $=id=>document.getElementById(id);
+const settingsPage=new URLSearchParams(location.search).has("settings");
 const COL=["--s1","--s2","--s3","--s4","--s5","--s6","--s7","--s8"].map(v=>getComputedStyle(document.documentElement).getPropertyValue(v).trim());
 let ENUMS={};
 const CHARTS=[
@@ -1022,7 +1041,8 @@ function assistStatus(live){
   }
   if(actual && (actual.ambient || actual.auto_speed)){
     const flags=live.status?.flags||0;
-    const reason=(flags&4096)?"CAN 1 异常":!(flags&2048)?"等待 CAN 1 与继电器就绪":(flags&8192)?"调速暂停":"";
+    const reason=(flags&4096)?"CAN 1 异常":!(flags&2048)?"等待 CAN 1 就绪":(flags&8192)?"调速暂停":"";
+    if(!reason&&actual.auto_speed&&live.status.state===1&&!live.status.relay_driven)state.textContent+=" · 独立调速通道就绪";
     if(reason){state.textContent+=" · "+reason;state.classList.remove("synced")}
   }
 }
@@ -1130,7 +1150,11 @@ async function pollLive(g){if(S.mode!=="live"||g!==GEN)return;try{const L=await 
   if($("assist").open && L.assist_saved)savedSettings(L.assist_saved);
   assistStatus(L);coopBtn(L);armBtn(L);nagBtns(L);if(!L.connected||L.stale||!L.status){showStale(L);liveVideo(L.video);return}
   lastLiveOkMs=Date.now();document.body.classList.remove("stale");
-  merge(S.liveT,L.telemetry,60);merge(S.liveS,L.steer_events,60);S.tc=rowsToCols(S.liveT);derive(S.tc);S.sc=rowsToCols(S.liveS);derive(S.sc);
+  if(settingsPage){
+   $("bar").textContent="USB 已连接 · "+L.info.fw_version+" · "+(L.status.state===0?"旁路":L.status.state_name);
+   return;
+ }
+ merge(S.liveT,L.telemetry,60);merge(S.liveS,L.steer_events,60);S.tc=rowsToCols(S.liveT);derive(S.tc);S.sc=rowsToCols(S.liveS);derive(S.sc);
   S.liveNow=L.mono_ns/1e9;S.t0=S.liveNow;S.cursor=null;if(S.follow!==false)fitView();
   if(!S.prevSt||L.status.mono_ns!==S.prevSt.mono_ns){S.barPrev=S.prevSt;S.prevSt=L.status}renderBar(L.status,driverDisplay(L.driver_view)+steeringBadges(L)+videoBadge(L.video),S.barPrev);
   liveVideo(L.video);liveCan(L.can_summary);drawAll()}catch(e){if(g!==GEN)return;if(aborted(e)&&ctrl&&ctrl.signal.aborted)return;showStale(null);renderBar(null,badge("Web API",aborted(e)?"request timed out":e.message,"crit"))}
@@ -1158,7 +1182,13 @@ function setMode(m){$("assist").hidden=m!=="live";assistStatus(null);driverDispl
  if(m==="live"){S.liveT=[];S.liveS=[];pollLive(g)}else loadSessions(g).catch(e=>{if(!aborted(e)&&g===GEN)renderBar(null,badge("Web API",e.message,"crit"))})}
 $("mLive").onclick=()=>setMode("live");$("mReplay").onclick=()=>setMode("replay");$("sess").onchange=e=>openSession(e.target.value);
 addEventListener("resize",drawAll);
-(async()=>{try{ENUMS=(await getJSON("/api/meta")).enums}catch(e){}CH=CHARTS.map(c=>new Chart(c));CH.push(new Chart({title:"Detected ADAS / vehicle state (lanes)",lanes:true}));setMode(location.hash==="#replay"?"replay":"live")})();
+if(settingsPage){
+  document.body.classList.add("settings");
+  document.documentElement.lang="zh-CN";
+  document.title=document.querySelector("h1").textContent="Black Panda 设置";
+  $("assist").open=true;
+  setMode("live");
+}else (async()=>{try{ENUMS=(await getJSON("/api/meta")).enums}catch(e){}CH=CHARTS.map(c=>new Chart(c));CH.push(new Chart({title:"Detected ADAS / vehicle state (lanes)",lanes:true}));setMode(location.hash==="#replay"?"replay":"live")})();
 </script></body></html>
 """
 

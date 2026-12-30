@@ -49,6 +49,7 @@ static void delay(unsigned ticks) {
 #include "firmware/bsp/drivers/bxcan.h"
 
 #define STM32F4
+#define FSD_BLACK_PANDA 1
 #define CAN_SILENT_BUS1_MASK 2U
 #define can_clear(q) ((void)0)
 #define register_set_bits(addr, val) (*(addr) |= (val))
@@ -58,6 +59,22 @@ static uint8_t can_silent_mask = CAN_SILENT_BUS1_MASK;
 #include "firmware/app/vehicle_hal.h"
 
 int main(void) {
+  CAN1->TSR = CAN2->TSR = CAN3->TSR = EMPTY;
+  assert(!hal_vehicle_tx_busy());
+  for (unsigned i = 0; i < 3; i += 2) {
+    regs[i].RF0R = 1U;
+    assert(hal_vehicle_tx_busy());
+    regs[i].RF0R = 0U;
+    regs[i].TSR = EMPTY & ~CAN_TSR_TME0;
+    assert(hal_vehicle_tx_busy());
+    regs[i].TSR = EMPTY | CAN_TSR_RQCP0;
+    assert(hal_vehicle_tx_busy());
+    regs[i].TSR = EMPTY;
+    assert(!hal_vehicle_tx_busy());
+  }
+  CAN2->TSR = 0U;
+  assert(hal_vehicle_tx_busy());
+  CAN1->TSR = CAN3->TSR = 0U;
   assert(!hal_vehicle_bus(true));
   vehicle_initialized = true;
   CAN2->BTR = CAN_BTR_SILM | 0x123U;

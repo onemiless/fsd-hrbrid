@@ -48,3 +48,20 @@ static bool hal_vehicle_ready(void) {
   can_silent_mask &= (uint8_t)~CAN_SILENT_BUS1_MASK;
   return true;
 }
+
+static bool hal_vehicle_tx_busy(void) {
+#ifdef FSD_BLACK_PANDA
+  // Either Party controller may face the AP. A completed mailbox can still
+  // have queued forwards waiting for its TX interrupt.
+  const uint32_t mask = CAN_TSR_TME0 | CAN_TSR_RQCP0;
+  if (((CAN1->RF0R | CAN3->RF0R) & CAN_RF0R_FMP0) ||
+      (CAN1->TSR & mask) != CAN_TSR_TME0 || (CAN3->TSR & mask) != CAN_TSR_TME0) {
+    return true;
+  }
+#endif
+#ifdef STM32F4
+  return (CAN2->TSR & CAN_TSR_TME0) == 0U;
+#else
+  return FDCAN2->TXBRP != 0U;
+#endif
+}

@@ -11,7 +11,7 @@ static bool sample(FsdSpeedWheel *w, FsdCanPacket rx, uint32_t now, uint8_t targ
   for (unsigned i = 0; i < FSD_RX_SLOT_COUNT; ++i) {
     ctx.safety.slots[i].last_ts_us = now;
   }
-  return fsd_speed_wheel(w, &ctx, &rx, target, &out);
+  return fsd_speed_wheel(w, &ctx, &rx, target, false, &out);
 }
 
 int main(void) {
@@ -62,7 +62,7 @@ int main(void) {
   ASSERT_TRUE(sample(&w, idle, 1500300, 40));
   ASSERT_TRUE(!sample(&w, idle, 2700299, 40));
   other.ts_us = 2700300U;
-  ASSERT_TRUE(!fsd_speed_wheel(&w, &ctx, &other, 40, &out));
+  ASSERT_TRUE(!fsd_speed_wheel(&w, &ctx, &other, 40, false, &out));
   ASSERT_TRUE(!w.blocked);
   ASSERT_TRUE(sample(&w, idle, 2800300, 40));
   ASSERT_EQ(out.data[3], 5U);
@@ -100,7 +100,7 @@ int main(void) {
   w = (FsdSpeedWheel){0};
   ASSERT_TRUE(!sample(&w, idle, 0, 35));
   other.ts_us = 500000;
-  ASSERT_TRUE(!fsd_speed_wheel(&w, &ctx, &other, 35, &out));
+  ASSERT_TRUE(!fsd_speed_wheel(&w, &ctx, &other, 35, false, &out));
   ctx.last_di_state.digital_speed_half = 60;
   const FsdHybridContext good = ctx;
   // A lower target must not undo a higher setting, even after a pending step.

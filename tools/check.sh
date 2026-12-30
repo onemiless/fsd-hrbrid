@@ -29,6 +29,9 @@ for t in "${TESTS[@]}"; do
     "${ROOT}/tests/${t}.c" -o "${BUILD_DIR}/${t}_gcc" -lm
   "${BUILD_DIR}/${t}_gcc"
 done
+gcc "${COMMON_FLAGS[@]}" "${SANITIZER_FLAGS[@]}" -DFSD_BLACK_PANDA=1 \
+  "${ROOT}/tests/test_firmware_bridge.c" -o "${BUILD_DIR}/test_firmware_bridge_black"
+"${BUILD_DIR}/test_firmware_bridge_black"
 
 if command -v clang >/dev/null 2>&1; then
   echo "==> [2/7] Host Clang strict check"

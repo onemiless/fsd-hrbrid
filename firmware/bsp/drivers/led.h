@@ -7,7 +7,14 @@
 
 #define LED_PWM_POWER 2U
 
+#ifdef FSD_BLACK_PANDA
+static bool black_leds_off;
+#endif
+
 void led_set(uint8_t color, bool enabled) {
+#ifdef FSD_BLACK_PANDA
+  if (black_leds_off && enabled) { return; }
+#endif
   if (color < 3U) {
     if (current_board->led_pwm_channels[color] != 0U) {
       pwm_set(TIM3, current_board->led_pwm_channels[color], 100U - (enabled ? LED_PWM_POWER : 0U));
