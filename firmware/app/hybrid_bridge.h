@@ -58,7 +58,7 @@
 #if FSD_PASSIVE_LISTEN_ONLY
 #define FSD_FW_VERSION_STR "fsd-hybrid-black-listen"
 #elif FSD_ALLOW_M3_COOP
-#define FSD_FW_VERSION_STR "fsd-hybrid-black-m3.4.12"
+#define FSD_FW_VERSION_STR "fsd-hybrid-black-m3.4.13-rate1"
 #else
 #define FSD_FW_VERSION_STR "fsd-hybrid-black-m2a"
 #endif

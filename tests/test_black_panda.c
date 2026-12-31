@@ -66,9 +66,58 @@ static void test_epas_bounds(void) {
     ASSERT_TRUE(fsd_black_epas_verify_angle_01deg(sign * 51, 0, 20000U));
     ASSERT_TRUE(!fsd_black_epas_verify_angle_01deg(sign * 52, 0, 100000U));
   }
-  ASSERT_NEAR(fsd_black_epas_clamp_angle_deg(NAN, 9.0f), 9.0f, 0.0f);
-  ASSERT_NEAR(fsd_black_epas_clamp_angle_deg(INFINITY, -9.0f), -9.0f, 0.0f);
-  ASSERT_NEAR(fsd_black_epas_clamp_angle_deg(10.0f, INFINITY), 0.0f, 0.0f);
+  ASSERT_NEAR(fsd_black_epas_clamp_angle_deg(NAN, 9.0f, 0.0f, 0.0f), 9.0f, 0.0f);
+  ASSERT_NEAR(fsd_black_epas_clamp_angle_deg(INFINITY, -9.0f, 0.0f, 0.0f), -9.0f, 0.0f);
+  ASSERT_NEAR(fsd_black_epas_clamp_angle_deg(10.0f, INFINITY, 0.0f, 0.0f), 0.0f, 0.0f);
+}
+
+static void test_dynamic_rate(const FsdHybridContext *initial, int sign) {
+  // dev-sp 270e1a55, flat OEM command, 1.5 Nm, 50 Hz. Angles in CAN tenths.
+  const struct { float kph; int at_100ms, at_2s; } cases[] = {
+    {0, 125, 1800}, {20, 116, 642}, {40, 62, 172}, {60, 30, 83}, {90, 16, 43}, {120, 11, 29},
+  };
+  for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+    FsdHybridContext ctx = *initial;
+    TestBusSim sim = {0};
+    const float speed = cases[i].kph / 3.6f;
+    sim_arm_to_passthrough_at_speed(&ctx, &sim, speed);
+    for (int n = 1; n <= 100; n++) {
+      const int out = sign * steer(&ctx, &sim, speed, sign * 1.5f, 0.0f);
+      if (n == 5) { ASSERT_EQ(out, cases[i].at_100ms); }
+      if (n == 100) { ASSERT_EQ(out, cases[i].at_2s); }
+    }
+  }
+}
+
+static void test_release_during_turn(const FsdHybridContext *initial, int sign) {
+  for (int turning = 0; turning <= 1; ++turning) {
+    FsdHybridContext ctx = *initial;
+    TestBusSim sim = {0};
+    sim_arm_to_passthrough_at_speed(&ctx, &sim, 25.0f);
+    for (int n = 0; n < 25; ++n) { steer(&ctx, &sim, 25.0f, sign * 1.5f, 0.0f); }
+    ASSERT_EQ(ctx.last_tx_angle_01deg, sign * 43);
+    for (int n = 1; n <= 20; ++n) {
+      const int prev = ctx.last_tx_angle_01deg;
+      const int next = steer(&ctx, &sim, 25.0f, 0.0f, sign * turning * n * 0.3f);
+      ASSERT_TRUE(abs(next - prev) <= 4);
+    }
+    ASSERT_EQ(ctx.state, HYBRID_STATE_PASSTHROUGH);
+    ASSERT_EQ(ctx.last_tx_angle_01deg, sign * turning * 60);
+  }
+}
+
+static void test_oem_resume(const FsdHybridContext *initial, int sign) {
+  FsdHybridContext ctx = *initial;
+  TestBusSim sim = {0};
+  sim_arm_to_passthrough_at_speed(&ctx, &sim, 25.0f);
+  ASSERT_EQ(steer(&ctx, &sim, 25.0f, sign * 1.5f, 0.0f), sign * 3);
+  for (int n = 1; n <= 10; n++) {
+    const int prev = ctx.last_tx_angle_01deg;
+    const int next = steer(&ctx, &sim, 25.0f, 0.0f, sign * (float)n);
+    ASSERT_TRUE(abs(next - prev) <= 50);
+  }
+  ASSERT_EQ(ctx.state, HYBRID_STATE_PASSTHROUGH);
+  ASSERT_EQ(ctx.last_tx_angle_01deg, sign * 100);
 }
 
 static void test_uncapped(const FsdHybridContext *initial, int sign) {
@@ -79,7 +128,7 @@ static void test_uncapped(const FsdHybridContext *initial, int sign) {
     FsdHybridContext ctx = *initial;
     TestBusSim sim = {0};
     sim_arm_to_passthrough_at_speed(&ctx, &sim, cases[i].speed);
-    for (int frame = 0; frame < 30; ++frame) {
+    for (int frame = 0; frame < 100; ++frame) {
       const int prev = ctx.last_tx_angle_01deg;
       const int next = steer(&ctx, &sim, cases[i].speed, sign * 4.8f, 0.0f);
       ASSERT_TRUE(abs(next - prev) <= 50);
@@ -93,21 +142,21 @@ static void test_uncapped(const FsdHybridContext *initial, int sign) {
 static void test_epas_saturation(const FsdHybridContext *initial, int sign) {
   FsdHybridContext ctx = *initial;
   TestBusSim sim = {0};
-  sim_arm_to_passthrough_at_speed(&ctx, &sim, 33.3f);
-  ASSERT_EQ(steer(&ctx, &sim, 33.3f, sign * 4.8f, 0.0f), sign * 50);
+  sim_arm_to_passthrough_at_speed(&ctx, &sim, 5.0f);
+  ASSERT_EQ(steer(&ctx, &sim, 5.0f, sign * 4.8f, 0.0f), sign * 50);
   ASSERT_TRUE((ctx.coop.limit_flags & 2U) != 0U);
   ASSERT_NEAR(ctx.coop.angle_override_deg, sign * 5.0f, 0.001f);
   sim.now_us -= 10000U;
-  ASSERT_EQ(steer(&ctx, &sim, 33.3f, sign * 4.8f, 0.0f), sign * 75);
+  ASSERT_EQ(steer(&ctx, &sim, 5.0f, sign * 4.8f, 0.0f), sign * 75);
   ASSERT_TRUE((ctx.coop.limit_flags & 4U) != 0U);
   ASSERT_NEAR(ctx.coop.angle_override_deg, sign * 7.5f, 0.001f);
 
   ctx = *initial;
   sim = (TestBusSim){0};
-  sim_arm_to_passthrough_at_speed(&ctx, &sim, 33.3f);
-  ASSERT_EQ(steer(&ctx, &sim, 33.3f, 0.0f, sign * 356.0f), sign * 3560);
+  sim_arm_to_passthrough_at_speed(&ctx, &sim, 5.0f);
+  ASSERT_EQ(steer(&ctx, &sim, 5.0f, 0.0f, sign * 356.0f), sign * 3560);
   for (int frame = 0; frame < 30; ++frame) {
-    ASSERT_EQ(steer(&ctx, &sim, 33.3f, sign * 4.8f, sign * 356.0f), sign * 3590);
+    ASSERT_EQ(steer(&ctx, &sim, 5.0f, sign * 4.8f, sign * 356.0f), sign * 3590);
     ASSERT_EQ(ctx.state, HYBRID_STATE_COOP_ACTIVE);
     ASSERT_TRUE((ctx.coop.limit_flags & 2U) != 0U);
     ASSERT_NEAR(ctx.coop.angle_override_deg, sign * 3.0f, 0.001f);
@@ -189,7 +238,7 @@ static void test_standstill(const FsdHybridContext *initial, int sign) {
 
 static void build_override(FsdHybridContext *ctx, TestBusSim *sim, float speed, int sign) {
   sim_arm_to_passthrough_at_speed(ctx, sim, speed);
-  for (int frame = 0; frame < 20; ++frame) {
+  for (int frame = 0; frame < 40; ++frame) {
     steer(ctx, sim, speed, sign * 4.8f, 0.0f);
     ASSERT_EQ(ctx->state, HYBRID_STATE_COOP_ACTIVE);
   }
@@ -391,6 +440,9 @@ int main(void) {
     ASSERT_EQ(ctx.state, HYBRID_STATE_COOP_ACTIVE);
     ASSERT_EQ(ctx.last_tx_angle_01deg, 0);
     ASSERT_TRUE(ctx.coop.angle_override_deg == 0.0f);
+    test_dynamic_rate(&fw.ctx, sign);
+    test_release_during_turn(&fw.ctx, sign);
+    test_oem_resume(&fw.ctx, sign);
     test_uncapped(&fw.ctx, sign);
     test_epas_saturation(&fw.ctx, sign);
     test_high_g_intervention(&fw.ctx, sign);

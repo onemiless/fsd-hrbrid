@@ -929,6 +929,7 @@ static inline FsdGuardReason fsd_hybrid_decide_0x488(FsdHybridContext *ctx, FsdC
 
   if (out_01deg != fsd_deg_to_01deg(out_deg)) {
     ctx->coop.limit_flags |= 4U;
+    ctx->coop.out_angle_last_deg = 0.1f * (float)out_01deg;
     /* Include the final integer limiter in dev-sp's saturation feedback. */
     ctx->coop.angle_override_deg = fsd_coop_unwind_saturation(ctx->coop.angle_override_deg,
                                                               out_deg - 0.1f * (float)out_01deg);
@@ -963,7 +964,10 @@ static inline FsdGuardReason fsd_hybrid_decide_0x488(FsdHybridContext *ctx, FsdC
     fsd_hybrid_enter_fault(ctx, FSD_FAULT_LIMITER_VIOLATION);
     return FSD_GUARD_LIMITER_FAULT;
   }
+  // Black retains fractional steps unless the integer limiter intervened.
+#ifndef FSD_BLACK_PANDA
   ctx->coop.out_angle_last_deg = 0.1f * (float)out_01deg;
+#endif
   ctx->last_0x488_modified = (out_01deg != orig_01deg);
   return reason;
 }

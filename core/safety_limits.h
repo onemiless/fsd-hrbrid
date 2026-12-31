@@ -397,12 +397,22 @@ static inline bool fsd_iso_verify_angle_01deg(int32_t out_01deg, int32_t last_tx
 }
 
 #ifdef FSD_BLACK_PANDA
-static inline float fsd_black_epas_clamp_angle_deg(float desired_deg, float last_deg) {
+static inline float fsd_black_epas_clamp_angle_deg(float desired_deg, float last_deg, float v_ego_raw, float handoff_step) {
   if (!isfinite(desired_deg) || !isfinite(last_deg)) {
     return isfinite(last_deg) ? last_deg : 0.0f;
   }
   const float angle_limited = fsd_clampf(desired_deg, -FSD_BLACK_MAX_STEER_ANGLE_DEG, FSD_BLACK_MAX_STEER_ANGLE_DEG);
-  return fsd_clampf(angle_limited, last_deg - FSD_MAX_ANGLE_RATE_DEG, last_deg + FSD_MAX_ANGLE_RATE_DEG);
+  // Match dev-sp's 50 Hz jerk limit without changing the steady-state angle envelope.
+  const float v = fmaxf(v_ego_raw, 1.0f);
+  const float rate = fsd_vm_angle_from_curvature_deg(FSD_ISO_LATERAL_JERK_MPS3 / (v * v), v);
+  float delta = rate * FSD_STEER_DT_S;
+  // If the OEM target pulls away faster than the return can follow, close the
+  // remaining gap at the dynamic rate relative to the moving target.
+  if ((angle_limited - last_deg) * handoff_step > 0.0f && fabsf(handoff_step) > delta) {
+    delta += fabsf(handoff_step);
+  }
+  delta = fminf(delta, FSD_MAX_ANGLE_RATE_DEG);
+  return fsd_clampf(angle_limited, last_deg - delta, last_deg + delta);
 }
 
 /* Verification bounds include one CAN count of rounding tolerance. */

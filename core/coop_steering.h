@@ -172,7 +172,8 @@ static inline float fsd_coop_step(FsdCoopState *st, const FsdHybridConfig *cfg,
   const float raw_out = fsd_angle_deg + st->angle_override_deg;
 #ifdef FSD_BLACK_PANDA
   (void)v_min_mps;
-  const float clamped_out = fsd_black_epas_clamp_angle_deg(raw_out, st->out_angle_last_deg);
+  const bool handoff = returning_only && st->angle_override_deg == 0.0f;
+  const float clamped_out = fsd_black_epas_clamp_angle_deg(raw_out, st->out_angle_last_deg, v_ego_mps, handoff ? fsd_step : 0.0f);
 #else
   const float clamped_out = fsd_iso_clamp_angle_deg(raw_out, st->out_angle_last_deg, v_min_mps);
 #endif
